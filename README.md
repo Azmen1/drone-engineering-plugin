@@ -36,6 +36,9 @@ Loaded progressively on demand:
 - `pcb-hardware-review`
   - `scripts/pcb_trace_calc.py`: IPC-2221/IPC-2152 plane-coupled trace width, stitching vias, HV clearance, I2C pull-up window with cumulative parallel check, battery ADC divider (`BATT_VOLT_MULT`/`BAT1_V_DIV` + power), and current-sense `shunt` calculator (`BATT_AMP_PERVLT`).
   - `references/drone-bus-specs.md`: Pixhawk/Dronecode JST-GH pinouts, DroneCAN/SPI/I2C routing rules, and power-tree isolation best practices.
+- `rf-link-budget`
+  - `scripts/rf_link_calc.py`: Pure-stdlib ITU-R P.525 FSPL, EIRP, fade margin, exact max-range inversion (closed-form + dynamic bisection for atmospheric loss), optional thermal noise (`kTB` vs `NF`-adjusted SNR), 60% 1st Fresnel zone clearance, `k = 4/3` Earth radio horizon, ground-grazing check, advisory regional EIRP sub-band checks (`fcc`/`ce`/`anatel`), and onboard RF/GNSS coexistence audit (harmonics 1st–5th, IMD2, IMD3, near-field, OOB/in-band thresholds).
+  - `references/rf-profiles-and-emi.md`: SI/dB equations, profile provenance (`verified_reference` vs `initial_estimate_verify_datasheet`), A2G multipath caveats (`arXiv:1707.04621`), regional ISM advisories, and GNSS *desense* checklist (`UBX-18010802`, `arXiv:2405.07611`).
 - `flight-software-sitl`
   - `scripts/frame_transform.py`: Exact `NED/FRD` <-> `ENU/FLU` vector & quaternion converter, Euler ZYX <-> quaternion (`euler`), `SENS_BOARD_ROT`/`AHRS_ORIENTATION` lookup (`board-rot`), WGS84 `LLA` <-> local `NED/ENU` (`lla`), and motor/blade-pass harmonic notch frequency & parameter generator (`notch`).
   - `scripts/uav_export.py`: Pure-stdlib exporter converting `uav_physics_sim.py` JSON specs (or `quad`/`hex`/`coax` presets) into Gazebo Harmonic `.sdf` (`MulticopterMotorModel` with commented near-hover/forward-flight estimates, CLI overrides, and `--hover-only`), ROS 2 `.urdf`, PX4 `CA_ROTOR*` (`.px4params` with per-cell `BAT1_V_*`), and ArduCopter `.parm` (linearized `MOT_THST_HOVER`, `ARMING_CHECK 1`), using exact Steiner inertia decomposition and `CW/CCW` yaw-sign validation.
@@ -84,6 +87,12 @@ python3 -B skills/powertrain-budget/scripts/battery_opt.py mass-tradeoff --cell 
 python3 -B skills/fixed-wing-vtol/scripts/fixed_wing_vtol.py analyze --preset quadplane_mapping
 python3 -B skills/fixed-wing-vtol/scripts/fixed_wing_vtol.py compare --preset quadplane_mapping
 python3 -B skills/fixed-wing-vtol/scripts/fixed_wing_vtol.py speed-sweep --preset fixed_wing_mapping --step-ms 1.0
+
+# RF link budget, Fresnel zone, 4/3 horizon & onboard GNSS coexistence
+python3 -B skills/rf-link-budget/scripts/rf_link_calc.py profiles
+python3 -B skills/rf-link-budget/scripts/rf_link_calc.py analyze --preset elrs_915_50hz --distance-km 10
+python3 -B skills/rf-link-budget/scripts/rf_link_calc.py fresnel --freq-mhz 2400 --distance-km 2 --d1-km 1
+python3 -B skills/rf-link-budget/scripts/rf_link_calc.py coexistence --tx-freq-mhz 1250 --tx2-freq-mhz 915 --separation-m 0.15
 ```
 
 ## Installation & Verification
@@ -121,7 +130,7 @@ agy plugin install https://github.com/Azmen1/drone-engineering-plugin
   agy --agent drone-aero-sim
   agy --agent drone-software
   ```
-- Inside an active CLI session, switch agents with `/agents`, or invoke any skill directly with `/uav-flight-physics-sim`, `/fixed-wing-vtol`, `/powertrain-budget`, `/structural-airframe-analysis`, `/pcb-hardware-review`, or `/flight-software-sitl`.
+- Inside an active CLI session, switch agents with `/agents`, or invoke any skill directly with `/uav-flight-physics-sim`, `/fixed-wing-vtol`, `/powertrain-budget`, `/structural-airframe-analysis`, `/pcb-hardware-review`, `/rf-link-budget`, or `/flight-software-sitl`.
 - Enable or disable the plugin globally at any time:
   ```bash
   agy plugin disable drone-engineering

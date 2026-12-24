@@ -129,6 +129,7 @@ Fase 2 (Módulo A: uav_export.py SDF/URDF/.parm)[Risco: médio-baixo | Reusa uav
 ---
 
 ### Fase 5 — Skill e Calculadora de RF Link Budget, Fresnel e EMI/GNSS (Módulo C)
+- **Status:** **Concluída** (`skills/rf-link-budget/scripts/rf_link_calc.py` + testes `check_rf_link_budget()` em `scripts/verify_plugin.py`).
 - **Objetivo e melhorias cobertas:** adicionar a skill `rf-link-budget` com script `rf_link_calc.py` cobrindo FSPL (ITU-R P.525), margem de *fade*, raio e folga de 60% da 1ª zona de Fresnel, perfis de rádio (ELRS 915/2,4, Crossfire, RFD900x, DJI O3, Microhard pMDDL2450, Doodle Labs RM-2450) e checklist de coexistência RF/GNSS *desense*. Cobre integralmente o **Módulo C**.
 - **Embasamento técnico:**
   - `Modulo-C-RF-Link-Budget-EMI.md`: equação FSPL ($20\log_{10} d_{\text{km}} + 20\log_{10} f_{\text{MHz}} + 32,45$), zona de Fresnel $F_1 = 17,32 \sqrt{d_1 d_2 / (f_{\text{GHz}} D)}$, tabelas oficiais ExpressLRS e meta de margem de `15–25 dB`.

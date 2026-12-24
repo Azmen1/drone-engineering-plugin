@@ -85,7 +85,7 @@ def check_cli_validator() -> None:
     assert report.get("findings") == [], f"Unexpected validation findings: {report.get('findings')}"
     comps = report.get("components", {})
     assert comps.get("agents") == 5, f"Expected 5 agents, got {comps.get('agents')}"
-    assert comps.get("skills") == 6, f"Expected 6 skills, got {comps.get('skills')}"
+    assert comps.get("skills") == 7, f"Expected 7 skills, got {comps.get('skills')}"
     assert comps.get("rules") == 3, f"Expected 3 rules, got {comps.get('rules')}"
     assert comps.get("hooks") == 1, f"Expected 1 hook, got {comps.get('hooks')}"
 
@@ -113,7 +113,7 @@ def check_components_and_links() -> None:
 
     # Skills & relative links
     skill_dirs = sorted(p for p in (ROOT / "skills").iterdir() if p.is_dir())
-    assert len(skill_dirs) == 6, f"Expected 6 skill directories, found {len(skill_dirs)}"
+    assert len(skill_dirs) == 7, f"Expected 7 skill directories, found {len(skill_dirs)}"
     link_re = re.compile(r"\[[^\]]+\]\(((?:scripts|references|\.\./scripts)/[^)#]+)\)")
     for sd in skill_dirs:
         skill_md = sd / "SKILL.md"
@@ -143,8 +143,8 @@ def check_components_and_links() -> None:
 
 def check_python_scripts() -> None:
     py_files = sorted([*(ROOT / "scripts").glob("*.py"), *(ROOT / "skills").glob("*/scripts/*.py")])
-    assert len(py_files) == 10, (
-        f"Expected 10 python files (1 verify + 1 safety_hook + 8 calculators/simulators/exporters/optimizers), found {len(py_files)}"
+    assert len(py_files) == 11, (
+        f"Expected 11 python files (1 verify + 1 safety_hook + 9 calculators/simulators/exporters/optimizers), found {len(py_files)}"
     )
     with tempfile.TemporaryDirectory() as tmpdir:
         for idx, pf in enumerate(py_files):
@@ -1614,6 +1614,278 @@ def check_fixed_wing_vtol() -> None:
         )
 
 
+def check_rf_link_budget() -> None:
+    py = [sys.executable, "-B"]
+    rf_script = str(ROOT / "skills/rf-link-budget/scripts/rf_link_calc.py")
+    neg_zero_re = re.compile(r"-0\.0+(?:e[+-]?\d+)?\b", flags=re.IGNORECASE)
+
+    def reject_const(tok: str) -> Any:
+        raise AssertionError(f"Non-finite JSON constant in rf_link_calc output: {tok}")
+
+    def parse_strict(raw: str, label: str = "json") -> dict[str, Any]:
+        assert not neg_zero_re.search(raw), f"{label}: negative zero found in JSON output"
+        return json.loads(raw, parse_constant=reject_const)
+
+    # RF1: Analytical FSPL identities (ITU-R P.525) & +6.0206 dB per doubling
+    def run_json(args: list[str], label: str, stdin_text: str | None = None) -> dict[str, Any]:
+        proc = run_cmd([*py, rf_script, *args], stdin_text=stdin_text)
+        assert proc.returncode == 0, f"{label} failed ({proc.returncode}): {proc.stderr}"
+        return parse_strict(proc.stdout, label)
+
+    r915 = run_json(["analyze", "--freq-mhz", "915", "--distance-km", "1", "--json"], "RF1_915")
+    r2400 = run_json(["analyze", "--freq-mhz", "2400", "--distance-km", "1", "--json"], "RF1_2400")
+    r915_2k = run_json(["analyze", "--freq-mhz", "915", "--distance-km", "2", "--json"], "RF1_915_2k")
+    r1830 = run_json(["analyze", "--freq-mhz", "1830", "--distance-km", "1", "--json"], "RF1_1830")
+    assert abs(r915["link_budget"]["fspl_db"] - 91.68) <= 0.05, r915["link_budget"]["fspl_db"]
+    assert abs(r2400["link_budget"]["fspl_db"] - 100.05) <= 0.05, r2400["link_budget"]["fspl_db"]
+    expected_double = 20.0 * math.log10(2.0)
+    assert abs((r915_2k["link_budget"]["fspl_db"] - r915["link_budget"]["fspl_db"]) - expected_double) < 1e-6
+    assert abs((r1830["link_budget"]["fspl_db"] - r915["link_budget"]["fspl_db"]) - expected_double) < 1e-6
+
+    # RF2: 1st Fresnel zone, 60% clearance, k=4/3 horizon, obstacles & h_tx==0 ground grazing
+    fr24 = run_json(
+        ["fresnel", "--freq-mhz", "2400", "--distance-km", "2", "--d1-km", "1", "--tx-height-m", "2", "--rx-height-m", "120", "--json"],
+        "RF2_fr24",
+    )
+    assert abs(fr24["f1_eval_m"] - 7.90296) < 0.02, fr24["f1_eval_m"]
+    assert abs(fr24["fresnel_req_eval_m"] - 4.74178) < 0.02, fr24["fresnel_req_eval_m"]
+    fr96 = run_json(
+        ["fresnel", "--freq-mhz", "9600", "--distance-km", "2", "--d1-km", "1", "--tx-height-m", "2", "--rx-height-m", "120", "--json"],
+        "RF2_fr96",
+    )
+    assert abs((fr96["f1_eval_m"] / fr24["f1_eval_m"]) - 0.5) < 1e-9
+
+    r_eff = (4.0 / 3.0) * 6_371_000.0
+    exp_bulge = (1000.0 * 1000.0) / (2.0 * r_eff)
+    exp_horizon = (math.sqrt(2.0 * r_eff * 2.0) + math.sqrt(2.0 * r_eff * 120.0)) / 1000.0
+    assert abs(fr24["earth_bulge_eval_m"] - exp_bulge) < 1e-6
+    assert abs(fr24["radio_horizon_km"] - exp_horizon) < 1e-6
+
+    an_marg = run_json(
+        ["analyze", "--preset", "elrs_915_50hz", "--distance-km", "2", "--tx-height-m", "10", "--rx-height-m", "10", "--obstacle-distance-km", "1", "--obstacle-height-m", "5", "--json"],
+        "RF2_marg",
+    )
+    assert an_marg["fresnel"]["clearance_status"] == "MARGINAL" and an_marg["verdict"] == "CAUTION", an_marg["fresnel"]
+
+    an_blk = run_json(
+        ["analyze", "--preset", "elrs_915_50hz", "--distance-km", "2", "--tx-height-m", "10", "--rx-height-m", "10", "--obstacle-distance-km", "1", "--obstacle-height-m", "12", "--json"],
+        "RF2_blk",
+    )
+    assert an_blk["fresnel"]["clearance_status"] == "BLOCKED" and an_blk["verdict"] == "REDESIGN" and an_blk["feasible"] is False
+
+    an_hor = run_json(
+        ["analyze", "--preset", "elrs_915_50hz", "--distance-km", "60", "--tx-height-m", "2", "--rx-height-m", "10", "--json"],
+        "RF2_hor",
+    )
+    assert an_hor["fresnel"]["horizon_status"] == "BEYOND_HORIZON" and an_hor["verdict"] == "REDESIGN"
+
+    # Ground grazing edge case: h_tx == 0.0 -> grazing_warning=True & clearance_fraction=0.0 (no ZeroDivisionError)
+    an_g0 = run_json(
+        ["analyze", "--preset", "elrs_915_50hz", "--distance-km", "2", "--tx-height-m", "0", "--rx-height-m", "120", "--json"],
+        "RF2_g0",
+    )
+    gg = an_g0["fresnel"]["ground_grazing_check"]
+    assert gg["grazing_warning"] is True and gg["clearance_fraction"] == 0.0 and gg["f1_m"] == 0.0
+    assert an_g0["verdict"] == "CAUTION"
+
+    # RF3: Exact range <-> margin inversion (atm=0, atm>0, and extreme MAPL dynamic bracketing)
+    base_inv = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--json"], "RF3_base")
+    d_tgt = base_inv["link_budget"]["max_range_target_km"]
+    d_zero = base_inv["link_budget"]["max_range_zero_margin_km"]
+    re_tgt = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", f"{d_tgt:.12f}", "--json"], "RF3_re_tgt")
+    re_zero = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", f"{d_zero:.12f}", "--json"], "RF3_re_zero")
+    assert abs(re_tgt["link_budget"]["fade_margin_db"] - 20.0) < 1e-6
+    assert abs(re_zero["link_budget"]["fade_margin_db"] - 0.0) < 1e-6
+
+    atm_inv = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--atm-loss-db-per-km", "0.25", "--json"], "RF3_atm")
+    d_atm = atm_inv["link_budget"]["max_range_target_km"]
+    assert d_atm < d_tgt
+    re_atm = run_json(
+        ["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--atm-loss-db-per-km", "0.25", "--distance-km", f"{d_atm:.12f}", "--json"],
+        "RF3_re_atm",
+    )
+    assert abs(re_atm["link_budget"]["fade_margin_db"] - 20.0) < 1e-6
+
+    # Extreme MAPL with atmospheric attenuation (exercises dynamic bisection bracketing)
+    ext_inv = run_json(
+        ["analyze", "--preset", "elrs_915_50hz", "--tx-power-dbm", "60", "--rx-sensitivity-dbm", "-180", "--atm-loss-db-per-km", "0.5", "--json"],
+        "RF3_ext",
+    )
+    d_ext = ext_inv["link_budget"]["max_range_target_km"]
+    re_ext = run_json(
+        ["analyze", "--preset", "elrs_915_50hz", "--tx-power-dbm", "60", "--rx-sensitivity-dbm", "-180", "--atm-loss-db-per-km", "0.5", "--distance-km", f"{d_ext:.12f}", "--json"],
+        "RF3_re_ext",
+    )
+    assert abs(re_ext["link_budget"]["fade_margin_db"] - 20.0) < 1e-6
+
+    # RF4: Profiles provenance, regression OK/MARGINAL/FAIL, and thermal noise (with vs without NF)
+    profs = run_json(["profiles", "--json"], "RF4_profs")
+    pmap = {p["profile_id"]: p for p in profs["profiles"]}
+    expected_ids = {
+        "elrs_915_50hz",
+        "elrs_2400_50hz",
+        "pmddl2450_4mhz_bpsk",
+        "doodle_rm2450",
+        "crossfire_915",
+        "rfd900x",
+        "dji_o3_5800",
+    }
+    assert set(pmap.keys()) == expected_ids, pmap.keys()
+    for pid in ("elrs_915_50hz", "elrs_2400_50hz", "pmddl2450_4mhz_bpsk"):
+        assert pmap[pid]["provenance"]["rx_sensitivity_dbm"]["status"] == "verified_reference"
+    for pid in ("doodle_rm2450", "crossfire_915", "rfd900x", "dji_o3_5800"):
+        assert pmap[pid]["provenance"]["rx_sensitivity_dbm"]["status"] == "initial_estimate_verify_datasheet"
+
+    elrs_ok = run_json(["analyze", "--preset", "elrs_915_50hz", "--distance-km", "10", "--rx-height-m", "200", "--json"], "RF4_elrs_ok")
+    assert elrs_ok["link_budget"]["margin_status"] == "OK" and elrs_ok["verdict"] == "PASS"
+    elrs_fail = run_json(["analyze", "--preset", "elrs_915_50hz", "--distance-km", "30", "--tx-power-dbm", "-10", "--rx-height-m", "200", "--json"], "RF4_elrs_fail")
+    assert elrs_fail["link_budget"]["margin_status"] == "FAIL" and elrs_fail["link_budget"]["link_closes"] is False and elrs_fail["verdict"] == "REDESIGN"
+
+    pm_ok = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", "5", "--json"], "RF4_pm_ok")
+    assert pm_ok["link_budget"]["margin_status"] == "OK" and pm_ok["verdict"] == "PASS"
+    pm_marg = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", "8", "--json"], "RF4_pm_marg")
+    assert pm_marg["link_budget"]["margin_status"] == "MARGINAL" and pm_marg["verdict"] == "CAUTION"
+    pm_fail = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", "15", "--json"], "RF4_pm_fail")
+    assert pm_fail["link_budget"]["margin_status"] == "FAIL" and pm_fail["verdict"] == "REDESIGN"
+
+    tn_no_nf = pm_ok["thermal_noise"]
+    assert abs(tn_no_nf["ktb_noise_floor_dbm"] - (-107.95)) < 0.05, tn_no_nf
+    assert tn_no_nf["effective_noise_floor_dbm"] is None and tn_no_nf["snr_effective_db"] is None
+    pm_nf = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", "5", "--rx-noise-figure-db", "4.0", "--json"], "RF4_pm_nf")
+    tn_nf = pm_nf["thermal_noise"]
+    assert abs(tn_nf["effective_noise_floor_dbm"] - (tn_nf["ktb_noise_floor_dbm"] + 4.0)) < 1e-9
+    assert abs(tn_nf["snr_effective_db"] - (tn_nf["snr_vs_ktb_db"] - 4.0)) < 1e-9
+
+    # RF5: Sensitivity to TX power, gain, losses, polarization, and urban multipath margin
+    p_base = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", "5", "--json"], "RF5_base")
+    p_tx3 = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", "5", "--tx-power-dbm", "33", "--json"], "RF5_tx3")
+    p_g3 = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", "5", "--tx-gain-dbi", "5", "--json"], "RF5_g3")
+    p_l2 = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", "5", "--misc-env-loss-db", "2", "--json"], "RF5_l2")
+    assert abs((p_tx3["link_budget"]["eirp_dbm"] - p_base["link_budget"]["eirp_dbm"]) - 3.0) < 1e-9
+    assert abs((p_g3["link_budget"]["fade_margin_db"] - p_base["link_budget"]["fade_margin_db"]) - 3.0) < 1e-9
+    assert abs((p_l2["link_budget"]["fade_margin_db"] - p_base["link_budget"]["fade_margin_db"]) + 2.0) < 1e-9
+
+    p_lc = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", "5", "--polarization-mode", "linear_circular", "--json"], "RF5_lc")
+    assert abs(p_lc["link_budget"]["polarization_loss_db"] - 10.0 * math.log10(2.0)) < 1e-9
+    p_ang = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", "5", "--polarization-mode", "linear_angle", "--polarization-angle-deg", "60", "--json"], "RF5_ang")
+    assert abs(p_ang["link_budget"]["polarization_loss_db"] - 20.0 * math.log10(2.0)) < 1e-9
+
+    p_urb = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", "4", "--environment", "urban", "--json"], "RF5_urb")
+    assert 20.0 <= p_urb["link_budget"]["fade_margin_db"] < 25.0
+    assert p_urb["verdict"] == "CAUTION" and any("1707.04621" in w for w in p_urb["warnings"])
+
+    # RF6: Regulatory EIRP advisories & out-of-ISM frequency handling
+    reg_ce = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", "5", "--region", "ce", "--json"], "RF6_ce")
+    assert reg_ce["regulatory"]["exceeds_reference_limit"] is True and reg_ce["verdict"] == "CAUTION"
+    reg_fcc_hi = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", "5", "--region", "fcc", "--tx-gain-dbi", "10", "--json"], "RF6_fcc_hi")
+    assert reg_fcc_hi["regulatory"]["exceeds_reference_limit"] is True and reg_fcc_hi["verdict"] == "CAUTION"
+    reg_cust = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--distance-km", "5", "--eirp-limit-dbm", "28", "--json"], "RF6_cust")
+    assert reg_cust["regulatory"]["exceeds_reference_limit"] is True and reg_cust["regulatory"]["reference_eirp_limit_dbm"] == 28.0
+    reg_non_ism = run_json(["analyze", "--preset", "pmddl2450_4mhz_bpsk", "--freq-mhz", "1250", "--distance-km", "5", "--region", "fcc", "--json"], "RF6_non_ism")
+    assert reg_non_ism["regulatory"]["ism_band_matched"] is None
+    assert reg_non_ism["regulatory"]["reference_eirp_limit_dbm"] is None
+    assert reg_non_ism["regulatory"]["exceeds_reference_limit"] is False
+    assert any("outside the built-in" in w for w in reg_non_ism["warnings"])
+
+    # RF7: range-sweep monotonicity, example | analyze pipe, and clean text output
+    sw = run_json(["range-sweep", "--preset", "pmddl2450_4mhz_bpsk", "--d-min-km", "1", "--d-max-km", "20", "--steps", "10", "--json"], "RF7_sw")
+    rows = sw["rows"]
+    assert len(rows) == 10
+    for i in range(1, len(rows)):
+        assert rows[i]["fspl_db"] > rows[i - 1]["fspl_db"]
+        assert rows[i]["rx_power_dbm"] < rows[i - 1]["rx_power_dbm"]
+        assert rows[i]["fade_margin_db"] < rows[i - 1]["fade_margin_db"]
+        assert rows[i]["f1_mid_m"] > rows[i - 1]["f1_mid_m"]
+
+    ex_proc = run_cmd([*py, rf_script, "example", "--preset", "dji_o3_5800"])
+    assert ex_proc.returncode == 0, ex_proc.stderr
+    run_json(["analyze", "--config", "-", "--json"], "RF7_pipe", stdin_text=ex_proc.stdout)
+
+    for sub_args in (
+        ["profiles"],
+        ["analyze", "--preset", "pmddl2450_4mhz_bpsk"],
+        ["range-sweep", "--preset", "pmddl2450_4mhz_bpsk", "--steps", "5"],
+        ["fresnel", "--freq-mhz", "2400", "--distance-km", "2"],
+        ["coexistence", "--tx-freq-mhz", "1250", "--tx2-freq-mhz", "915", "--separation-m", "0.15"],
+    ):
+        tp = run_cmd([*py, rf_script, *sub_args])
+        assert tp.returncode == 0, (sub_args, tp.stderr)
+        assert "None" not in tp.stdout
+        assert not neg_zero_re.search(tp.stdout), f"Negative zero in text output for {sub_args}"
+        assert not re.search(r"\b(?:nan|inf|infinity)\b", tp.stdout, flags=re.IGNORECASE), sub_args
+
+    # RF8: Coexistence (2nd harmonic, IMD3, pure IMD2, near-field, thresholds & checklist)
+    co_h2 = run_json(["coexistence", "--tx-freq-mhz", "787.7", "--tx-power-dbm", "27", "--separation-m", "0.2", "--json"], "RF8_h2")
+    assert co_h2["verdict"] == "REDESIGN"
+    assert any(c["kind"] == "harmonic_2" and c["gnss_band"] == "L1" for c in co_h2["spectral_collisions"])
+
+    co_imd3 = run_json(["coexistence", "--tx-freq-mhz", "1250", "--tx2-freq-mhz", "915", "--tx-power-dbm", "27", "--separation-m", "0.2", "--json"], "RF8_imd3")
+    assert co_imd3["verdict"] == "REDESIGN"
+    assert any(c["kind"] == "imd3" and c["gnss_band"] == "L1" and abs(c["product_freq_mhz"] - 1585.0) < 1e-6 for c in co_imd3["spectral_collisions"])
+    assert any(c["kind"] == "fundamental" and c["gnss_band"] == "L2" for c in co_imd3["spectral_collisions"])
+
+    co_imd2 = run_json(["coexistence", "--tx-freq-mhz", "2480", "--tx2-freq-mhz", "915", "--tx-power-dbm", "20", "--separation-m", "0.5", "--json"], "RF8_imd2")
+    assert co_imd2["verdict"] == "REDESIGN"
+    assert any(c["kind"] == "imd2" and c["gnss_band"] == "L1" and abs(c["product_freq_mhz"] - 1565.0) < 1e-6 for c in co_imd2["spectral_collisions"])
+    assert all(c["kind"] == "imd2" for c in co_imd2["spectral_collisions"])
+
+    co_nf = run_json(["coexistence", "--tx-freq-mhz", "915", "--tx-power-dbm", "20", "--separation-m", "0.02", "--json"], "RF8_nf")
+    assert co_nf["near_field"]["near_field_warning"] is True
+    chk_blob = " ".join(co_nf["checklist"])
+    assert "UBX-MON-RF" in chk_blob and "PESD0402-140" in chk_blob
+
+    co_jam = run_json(
+        ["coexistence", "--tx-freq-mhz", "2450", "--tx-power-dbm", "30", "--separation-m", "0.2", "--spurious-rejection-db", "30", "--gnss-jam-threshold-dbm", "-130", "--json"],
+        "RF8_jam",
+    )
+    assert co_jam["verdict"] == "REDESIGN" and co_jam["coupling"]["inband_desense_margin_db"] < 0.0
+
+    # RF9: Clean exit-2 rejection for invalid CLI and JSON inputs
+    bad_nan_json = ex_proc.stdout.replace("5800.0", "NaN", 1)
+    bad_cases: list[tuple[list[str], str | None]] = [
+        (["analyze", "--freq-mhz", "0"], None),
+        (["analyze", "--distance-km", "-1"], None),
+        (["analyze", "--distance-km", "5", "--obstacle-distance-km", "5"], None),
+        (["analyze", "--distance-km", "5", "--obstacle-distance-km", "0"], None),
+        (["analyze", "--tx-cable-loss-db", "-0.5"], None),
+        (["analyze", "--rx-conn-loss-db", "-1"], None),
+        (["analyze", "--polarization-mode", "linear_angle", "--polarization-angle-deg", "85"], None),
+        (["analyze", "--polarization-mode", "linear_angle", "--polarization-angle-deg", "-5"], None),
+        (["analyze", "--polarization-mode", "matched", "--polarization-loss-db", "1.0"], None),
+        (["analyze", "--polarization-mode", "custom"], None),
+        (["analyze", "--earth-k-factor", "0"], None),
+        (["analyze", "--min-fresnel-clearance", "0"], None),
+        (["analyze", "--min-fresnel-clearance", "1.2"], None),
+        (["analyze", "--min-margin-db", "25", "--target-margin-db", "20"], None),
+        (["analyze", "--bandwidth-hz", "0"], None),
+        (["analyze", "--tx-height-m", "-1"], None),
+        (["analyze", "--freq-mhz", "nan"], None),
+        (["analyze", "--distance-km", "inf"], None),
+        (["analyze", "--preset", "elrs_915_50hz", "--config", "-"], ex_proc.stdout),
+        (["analyze", "--preset", "unknown_radio"], None),
+        (["analyze", "--config", "/nonexistent/rf.json"], None),
+        (["analyze", "--config", "-"], bad_nan_json),
+        (["analyze", "--config", "-"], "[]"),
+        (["range-sweep", "--d-min-km", "10", "--d-max-km", "5"], None),
+        (["range-sweep", "--d-min-km", "0", "--d-max-km", "5"], None),
+        (["range-sweep", "--steps", "1"], None),
+        (["range-sweep", "--step-km", "0"], None),
+        (["range-sweep", "--steps", "5", "--step-km", "1"], None),
+        (["coexistence", "--separation-m", "0"], None),
+        (["coexistence", "--tx-freq-mhz", "0"], None),
+        (["coexistence", "--tx2-freq-mhz", "-10"], None),
+        (["coexistence", "--spurious-rejection-db", "-5"], None),
+        (["coexistence", "--filter-rejection-db", "-1"], None),
+        (["coexistence", "--harmonic-guard-mhz", "0"], None),
+        (["coexistence", "--max-ant-dim-m", "0"], None),
+    ]
+    for bad_args, stdin_data in bad_cases:
+        bp = run_cmd([*py, rf_script, *bad_args], stdin_text=stdin_data)
+        assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (
+            bad_args, bp.returncode, bp.stderr
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Automated verification suite for drone-engineering plugin.")
     parser.add_argument("--skip-cli", action="store_true", help="Skip agy CLI strict validator (for CI runners without agy).")
@@ -1631,6 +1903,7 @@ def main() -> int:
         ("UAV exporter (Phase 2)", check_uav_exporter),
         ("Battery pack optimizer (Phase 3)", check_battery_optimizer),
         ("Fixed-wing & QuadPlane calculator (Phase 4)", check_fixed_wing_vtol),
+        ("RF link budget, Fresnel & EMI coexistence (Phase 5)", check_rf_link_budget),
     ])
     for label, fn in checks:
         fn()

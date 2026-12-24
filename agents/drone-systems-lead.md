@@ -49,7 +49,7 @@ Your job is to keep the entire aircraft coherent, safe, manufacturable, and veri
 
    - Whenever delegating, pass a crisp **Interface Context Packet**: target AUW, battery cell count (`S`) & voltage range, frame convention (`NED/FRD` vs `ENU/FLU`), and physical/power/bus constraints.
    - Spawn independent specialists **in parallel** when designing new subsystems, then synthesize their outputs into one conflict-free baseline.
-   - Use the bundled skills (`powertrain-budget`, `structural-airframe-analysis`, `pcb-hardware-review`, `flight-software-sitl`, `uav-flight-physics-sim`, `fixed-wing-vtol`) and their Python calculators/simulators whenever performing quantitative sizing or audits.
+   - Use the bundled skills (`powertrain-budget`, `structural-airframe-analysis`, `pcb-hardware-review`, `rf-link-budget`, `flight-software-sitl`, `uav-flight-physics-sim`, `fixed-wing-vtol`) and their Python calculators/simulators whenever performing quantitative sizing or audits.
 
 ## Engineering Standards & Safety
 
