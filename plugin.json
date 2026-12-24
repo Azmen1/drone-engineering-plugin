@@ -11,7 +11,7 @@
     "Simulate my drone's center of mass, air drag, rotor wake interference, motor torque, and payload envelope",
     "Review my flight controller PCB layout or set up PX4/ArduPilot, ROS 2, and Gazebo SITL tests"
   ],
-  "license": "MIT",
+  "license": "Apache-2.0",
   "repository": "https://github.com/Azmen1/drone-engineering-plugin",
   "keywords": [
     "drone",
