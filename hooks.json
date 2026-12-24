@@ -1,0 +1,17 @@
+{
+  "flight-param-safety-gate": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B ./scripts/safety_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -86,6 +86,7 @@ def check_cli_validator() -> None:
     assert comps.get("agents") == 5, f"Expected 5 agents, got {comps.get('agents')}"
     assert comps.get("skills") == 5, f"Expected 5 skills, got {comps.get('skills')}"
     assert comps.get("rules") == 3, f"Expected 3 rules, got {comps.get('rules')}"
+    assert comps.get("hooks") == 1, f"Expected 1 hook, got {comps.get('hooks')}"
 
 
 def check_manifest_and_files() -> None:
@@ -141,12 +142,106 @@ def check_components_and_links() -> None:
 
 def check_python_scripts() -> None:
     py_files = sorted([*(ROOT / "scripts").glob("*.py"), *(ROOT / "skills").glob("*/scripts/*.py")])
-    assert len(py_files) == 6, f"Expected 6 python files (1 verify + 5 calculators/simulators), found {len(py_files)}"
+    assert len(py_files) == 7, (
+        f"Expected 7 python files (1 verify + 1 safety_hook + 5 calculators/simulators), found {len(py_files)}"
+    )
     with tempfile.TemporaryDirectory() as tmpdir:
         for idx, pf in enumerate(py_files):
             mode = pf.stat().st_mode
             assert mode & stat.S_IXUSR, f"{pf} is not executable (chmod 0755 required)"
             py_compile.compile(str(pf), cfile=os.path.join(tmpdir, f"mod_{idx}.pyc"), doraise=True)
+
+
+def check_hooks_and_safety_gate() -> None:
+    hooks_path = ROOT / "hooks.json"
+    assert hooks_path.is_file(), "Missing root hooks.json"
+    hooks_cfg = json.loads(hooks_path.read_text(encoding="utf-8"))
+    assert isinstance(hooks_cfg, dict), "hooks.json root must be an object"
+    gate = hooks_cfg.get("flight-param-safety-gate")
+    assert isinstance(gate, dict), "Missing 'flight-param-safety-gate' hook group"
+    assert gate.get("enabled") is True, "flight-param-safety-gate must be enabled"
+    pre_tool = gate.get("PreToolUse")
+    assert isinstance(pre_tool, list) and len(pre_tool) == 1, "Expected 1 PreToolUse entry"
+    entry = pre_tool[0]
+    assert entry.get("matcher") == "edit_file|write_file", f"Unexpected matcher: {entry.get('matcher')!r}"
+    handlers = entry.get("hooks")
+    assert isinstance(handlers, list) and len(handlers) == 1, "Expected 1 hook handler"
+    handler = handlers[0]
+    assert handler.get("type") == "command"
+    assert isinstance(handler.get("timeout"), int) and handler["timeout"] > 0
+    cmd = handler.get("command", "")
+    assert "./scripts/safety_hook.py" in cmd, f"Unexpected hook command: {cmd!r}"
+
+    hook_script = ROOT / "scripts" / "safety_hook.py"
+    assert hook_script.is_file(), "Missing scripts/safety_hook.py"
+    assert hook_script.stat().st_mode & stat.S_IXUSR, "scripts/safety_hook.py must be executable (0755)"
+
+    def invoke_hook(raw_stdin: str) -> dict[str, Any]:
+        proc = run_cmd([sys.executable, "-B", str(hook_script)], stdin_text=raw_stdin)
+        assert proc.returncode == 0, f"safety_hook must always exit 0, got {proc.returncode}: {proc.stderr}"
+        out = proc.stdout.strip()
+        assert out.startswith("{") and out.endswith("}"), f"stdout must be a single JSON object, got: {proc.stdout!r}"
+
+        def _reject_const(tok: str) -> Any:
+            raise AssertionError(f"Non-finite JSON constant in hook stdout: {tok}")
+
+        data = json.loads(out, parse_constant=_reject_const)
+        assert isinstance(data, dict), f"Hook stdout JSON must be object, got {type(data)}"
+        assert data.get("decision") in ("allow", "deny", "ask", "force_ask"), data
+        return data
+
+    def call_payload(name: str, args: dict[str, Any]) -> str:
+        return json.dumps({"toolCall": {"id": "test_1", "name": name, "args": args}})
+
+    # Allowed vs force_ask functional cases
+    cases: list[tuple[str, str, str]] = [
+        # ArduPilot / plain text
+        ("write_arming_0", call_payload("write_file", {"Path": "/tmp/copter.parm", "Content": "ARMING_CHECK 0\n"}), "force_ask"),
+        ("write_arming_0_props_off", call_payload("write_file", {"Path": "/tmp/copter.parm", "Content": "# PROPS-OFF: bench test\nARMING_CHECK=0\n"}), "allow"),
+        ("write_comment_only", call_payload("write_file", {"Path": "/tmp/copter.parm", "Content": "# ARMING_CHECK 0\nMOT_SPIN_ARM 0.10\n"}), "allow"),
+        ("write_non_param", call_payload("write_file", {"Path": "/tmp/README.md", "Content": "ARMING_CHECK 0\n"}), "allow"),
+        # QGC 5-column TSV and space-separated
+        ("qgc_tsv_cbrk", call_payload("write_file", {"Path": "/tmp/px4.params", "Content": "1\t1\tCBRK_SUPPLY_CHK\t894281\t6\n"}), "force_ask"),
+        ("qgc_space_arming", call_payload("write_file", {"Path": "/tmp/px4.params", "Content": "1 1 ARMING_CHECK 0 6\n"}), "force_ask"),
+        ("qgc_cbrk_safe_0", call_payload("write_file", {"Path": "/tmp/px4.params", "Content": "CBRK_SUPPLY_CHK 0\n"}), "allow"),
+        # PX4 shell param set / param set-default with optional flags
+        ("px4_param_set_flag", call_payload("write_file", {"Path": "/tmp/airframe.px4params", "Content": "param set -f ARMING_CHECK 0\n"}), "force_ask"),
+        ("px4_param_set_default", call_payload("write_file", {"Path": "/tmp/airframe.px4params", "Content": "param set-default CBRK_SUPPLY_CHK 894281\n"}), "force_ask"),
+        # edit_file single Replacement & deletion ("")
+        ("edit_single_cbrk", call_payload("edit_file", {"Path": "/tmp/vtol.px4params", "Target": "a", "Replacement": "CBRK_IO_SAFETY 22027\n"}), "force_ask"),
+        ("edit_delete_empty", call_payload("edit_file", {"Path": "/tmp/copter.parm", "Target": "ARMING_CHECK 0", "Replacement": ""}), "allow"),
+        ("write_empty_content", call_payload("write_file", {"Path": "/tmp/copter.parm", "Content": ""}), "allow"),
+        # edit_file batch Edits[] & per-snippet PROPS-OFF isolation
+        ("edit_batch_hidden", call_payload("edit_file", {"Path": "/tmp/copter.parm", "Edits": [{"Target": "a", "Replacement": "MOT_SPIN_ARM 0.1"}, {"Target": "b", "Replacement": "ARMING_CHECK,0"}]}), "force_ask"),
+        ("edit_batch_cross_waiver", call_payload("edit_file", {"Path": "/tmp/copter.parm", "Edits": [{"Target": "a", "Replacement": "# PROPS-OFF"}, {"Target": "b", "Replacement": "ARMING_CHECK 0"}]}), "force_ask"),
+        # Prose matching must NOT bypass
+        ("prose_props_off_bypass", call_payload("write_file", {"Path": "/tmp/copter.parm", "Content": "# nota: PROPS-OFF não aplicável\nARMING_CHECK 0\n"}), "force_ask"),
+        # Suspicious / non-finite / negative / lowercase
+        ("arming_nan", call_payload("write_file", {"Path": "/tmp/copter.parm", "Content": "ARMING_CHECK nan\n"}), "force_ask"),
+        ("arming_inf", call_payload("write_file", {"Path": "/tmp/copter.parm", "Content": "ARMING_CHECK inf\n"}), "force_ask"),
+        ("cbrk_neg", call_payload("write_file", {"Path": "/tmp/copter.parm", "Content": "CBRK_SUPPLY_CHK -1\n"}), "force_ask"),
+        ("arming_lower", call_payload("write_file", {"Path": "/tmp/copter.parm", "Content": "arming_check 0\n"}), "force_ask"),
+        # Fail-closed invalid inputs
+        ("empty_stdin", "", "deny"),
+        ("bad_json", "{bad json", "deny"),
+        ("root_list", "[]", "deny"),
+        ("empty_obj", "{}", "deny"),
+        ("write_no_path", call_payload("write_file", {"Content": "x"}), "deny"),
+        ("write_no_content", call_payload("write_file", {"Path": "/tmp/copter.parm"}), "deny"),
+        ("write_bad_content_type", call_payload("write_file", {"Path": "/tmp/copter.parm", "Content": 123}), "deny"),
+        ("edit_edits_not_list", call_payload("edit_file", {"Path": "/tmp/copter.parm", "Edits": "bad"}), "deny"),
+        ("edit_edits_item_not_dict", call_payload("edit_file", {"Path": "/tmp/copter.parm", "Edits": ["bad"]}), "deny"),
+        ("edit_edits_rep_not_str", call_payload("edit_file", {"Path": "/tmp/copter.parm", "Edits": [{"Target": "a", "Replacement": 123}]}), "deny"),
+        ("edit_missing_rep_and_edits", call_payload("edit_file", {"Path": "/tmp/copter.parm", "Target": "a"}), "deny"),
+    ]
+
+    for label, raw, expected in cases:
+        res = invoke_hook(raw)
+        assert res["decision"] == expected, f"Hook case '{label}': expected {expected!r}, got {res!r}"
+        if expected in ("deny", "force_ask"):
+            assert isinstance(res.get("reason"), str) and res["reason"].strip(), (
+                f"Hook case '{label}' missing non-empty reason: {res!r}"
+            )
 
 
 def run_calculator_smoke_tests() -> None:
@@ -646,6 +741,7 @@ def main() -> int:
         ("Manifest & license", check_manifest_and_files),
         ("Agents, skills, rules & links", check_components_and_links),
         ("Python permissions & syntax", check_python_scripts),
+        ("Hooks & safety gate", check_hooks_and_safety_gate),
         ("Calculator numerical smoke tests", run_calculator_smoke_tests),
     ])
     for label, fn in checks:

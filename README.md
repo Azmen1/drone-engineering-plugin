@@ -44,6 +44,13 @@ Activated **only** when matching engineering files are in context (zero pollutio
 - `cad-dfm-hygiene.md` (`**/*.scad, **/*.FCStd, **/*.FCMacro, **/*.fcmacro, **/*.step, **/*.stp, **/*.stl, **/*.3mf, **/*.dxf`)
 - `flight-firmware-safety.md` (`**/*.parm, **/*.params, **/*.px4params, **/px4*.cmake, **/uorb/**/*.msg, **/mavlink/**/*.xml, **/*.urdf, **/*.xacro, **/*.sdf, **/*.world`)
 
+### Safety Hooks (`hooks.json`)
+
+A native Antigravity `PreToolUse` hook (`flight-param-safety-gate` → `scripts/safety_hook.py`) intercepts `edit_file` and `write_file` on `.parm`, `.params`, and `.px4params` files using pure Python 3 stdlib in **fail-closed** mode (always exits `0` with `{"decision": "deny"}` on malformed payloads or internal errors):
+
+- Triggers `force_ask` when disabling safety checks (`ARMING_CHECK` set to `0`/non-numeric, or `CBRK_*` set to non-zero/non-numeric) across ArduPilot, QGC 5-column (TSV/space), and PX4 `param set`/`param set-default` syntax.
+- Evaluates each `Edits[]` item independently and requires a **dedicated** `# PROPS-OFF` (or `// PROPS-OFF`) comment inside the same snippet to waive bench-only overrides (prose mentions do not bypass the gate).
+
 ## Physics Simulator Quick Examples
 
 ```bash
