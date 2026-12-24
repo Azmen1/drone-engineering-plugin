@@ -1,0 +1,31 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "drone-engineering",
+  "displayName": "Drone Engineering",
+  "version": "1.3.5",
+  "author": "pitter",
+  "logo": "assets/logo.svg",
+  "description": "Multi-agent UAV engineering suite for CAD/structures, PCB hardware, aerodynamics/wake simulation, embedded firmware, PX4/ArduPilot, and ROS 2.",
+  "suggestedPrompts": [
+    "Design a UAV system architecture with mass, thrust-to-weight, power, and flight-time budgets",
+    "Simulate my drone's center of mass, air drag, rotor wake interference, motor torque, and payload envelope",
+    "Review my flight controller PCB layout or set up PX4/ArduPilot, ROS 2, and Gazebo SITL tests"
+  ],
+  "license": "MIT",
+  "repository": "https://github.com/Azmen1/drone-engineering-plugin",
+  "keywords": [
+    "drone",
+    "uav",
+    "aerodynamics",
+    "simulation",
+    "px4",
+    "ardupilot",
+    "mavlink",
+    "ros2",
+    "embedded",
+    "stm32",
+    "kicad",
+    "cad",
+    "robotics"
+  ]
+}

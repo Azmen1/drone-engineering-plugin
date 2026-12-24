@@ -1,0 +1,57 @@
+---
+name: pcb-hardware-review
+description: >-
+  Structured schematic and PCB layout review checklist for drone flight
+  controllers, PDBs, ESCs, and avionics boards (KiCad, Altium, EasyEDA).
+  Use when reviewing schematics, PCB layouts, BOMs, or preparing for first power-on.
+---
+
+# UAV Schematic & PCB Hardware Review Workflow
+
+Run this systematic audit whenever reviewing drone electronics (`.kicad_sch`, `.kicad_pcb`, PDFs/netlists, or design descriptions). Use [scripts/pcb_trace_calc.py](scripts/pcb_trace_calc.py) (`trace`, `i2c`, `divider`, `shunt`) to verify IPC-2221/IPC-2152 plane-coupled trace widths, stitching via count, HV clearances, cumulative parallel I2C pull-ups, ADC battery dividers (`BATT_VOLT_MULT`/`BAT1_V_DIV`), and current-sense shunt scaling (`BATT_AMP_PERVLT`), and consult [references/drone-bus-specs.md](references/drone-bus-specs.md) for Pixhawk/Dronecode JST-GH pinouts and bus design rules. Classify every finding as **Critical** (will damage hardware or prevent boot/flight), **Major** (reliability, noise, or thermal risk), or **Minor** (DFM/maintainability improvement).
+
+## 1. Power Tree & Protection Audit
+
+- **Input protection**: Check max battery voltage (`S * 4.25 V` for LiPo, `4.35 V` for LiHV) plus inductive ESC kickback headroom (`>= 1.5x` peak rail rating on buck converter `Vin_max` and input caps).
+- **Transient & reverse polarity**: Verify TVS diode standoff/clamping voltage, low-ESR bulk capacitance on high-current rails, and reverse-polarity protection on logic/PDB inputs.
+- **Regulation & isolation**:
+  - Dedicated low-noise LDO post-regulation for IMU, barometer, magnetometer, and analog `VDDA/VREF+`.
+  - Companion computer (e.g., Raspberry Pi / Jetson) powered from a separate high-current regulator so brownouts or surge loads cannot reset the flight controller MCU.
+  - Current/voltage sense divider ratings, ADC input clamping (`<= 3.3 V`), and Kelvin sensing on shunt resistors.
+
+## 2. High-Current Layout & Thermal Integrity
+
+- Verify copper weight (`1 oz` vs `2 oz+`), trace/polygon width (IPC-2152 for expected temperature rise), and via stitching across layers for battery and motor-phase paths.
+- Check clearances/creepage between `VBAT+` and `GND` (especially on `6S-12S` designs and near carbon-fiber mounting holes).
+- Confirm mounting holes are electrically isolated (or explicitly grounded where intended) with keep-out clearance for M2/M3 screw heads and standoffs.
+
+## 3. MCU, Clocks & Avionics Buses
+
+- **MCU essentials**: All `VDD/VSS` pins decoupled with `100 nF` close to pins + bulk cap, `VDDA` filtered, `VCAP` capacitors per STM32 datasheet, `NRST` pull-up/cap, `BOOT0` defined state, SWD (`SWDIO`, `SWCLK`, `NRST`, `GND`) exposed for debugging.
+- **Clocks**: Short, guarded HSE crystal traces with matched load capacitors and unbroken ground reference underneath.
+- **SPI (IMUs / Flash / OSD)**: Separate high-rate IMU SPI bus from slow peripherals where possible; short traces, clean ground return, dedicated `CS` pull-ups so peripherals don't clash during MCU reset.
+- **I2C**: Appropriate pull-up resistors (`2.2k - 4.7k` typical for 3.3V) placed once per bus (avoid double pull-ups across modules), voltage-level compatibility.
+- **DroneCAN / CAN FD**: Proper transceiver (`3.3 V` or level-shifted), `120 Ω` selectable/end termination, differential pair routing (`120 Ω` nominal), ESD diode array rated for CAN bus capacitance.
+- **UART / RC / Telemetry**: Verify TX-to-RX crossover on connectors, ESD protection on external connectors, and logic-level matching (`3.3 V` vs `5 V`).
+
+## 4. Sensor Hygiene & RF/EMI Coexistence
+
+- **IMU placement**: Near board center/mounting symmetry, away from switching inductors, high `di/dt` buck loops, and mechanical stress concentrators.
+- **Barometer**: Shielded from prop-wash/direct airflow and heat sources (LDOs/buck/VTX); check for acoustic/light sensitivity (foam cover plan).
+- **Magnetometer**: Keep far from high-current traces and ferromagnetic components (inductors, steel screws, buzzers); prefer external mast-mounted compass on high-current drones.
+- **RF/Antenna**: Controlled impedance (`50 Ω`) for RF traces, solid ground reference, antenna keep-out zone clear of copper pours and carbon fiber.
+
+## 5. Safe Bench Bring-Up Checklist
+
+Include a brief bring-up sequence when the board is ready for hardware testing:
+1. Visual inspection under magnification (solder bridges, IC pin-1 orientation, polarized caps/diodes).
+2. Multimeter resistance check (`VBAT`, `5 V`, `3.3 V` to `GND`) before applying power.
+3. First power-on with a current-limited bench PSU (e.g., `100-200 mA` limit) or smoke stopper, **with motors/ESCs disconnected**.
+4. Verify all rails and ripple with an oscilloscope, then verify SWD connection and sensor `WHO_AM_I` registers.
+
+## 6. Output Format
+
+Deliver:
+1. Prioritized Findings Table (`Severity | Subsystem | Location/Component | Issue | Recommended Fix`).
+2. Verification gaps (missing datasheet checks, unverified pinmux/DMA conflicts).
+3. Concise bring-up & test plan.

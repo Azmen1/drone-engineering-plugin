@@ -1,0 +1,103 @@
+# Drone Engineering — Antigravity Plugin
+
+A multi-agent Google Antigravity plugin for end-to-end UAV / drone development spanning **systems engineering**, **mechanical/structural design**, **electronics/PCB hardware**, **aerodynamics & 6-DOF flight-physics simulation**, and **flight software/autonomy**.
+
+## What's Included
+
+### Agents (`agents/`)
+
+All 5 agents are configured with `mainAgent: true` (selectable directly via `/agents` or `agy --agent <name>`), and the four domain specialists also run with `subagent: true` so the systems lead can delegate work in parallel with clean, isolated context.
+
+| Agent | Role | Focus |
+| --- | --- | --- |
+| `drone-systems-lead` | Systems Engineer / Coordinator | Requirements, coupled mass/CG/power/link budgets, trade studies, interface control (ICD), and delegating deep work to specialists. |
+| `drone-structural` | Structural & Mechanical Specialist | Airframe geometry, CAD scripting (FreeCAD/OpenSCAD/Fusion/SolidWorks), 3D printing & CNC/CFRP DFM, CG/inertia, arm bending/resonance, and vibration isolation. |
+| `drone-hardware` | Electronics & Hardware Specialist | Powertrain sizing, KiCad/Altium/EasyEDA schematics & PCBs, power distribution, buses (DroneCAN/UART/SPI/I2C), RF/EMI, and electrical bring-up. |
+| `drone-aero-sim` | Aerodynamics & Physics Simulation Specialist | 3D CG/payload trim, parasitic drag polars, rotor-rotor/coaxial wake interference, motor thrust/torque/voltage-sag margins, motor-out redundancy, and 6-DOF gust stability. |
+| `drone-software` | Flight Software & Autonomy Specialist | ArduPilot/PX4/MAVLink, custom embedded firmware (STM32/ESP32 in C/C++/Rust), control/estimation (PID/EKF), ROS 2, computer vision, and Gazebo/SITL verification. |
+
+### Skills, Calculators & Reference Docs (`skills/`)
+
+Loaded progressively on demand:
+
+- `uav-flight-physics-sim`
+  - `scripts/uav_physics_sim.py`: Pure-Python aerodynamics, CG/payload sweep, rotor-wake interference (with skewed wake and per-rotor `c_tau` yaw balancing), enforced motor/battery/RPM/Mach limits, speed polar (`V_gnd` vs `V_air`), motor-out feasibility, and 6-DOF RK4 gust/payload-drop simulator with per-step torque/current/sag tracking.
+  - `references/aero-wake-models.md`: FRD/NED equations, ISA atmosphere & speed of sound, Glauert induced-velocity model, wake interference penalties, motor/battery sag equations, and validity boundaries.
+- `powertrain-budget`
+  - `scripts/powertrain_calc.py`: Deterministic AUW, ISA-adjusted TWR, motor-out TWR, disk loading, hover/peak current, pack IR sag, usable Wh, flight time, temperature-aware tip speed, AWG voltage drop, and connector calculator.
+  - `references/standard-components.md`: Silicone wire AWG ampacity, XT/MR/AS connector ratings, LiPo/LiHV/Li-Ion cell curves, and target TWR guidelines.
+- `structural-airframe-analysis`
+  - `scripts/arm_cg_calc.py`: 3D Center of Gravity, Parallel-Axis Moments of Inertia (`Ixx`, `Iyy`, `Izz` with cuboid/cylinder self-inertia), cantilever arm bending + torsional von Mises stress, safety factor, 1x/peak tip deflection, and 1st natural frequency vs hover-to-max RPM operating-band resonance.
+  - `references/materials-and-mounts.md`: CFRP/Al/3D-print properties, standard stack/motor bolt patterns, heat-set insert dimensions, and CFRP edge rules.
+- `pcb-hardware-review`
+  - `scripts/pcb_trace_calc.py`: IPC-2221/IPC-2152 plane-coupled trace width, stitching vias, HV clearance, I2C pull-up window with cumulative parallel check, battery ADC divider (`BATT_VOLT_MULT`/`BAT1_V_DIV` + power), and current-sense `shunt` calculator (`BATT_AMP_PERVLT`).
+  - `references/drone-bus-specs.md`: Pixhawk/Dronecode JST-GH pinouts, DroneCAN/SPI/I2C routing rules, and power-tree isolation best practices.
+- `flight-software-sitl`
+  - `scripts/frame_transform.py`: Exact `NED/FRD` <-> `ENU/FLU` vector & quaternion converter, Euler ZYX <-> quaternion (`euler`), `SENS_BOARD_ROT`/`AHRS_ORIENTATION` lookup (`board-rot`), WGS84 `LLA` <-> local `NED/ENU` (`lla`), and motor/blade-pass harmonic notch frequency & parameter generator (`notch`).
+  - `references/frames-and-failsafes.md`: Coordinate frame conventions and PX4 vs ArduPilot safety/EKF/notch parameter map.
+
+### Glob-Scoped Context Rules (`rules/`)
+
+Activated **only** when matching engineering files are in context (zero pollution on unrelated projects):
+
+- `kicad-pcb-safety.md` (`**/*.kicad_sch, **/*.kicad_pcb, **/*.kicad_pro, **/*.kicad_sym, **/*.kicad_mod`)
+- `cad-dfm-hygiene.md` (`**/*.scad, **/*.FCStd, **/*.FCMacro, **/*.fcmacro, **/*.step, **/*.stp, **/*.stl, **/*.3mf, **/*.dxf`)
+- `flight-firmware-safety.md` (`**/*.parm, **/*.params, **/*.px4params, **/px4*.cmake, **/uorb/**/*.msg, **/mavlink/**/*.xml, **/*.urdf, **/*.xacro, **/*.sdf, **/*.world`)
+
+## Physics Simulator Quick Examples
+
+```bash
+# Static trim, CG balance, rotor wake interference, and motor torque/voltage margins
+python3 -B skills/uav-flight-physics-sim/scripts/uav_physics_sim.py trim --preset quad --payload-g 350 --payload-x-mm 60 --wind-ms 8
+
+# Payload sweep to find max safe payload
+python3 -B skills/uav-flight-physics-sim/scripts/uav_physics_sim.py payload-sweep --preset quad --max-payload-g 1200
+
+# Forward-flight aerodynamic drag, tilt, endurance, and range polar
+python3 -B skills/uav-flight-physics-sim/scripts/uav_physics_sim.py speed-sweep --preset quad --max-speed-ms 24
+
+# 6-DOF rigid-body gust response simulation
+python3 -B skills/uav-flight-physics-sim/scripts/uav_physics_sim.py sim --preset quad --duration-s 8 --gust-ms 6
+```
+
+## Installation & Verification
+
+### Validate and test locally
+
+```bash
+./scripts/verify_plugin.py
+agy plugin validate --strict .
+```
+
+### Install locally
+
+```bash
+agy plugin install .
+```
+
+### Install from GitHub (after publishing)
+
+```bash
+agy plugin install https://github.com/Azmen1/drone-engineering-plugin
+```
+
+## Usage
+
+- List available agents:
+  ```bash
+  agy agents
+  ```
+- Start directly with the systems coordinator or any specialist:
+  ```bash
+  agy --agent drone-systems-lead
+  agy --agent drone-structural
+  agy --agent drone-hardware
+  agy --agent drone-aero-sim
+  agy --agent drone-software
+  ```
+- Inside an active CLI session, switch agents with `/agents`, or invoke any skill directly with `/uav-flight-physics-sim`, `/powertrain-budget`, `/structural-airframe-analysis`, `/pcb-hardware-review`, or `/flight-software-sitl`.
+- Enable or disable the plugin globally at any time:
+  ```bash
+  agy plugin disable drone-engineering
+  agy plugin enable drone-engineering
+  ```
