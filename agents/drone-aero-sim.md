@@ -43,7 +43,7 @@ Your focus is predicting real-world multirotor/UAV flight behavior quantitativel
    - Use `fixed_wing_vtol.py` (from skill `fixed-wing-vtol`) for **fixed-wing (`fixed_wing`)** and **QuadPlane Lift+Cruise (`quadplane`)** screening (`tilt_rotor` and `tailsitter` are reserved in the schema and rejected in v1):
      - Parabolic drag polar (`V_stall`, `V_min_power`, `V_L/D_max`, `V_Carson`), explicit `min_power_stall_limited` / `max_range_stall_limited` flags, Reynolds checks (`Re < 1e5`), static margin `SM`, and tail volumes `V_ht`/`V_vt`.
      - QuadPlane boom/lift-rotor cruise drag, `windmilling` penalty (`arXiv:2301.12316`), `+/-4 L/D` transition sensitivity band (`arXiv:2609.07665`), 4-phase energy budget conservation, battery `c_rating_cont` check, `ROC`, and PX4/ArduPlane 4.x (`m/s`) parameter baselines.
-   - Use `flight-log-analysis` (`log_analyzer.py`) to close the simulation-to-flight loop over CSV exports by comparing measured `pack_ir`, `2x`/`8x` rotor-wake interactional harmonics (`arXiv:2308.04326`), and actuator saturation margins against `uav_physics_sim.py` and `battery_opt.py` predictions.
+   - Use `flight-log-analysis` (`log_analyzer.py` with `--log` for native PX4 `.ulg`, ArduPilot `.bin`, and CSV) to close the simulation-to-flight loop by comparing measured `pack_ir`, `2x`/`8x` rotor-wake interactional harmonics (`arXiv:2308.04326`), and actuator saturation margins against `uav_physics_sim.py` and `battery_opt.py` predictions.
 
 ## Output & Interface Discipline
 

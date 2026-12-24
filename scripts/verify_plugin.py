@@ -10,6 +10,7 @@ import os
 import py_compile
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -143,8 +144,8 @@ def check_components_and_links() -> None:
 
 def check_python_scripts() -> None:
     py_files = sorted([*(ROOT / "scripts").glob("*.py"), *(ROOT / "skills").glob("*/scripts/*.py")])
-    assert len(py_files) == 12, (
-        f"Expected 12 python files (1 verify + 1 safety_hook + 10 calculators/simulators/exporters/optimizers/analyzers), found {len(py_files)}"
+    assert len(py_files) == 13, (
+        f"Expected 13 python files (1 verify + 1 safety_hook + 11 calculators/simulators/exporters/optimizers/analyzers/decoders), found {len(py_files)}"
     )
     with tempfile.TemporaryDirectory() as tmpdir:
         for idx, pf in enumerate(py_files):
@@ -2176,8 +2177,8 @@ def check_flight_log_analysis() -> None:
         zero_dur = write_csv(td / "zero_dur.csv", "time_s,vibe_x", ["1.0,5.0", "1.0,5.2"])
 
         bad_cases: list[tuple[list[str], str]] = [
-            (["analyze", "--csv", str(ulg_stub)], "Phase 6b"),
-            (["analyze", "--csv", str(bin_stub)], "Phase 6b"),
+            (["analyze", "--csv", str(ulg_stub)], "--log"),
+            (["analyze", "--csv", str(bin_stub)], "--log"),
             (["analyze", "--csv", str(ragged)], "Truncated"),
             (["analyze", "--csv", str(open_q)], "CSV"),
             (["analyze", "--csv", str(nan_csv)], "Non-finite"),
@@ -2203,6 +2204,471 @@ def check_flight_log_analysis() -> None:
             )
             assert expected_hint.lower() in bp.stderr.lower(), (bad_args, expected_hint, bp.stderr)
 
+        # ------------------------------------------------------------------
+        # Phase 6b: Pure-struct.pack binary fixture builders (zero committed binaries)
+        # ------------------------------------------------------------------
+        def run_bytes(args: list[str], data: bytes) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.run(
+                [*py, la_script, *args],
+                input=data,
+                capture_output=True,
+                check=False,
+            )
+
+        def ulog_msg(mtype: str, payload: bytes) -> bytes:
+            return struct.pack("<HB", len(payload), ord(mtype)) + payload
+
+        def ulog_hdr(version: int = 1, start_ts_us: int = 0) -> bytes:
+            return struct.pack("<7sBQ", b"ULog\x01\x12\x35", version, start_ts_us)
+
+        def ulog_b(compat: bytes = b"\x00" * 8, incompat: bytes = b"\x00" * 8, offsets: tuple[int, int, int] = (0, 0, 0)) -> bytes:
+            return ulog_msg("B", compat + incompat + struct.pack("<3Q", *offsets))
+
+        def ulog_f(msg_name: str, fields_def: str) -> bytes:
+            return ulog_msg("F", f"{msg_name}:{fields_def}".encode("utf-8"))
+
+        def ulog_a(multi_id: int, msg_id: int, msg_name: str) -> bytes:
+            return ulog_msg("A", struct.pack("<BH", multi_id, msg_id) + msg_name.encode("utf-8"))
+
+        def ulog_d(msg_id: int, data: bytes) -> bytes:
+            return ulog_msg("D", struct.pack("<H", msg_id) + data)
+
+        def df_fmt(type_id: int, length: int, name: str, fmt_str: str, cols: str) -> bytes:
+            return b"\xa3\x95\x80" + struct.pack(
+                "<BB4s16s64s",
+                type_id,
+                length,
+                name.encode("ascii"),
+                fmt_str.encode("ascii"),
+                cols.encode("ascii"),
+            )
+
+        def df_msg(type_id: int, payload: bytes) -> bytes:
+            return bytes((0xA3, 0x95, type_id)) + payload
+
+        def assert_bad_bin(args: list[str], expected_hint: str, stdin_bytes: bytes | None = None) -> None:
+            if stdin_bytes is not None:
+                bp_b = run_bytes(args, stdin_bytes)
+                rc = bp_b.returncode
+                err = bp_b.stderr.decode("utf-8", errors="replace")
+            else:
+                bp_t = run_cmd([*py, la_script, *args])
+                rc = bp_t.returncode
+                err = bp_t.stderr
+            assert rc == 2 and "Error:" in err and "Traceback" not in err, (args, rc, err)
+            assert expected_hint.lower() in err.lower(), (args, expected_hint, err)
+
+        # Common ULog format definitions (exercises trailing ';', char[16], nested struct array, trailing _padding0)
+        ulg_common_defs = [
+            ulog_f("esc_report", "uint64_t timestamp;float esc_rpm;float esc_voltage;"),
+            ulog_f("esc_status", "uint64_t timestamp;uint8_t esc_count;char[16] label;esc_report[4] esc;uint8_t[4] _padding0;"),
+            ulog_f("sensor_gyro", "uint64_t timestamp;float x;float y;float z;uint8_t[4] _padding0;"),
+            ulog_f("vehicle_imu_status", "uint64_t timestamp;uint32_t[3] accel_clipping;float accel_vibration_metric;"),
+            ulog_f("battery_status", "uint64_t timestamp;float voltage_filtered_v;float current_filtered_a;"),
+            ulog_f("estimator_status", "uint64_t timestamp;float vel_test_ratio;float pos_test_ratio;float hgt_test_ratio;float mag_test_ratio;uint32_t filter_fault_flags;"),
+            ulog_f("actuator_outputs", "uint64_t timestamp;uint32_t noutputs;float[16] output;"),
+            ulog_f("actuator_motors", "uint64_t timestamp;float[12] control;"),
+            ulog_f("vehicle_gps_position", "uint64_t timestamp;float hdop;uint8_t satellites_used;uint8_t fix_type;"),
+            ulog_f("input_rc", "uint64_t timestamp;int32_t rssi;bool rc_failsafe;bool rc_lost;"),
+        ]
+
+        # FL11: (a) Nominal 7/7 PASS ULog vs equivalent CSV
+        nan_f = float("nan")
+        n_u11 = 512
+        fs_u11 = 500.0
+        nz_u11 = lcg_noise(n_u11, 0.004, seed=42)
+        u11_chunks = [ulog_hdr(1, 0), ulog_b(), *ulg_common_defs]
+        u11_chunks.extend([
+            ulog_a(0, 1, "sensor_gyro"),
+            ulog_a(0, 2, "esc_status"),
+            ulog_a(0, 3, "vehicle_imu_status"),
+            ulog_a(0, 4, "battery_status"),
+            ulog_a(0, 5, "estimator_status"),
+            ulog_a(0, 6, "actuator_outputs"),
+            ulog_a(0, 7, "vehicle_gps_position"),
+            ulog_a(0, 8, "input_rc"),
+        ])
+        csv_u11_rows: list[str] = []
+        label16 = b"quad_esc_test".ljust(16, b"\x00")
+        for i in range(n_u11):
+            t = i / fs_u11
+            ts_us = int(round(t * 1e6))
+            gx = 0.03 * math.sin(2.0 * math.pi * 80.0 * t) + nz_u11[i]
+            gy = 0.01 * math.cos(2.0 * math.pi * 80.0 * t) + nz_u11[(i + 17) % n_u11]
+            gz = 0.005 * nz_u11[(i + 31) % n_u11]
+            # Strip trailing _padding0 (4 bytes) on sensor_gyro to verify stripped_size acceptance
+            u11_chunks.append(ulog_d(1, struct.pack("<Qfff", ts_us, gx, gy, gz)))
+            if i % 16 == 0:
+                esc_payload = struct.pack("<QB16s", ts_us, 4, label16)
+                for _ in range(4):
+                    esc_payload += struct.pack("<Qff", ts_us, 4800.0, 24.0)
+                esc_payload += b"\x00" * 4  # include trailing _padding0 to verify full_size acceptance
+                u11_chunks.append(ulog_d(2, esc_payload))
+                u11_chunks.append(ulog_d(3, struct.pack("<QIIIf", ts_us, 0, 0, 0, 5.4)))
+                curr = 14.0 + 6.0 * (1.0 if ((i // 64) % 2 == 1) else 0.0)
+                volt = 24.6 - 0.040 * curr
+                u11_chunks.append(ulog_d(4, struct.pack("<Qff", ts_us, volt, curr)))
+                u11_chunks.append(ulog_d(5, struct.pack("<QffffI", ts_us, 0.18, 0.15, 0.12, 0.10, 0)))
+                outs = [1420.0, 1425.0, 1418.0, 1422.0] + [nan_f] * 12
+                u11_chunks.append(ulog_d(6, struct.pack("<QI16f", ts_us, 4, *outs)))
+                u11_chunks.append(ulog_d(7, struct.pack("<QfBB", ts_us, 0.9, 14, 3)))
+                u11_chunks.append(ulog_d(8, struct.pack("<QiBB", ts_us, 95, 0, 0)))
+            else:
+                curr = 14.0 + 6.0 * (1.0 if ((i // 64) % 2 == 1) else 0.0)
+                volt = 24.6 - 0.040 * curr
+            csv_u11_rows.append(
+                f"{t:.6f},{gx:.6f},{gy:.6f},{gz:.6f},4800,5.4,0,{volt:.4f},{curr:.2f},"
+                f"0.18,0.15,0.12,0.10,0,1420,1425,1418,1422,0.9,14,3,95,0"
+            )
+        # Also add one disarmed actuator_outputs row with noutputs=0 (must be skipped safely)
+        u11_chunks.append(ulog_d(6, struct.pack("<QI16f", int(round((n_u11 / fs_u11) * 1e6)), 0, *([nan_f] * 16))))
+
+        u11_path = td / "fl11_nominal.ulg"
+        u11_path.write_bytes(b"".join(u11_chunks))
+        u11_csv_path = write_csv(
+            td / "fl11_nominal.csv",
+            "time_s,gyro_x,gyro_y,gyro_z,rpm,vibe_x,clip_0,volt,curr,sv,sp,sh,sm,fs,mot_1,mot_2,mot_3,mot_4,hdop,nsats,fix_type,rc_rssi,rc_failsafe",
+            csv_u11_rows,
+        )
+        u11_res = run_json(["analyze", "--log", str(u11_path), "--cells-s", "6", "--chemistry", "lipo", "--fft-size", "256", "--json"], "FL11_ulg_nom")
+        u11_csv = run_json(["analyze", "--csv", str(u11_csv_path), "--cells-s", "6", "--chemistry", "lipo", "--fft-size", "256", "--json"], "FL11_csv_nom")
+        assert u11_res["input_summary"]["mode"] == "px4_ulog"
+        assert u11_res["verdict"] == "PASS" and u11_res["flight_ready"] is True, u11_res
+        for k, st in u11_res["subsystem_summary"].items():
+            assert st == "PASS", (k, st, u11_res["diagnostics"])
+        assert abs(u11_res["subsystems"]["vibe"]["max_axis_p95_ms2"] - 5.4) < 1e-4
+        assert abs(u11_res["subsystems"]["battery"]["pack_ir_ohm"] - 0.040) < 5e-4, u11_res["subsystems"]["battery"]
+        assert abs(u11_res["subsystems"]["battery"]["pack_ir_ohm"] - u11_csv["subsystems"]["battery"]["pack_ir_ohm"]) < 5e-4
+        assert u11_res["subsystems"]["motors"]["scale_detected"] == "pwm"
+        assert len(u11_res["subsystems"]["motors"]["per_motor"]) == 4
+
+        # FL11(b): actuator_motors fallback with persistent NaN in inactive slots 4..11
+        u11b_chunks = [ulog_hdr(1, 0), ulog_b(), ulog_f("actuator_motors", "uint64_t timestamp;float[12] control;"), ulog_a(0, 1, "actuator_motors")]
+        for i in range(10):
+            ts_us = i * 50_000
+            ctrls = [0.45, 0.46, 0.44, 0.45] + [nan_f] * 8
+            u11b_chunks.append(ulog_d(1, struct.pack("<Q12f", ts_us, *ctrls)))
+        u11b_path = td / "fl11_act_motors.ulg"
+        u11b_path.write_bytes(b"".join(u11b_chunks))
+        u11b_res = run_json(["analyze", "--log", str(u11b_path), "--json"], "FL11b_act_motors")
+        assert u11b_res["subsystems"]["motors"]["status"] == "PASS"
+        assert len(u11b_res["subsystems"]["motors"]["per_motor"]) == 4
+
+        # FL11(c): ULog FFT 1x=90 Hz, 2x=180 Hz, 8x=720 Hz @ 2000 Hz + esc_status 5400 RPM
+        n_uh = 2048
+        fs_uh = 2000.0
+        nz_uh = lcg_noise(n_uh, 0.015, seed=99)
+        uh_chunks = [ulog_hdr(1, 0), ulog_b(), ulg_common_defs[0], ulg_common_defs[1], ulg_common_defs[2], ulog_a(0, 1, "sensor_gyro"), ulog_a(0, 2, "esc_status")]
+        for i in range(n_uh):
+            t = i / fs_uh
+            ts_us = int(round(t * 1e6))
+            sig = (
+                0.35 * math.sin(2.0 * math.pi * 90.0 * t)
+                + 0.22 * math.sin(2.0 * math.pi * 180.0 * t)
+                + 0.14 * math.sin(2.0 * math.pi * 720.0 * t)
+                + nz_uh[i]
+            )
+            uh_chunks.append(ulog_d(1, struct.pack("<Qfff", ts_us, sig, 0.0, 0.0)))
+            if i % 64 == 0:
+                ep = struct.pack("<QB16s", ts_us, 4, label16) + b"".join(struct.pack("<Qff", ts_us, 5400.0, 24.0) for _ in range(4)) + b"\x00" * 4
+                uh_chunks.append(ulog_d(2, ep))
+        uh_path = td / "fl11_harm.ulg"
+        uh_path.write_bytes(b"".join(uh_chunks))
+        uh_res = run_json(["fft", "--log", str(uh_path), "--fft-size", "1024", "--json"], "FL11c_harm")
+        assert abs(uh_res["fft"]["dominant_peaks"][0]["freq_hz"] - 90.0) < 0.5
+        assert uh_res["fft"]["interactional_harmonics_detected"] == ["2x", "8x"], uh_res["fft"]
+        assert uh_res["fft"]["notch_recommendations"]["ardupilot"]["INS_HNTCH_MODE"] == 3
+
+        # FL12: ArduPilot DataFlash (.bin) full numerical equivalence vs CSV (all 19 format chars + idempotent FMT 0x80)
+        df_chunks = [
+            # Self-defining FMT 0x80 (idempotent re-registration)
+            df_fmt(0x80, 89, "FMT", "BBnNZ", "Type,Length,Name,Format,Columns"),
+            # Non-target messages exercising all 19 format chars (split to respect DataFlash 16-byte Format field)
+            df_fmt(1, 3 + 126, "TST1", "bBhHiIqQfdnNZ", "a,b,c,d,e,f,g,h,i,j,k,l,m"),
+            df_fmt(11, 3 + 17, "TST2", "cCeELM", "n,o,p,q,r,s"),
+            df_fmt(2, 3 + 8 + 1 + 24, "IMU", "QBffffff", "TimeUS,I,GyrX,GyrY,GyrZ,AccX,AccY,AccZ"),
+            df_fmt(3, 3 + 8 + 1 + 12 + 12, "VIBE", "QBfffIII", "TimeUS,IMU,VibeX,VibeY,VibeZ,Clip0,Clip1,Clip2"),
+            df_fmt(4, 3 + 8 + 1 + 12, "BAT", "QBfff", "TimeUS,Inst,Volt,Curr,VoltR"),
+            df_fmt(5, 3 + 8 + 1 + 8 + 2, "XKF4", "QBccccH", "TimeUS,C,SV,SP,SH,SM,FS"),
+            df_fmt(6, 3 + 8 + 16, "RCOU", "QHHHHHHHH", "TimeUS,C1,C2,C3,C4,C5,C6,C7,C8"),
+            df_fmt(7, 3 + 8 + 1 + 1 + 1 + 2 + 8, "GPS", "QBBBCLL", "TimeUS,I,Status,NSats,HDop,Lat,Lng"),
+            df_fmt(8, 3 + 8 + 1, "RCIN", "QB", "TimeUS,RSSI"),
+            df_fmt(9, 3 + 8 + 1 + 4, "ESC", "QBi", "TimeUS,Instance,RPM"),
+            df_fmt(10, 3 + 8 + 4, "CTUN", "Qf", "TimeUS,ThO"),
+        ]
+        # Skipped TST1/TST2 records exercising all 19 DataFlash format chars
+        df_chunks.append(df_msg(1, struct.pack("<bBhHiIqQfd4s16s64s", -1, 2, -3, 4, -5, 6, -7, 8, 1.5, 2.5, b"TEST", b"HELLO", b"WORLD")))
+        df_chunks.append(df_msg(11, struct.pack("<hHiIiB", -123, 456, -789, 1011, -235000000, 5)))
+        n_df = 1024
+        fs_df = 1000.0
+        nz_df = lcg_noise(n_df, 0.03, seed=77)
+        csv_df_rows: list[str] = []
+        for i in range(n_df):
+            t = i / fs_df
+            ts_us = int(round(t * 1e6))
+            gx = 0.45 * math.sin(2.0 * math.pi * 120.0 * t) + nz_df[i]
+            df_chunks.append(df_msg(2, struct.pack("<QBffffff", ts_us, 0, gx, 0.0, 0.0, 0.0, 0.0, -9.80665)))
+            if i % 32 == 0:
+                df_chunks.append(df_msg(3, struct.pack("<QBfffIII", ts_us, 0, 5.5, 5.1, 5.8, 0, 0, 0)))
+                curr = 10.0 + 12.0 * (1.0 if ((i // 128) % 2 == 1) else 0.0)
+                volt = 24.5 - 0.040 * curr
+                df_chunks.append(df_msg(4, struct.pack("<QBfff", ts_us, 0, volt, curr, volt)))
+                df_chunks.append(df_msg(5, struct.pack("<QBhhhhH", ts_us, 0, 15, 12, 10, 8, 0)))
+                df_chunks.append(df_msg(6, struct.pack("<QHHHHHHHH", ts_us, 1420, 1425, 1418, 1422, 0, 0, 0, 0)))
+                df_chunks.append(df_msg(7, struct.pack("<QBBBHii", ts_us, 0, 3, 14, 95, -235000000, -466000000)))
+                df_chunks.append(df_msg(8, struct.pack("<QB", ts_us, 92)))
+                # 4 ESC instances at IDENTICAL TimeUS -> average must be (7100+7200+7200+7300)/4 = 7200 RPM (120 Hz)
+                for e_inst, e_rpm in ((0, 7100), (1, 7200), (2, 7200), (3, 7300)):
+                    df_chunks.append(df_msg(9, struct.pack("<QBi", ts_us, e_inst, e_rpm)))
+                df_chunks.append(df_msg(10, struct.pack("<Qf", ts_us, 0.42)))
+            else:
+                curr = 10.0 + 12.0 * (1.0 if ((i // 128) % 2 == 1) else 0.0)
+                volt = 24.5 - 0.040 * curr
+            csv_df_rows.append(
+                f"{t:.6f},{gx:.6f},0.0,0.0,7200,5.5,5.1,5.8,0,{volt:.4f},{curr:.2f},0.15,0.12,0.10,0.08,0,1420,1425,1418,1422,0.95,14,3,92,0"
+            )
+        df_path = td / "fl12_flight.bin"
+        df_path.write_bytes(b"".join(df_chunks))
+        df_csv_path = write_csv(
+            td / "fl12_flight.csv",
+            "time_s,gyro_x,gyro_y,gyro_z,rpm,vibe_x,vibe_y,vibe_z,clip_0,volt,curr,sv,sp,sh,sm,fs,mot_1,mot_2,mot_3,mot_4,hdop,nsats,fix_type,rc_rssi,rc_failsafe",
+            csv_df_rows,
+        )
+        df_res = run_json(["analyze", "--log", str(df_path), "--cells-s", "6", "--fft-size", "1024", "--json"], "FL12_df")
+        df_csv_res = run_json(["analyze", "--csv", str(df_csv_path), "--cells-s", "6", "--fft-size", "1024", "--json"], "FL12_csv")
+        assert df_res["input_summary"]["mode"] == "ardupilot_dataflash"
+        assert df_res["input_summary"]["binary_meta"]["skipped_messages_count"] == 2
+        assert abs(df_res["subsystems"]["fft"]["dominant_peaks"][0]["freq_hz"] - 120.0) < 0.5
+        assert abs(df_res["subsystems"]["fft"]["fundamental_hz"]["value"] - 120.0) < 1e-3, df_res["subsystems"]["fft"]["fundamental_hz"]
+        assert abs(df_res["subsystems"]["battery"]["pack_ir_ohm"] - 0.040) < 5e-4
+        assert abs(df_res["subsystems"]["battery"]["pack_ir_ohm"] - df_csv_res["subsystems"]["battery"]["pack_ir_ohm"]) < 5e-4
+        assert abs(df_res["subsystems"]["ekf"]["channels"]["vel_ratio"]["stats"]["max"] - 0.15) < 1e-5
+        assert abs(df_res["subsystems"]["gnss"]["hdop_max"] - 0.95) < 1e-5
+        assert len(df_res["subsystems"]["motors"]["per_motor"]) == 4  # C5..C8 == 0 filtered out
+        assert df_res["subsystems"]["vibe"]["status"] == "PASS"
+        assert df_res["subsystems"]["gnss"]["status"] == "PASS"
+        assert df_res["subsystems"]["rc"]["status"] == "PASS"
+        # Focused subcommands: battery --log (.ulg/.bin) and fft --log (.bin) parity vs CSV
+        u11_bat = run_json(["battery", "--log", str(u11_path), "--cells-s", "6", "--json"], "FL11_bat_sub")
+        assert abs(u11_bat["battery"]["pack_ir_ohm"] - u11_csv["subsystems"]["battery"]["pack_ir_ohm"]) < 5e-4
+        df_bat = run_json(["battery", "--log", str(df_path), "--cells-s", "6", "--json"], "FL12_bat_sub")
+        assert abs(df_bat["battery"]["pack_ir_ohm"] - df_csv_res["subsystems"]["battery"]["pack_ir_ohm"]) < 5e-4
+        df_fft = run_json(["fft", "--log", str(df_path), "--fft-size", "1024", "--json"], "FL12_fft_sub")
+        assert abs(df_fft["fft"]["dominant_peaks"][0]["freq_hz"] - df_csv_res["subsystems"]["fft"]["dominant_peaks"][0]["freq_hz"]) < 0.2
+
+        # FL13: Anomalies (ULog reset-proof clipping parity vs CSV + DataFlash anomalies + legacy fallbacks)
+        clips_u13 = [0, 0, 2, 2, 0, 1, 1, 1]
+        u13_chunks = [ulog_hdr(1, 0), ulog_b(), ulg_common_defs[3], ulog_a(0, 1, "vehicle_imu_status")]
+        u13_csv_rows: list[str] = []
+        for i, cval in enumerate(clips_u13):
+            t = i * 0.1
+            u13_chunks.append(ulog_d(1, struct.pack("<QIIIf", int(round(t * 1e6)), cval, 0, 0, 6.0)))
+            u13_csv_rows.append(f"{t:.2f},6.0,{cval}")
+        u13_path = td / "fl13_clip.ulg"
+        u13_path.write_bytes(b"".join(u13_chunks))
+        u13_res = run_json(["analyze", "--log", str(u13_path), "--json"], "FL13_ulg_clip")
+        u13_csv = run_json(["analyze", "--csv", str(write_csv(td / "fl13_clip.csv", "time_s,vibe_x,clip_0", u13_csv_rows)), "--json"], "FL13_csv_clip")
+        assert u13_res["subsystems"]["vibe"]["status"] == "FAIL" and u13_res["flight_ready"] is False
+        assert u13_res["subsystems"]["vibe"]["clip_delta_total"] == 3 == u13_csv["subsystems"]["vibe"]["clip_delta_total"]
+        assert any(d["priority"] == "CRITICAL" and d["code"] == "VIBE_CLIP_DETECTED" for d in u13_res["diagnostics"])
+
+        # DataFlash anomalies + legacy fallbacks (GYR, CURR, NKF4, VIBE.Clip, RSSI.RXRSSI, all-zero RCOU)
+        d13_chunks = [
+            df_fmt(2, 3 + 8 + 1 + 12, "GYR", "QBfff", "TimeUS,I,GyrX,GyrY,GyrZ"),
+            df_fmt(3, 3 + 8 + 12 + 4, "VIBE", "QfffI", "TimeUS,VibeX,VibeY,VibeZ,Clip"),
+            df_fmt(4, 3 + 8 + 8, "CURR", "Qff", "TimeUS,Volt,Curr"),
+            df_fmt(5, 3 + 8 + 1 + 8 + 2, "NKF4", "QBccccH", "TimeUS,C,SV,SP,SH,SM,FS"),
+            df_fmt(6, 3 + 8 + 16, "RCOU", "QHHHHHHHH", "TimeUS,C1,C2,C3,C4,C5,C6,C7,C8"),
+            df_fmt(7, 3 + 8 + 1 + 1 + 1 + 2, "GPS", "QBBBC", "TimeUS,I,Status,NSats,HDop"),
+            df_fmt(8, 3 + 8 + 4, "RSSI", "Qf", "TimeUS,RXRSSI"),
+        ]
+        for i in range(10):
+            ts_us = i * 100_000
+            d13_chunks.append(df_msg(2, struct.pack("<QBfff", ts_us, 0, 0.01, 0.0, 0.0)))
+            d13_chunks.append(df_msg(3, struct.pack("<QfffI", ts_us, 7.0, 6.0, 7.5, 0 if i < 5 else 2)))
+            d13_chunks.append(df_msg(4, struct.pack("<Qff", ts_us, 22.0, 10.0 + (i % 2) * 5.0)))
+            d13_chunks.append(df_msg(5, struct.pack("<QBhhhhH", ts_us, 0, 130 if i == 4 else 10, 10, 10, 10, 1 if i == 4 else 0)))
+            d13_chunks.append(df_msg(6, struct.pack("<QHHHHHHHH", ts_us, 0, 0, 0, 0, 0, 0, 0, 0)))  # all-zero RCOU -> NOT_PRESENT
+            d13_chunks.append(df_msg(7, struct.pack("<QBBBH", ts_us, 0, 2, 5, 420)))
+            d13_chunks.append(df_msg(8, struct.pack("<Qf", ts_us, 0.15)))  # 0.15 -> 15% FAIL
+        d13_path = td / "fl13_legacy.bin"
+        d13_path.write_bytes(b"".join(d13_chunks))
+        d13_res = run_json(["analyze", "--log", str(d13_path), "--json"], "FL13_df_legacy")
+        assert d13_res["subsystems"]["vibe"]["status"] == "FAIL"
+        assert d13_res["subsystems"]["ekf"]["status"] == "FAIL"
+        assert d13_res["subsystems"]["motors"]["status"] == "NOT_PRESENT"
+        assert d13_res["subsystems"]["gnss"]["status"] == "FAIL"
+        assert d13_res["subsystems"]["rc"]["status"] == "FAIL" and abs(d13_res["subsystems"]["rc"]["rssi_min"] - 15.0) < 1e-3
+
+        # FL14: Multi-instance selection (ULog multi_id & DataFlash I/Inst)
+        n_m = 512
+        fs_m = 500.0
+        u14_chunks = [ulog_hdr(1, 0), ulog_b(), ulg_common_defs[2], ulg_common_defs[4], ulog_a(0, 1, "sensor_gyro"), ulog_a(1, 2, "sensor_gyro"), ulog_a(0, 3, "battery_status"), ulog_a(1, 4, "battery_status")]
+        for i in range(n_m):
+            t = i / fs_m
+            ts_us = int(round(t * 1e6))
+            u14_chunks.append(ulog_d(1, struct.pack("<Qfff", ts_us, 0.4 * math.sin(2.0 * math.pi * 80.0 * t), 0.0, 0.0)))
+            u14_chunks.append(ulog_d(2, struct.pack("<Qfff", ts_us, 0.4 * math.sin(2.0 * math.pi * 140.0 * t), 0.0, 0.0)))
+            if i % 16 == 0:
+                curr = 10.0 + 10.0 * (1.0 if ((i // 32) % 2 == 1) else 0.0)
+                u14_chunks.append(ulog_d(3, struct.pack("<Qff", ts_us, 24.5 - 0.030 * curr, curr)))
+                u14_chunks.append(ulog_d(4, struct.pack("<Qff", ts_us, 24.5 - 0.080 * curr, curr)))
+        u14_path = td / "fl14_multi.ulg"
+        u14_path.write_bytes(b"".join(u14_chunks))
+        u14_def = run_json(["analyze", "--log", str(u14_path), "--fft-size", "256", "--json"], "FL14_ulg_def")
+        assert abs(u14_def["subsystems"]["fft"]["dominant_peaks"][0]["freq_hz"] - 80.0) < 0.8
+        assert abs(u14_def["subsystems"]["battery"]["pack_ir_ohm"] - 0.030) < 5e-4
+        assert u14_def["input_summary"]["instances_available"]["imu"] == [0, 1]
+        u14_i1 = run_json(["analyze", "--log", str(u14_path), "--imu-instance", "1", "--bat-instance", "1", "--fft-size", "256", "--json"], "FL14_ulg_i1")
+        assert abs(u14_i1["subsystems"]["fft"]["dominant_peaks"][0]["freq_hz"] - 140.0) < 0.8
+        assert abs(u14_i1["subsystems"]["battery"]["pack_ir_ohm"] - 0.080) < 5e-4
+        assert u14_i1["input_summary"]["instances_selected"]["imu"] == 1
+        assert u14_i1["input_summary"]["instances_selected"]["battery"] == 1
+        assert_bad_bin(["analyze", "--log", str(u14_path), "--imu-instance", "9"], "not found")
+
+        # DataFlash multi-instance (with legacy no-instance VIBE confirming --imu-instance 1 does not fail)
+        d14_chunks = [
+            df_fmt(2, 3 + 8 + 1 + 12, "IMU", "QBfff", "TimeUS,I,GyrX,GyrY,GyrZ"),
+            df_fmt(3, 3 + 8 + 12, "VIBE", "Qfff", "TimeUS,VibeX,VibeY,VibeZ"),
+            df_fmt(4, 3 + 8 + 1 + 8, "BAT", "QBff", "TimeUS,Inst,Volt,Curr"),
+        ]
+        for i in range(n_m):
+            t = i / fs_m
+            ts_us = int(round(t * 1e6))
+            d14_chunks.append(df_msg(2, struct.pack("<QBfff", ts_us, 0, 0.4 * math.sin(2.0 * math.pi * 80.0 * t), 0.0, 0.0)))
+            d14_chunks.append(df_msg(2, struct.pack("<QBfff", ts_us, 1, 0.4 * math.sin(2.0 * math.pi * 140.0 * t), 0.0, 0.0)))
+            if i % 16 == 0:
+                curr = 10.0 + 10.0 * (1.0 if ((i // 32) % 2 == 1) else 0.0)
+                d14_chunks.append(df_msg(3, struct.pack("<Qfff", ts_us, 5.0, 5.0, 5.0)))
+                d14_chunks.append(df_msg(4, struct.pack("<QBff", ts_us, 0, 24.5 - 0.030 * curr, curr)))
+                d14_chunks.append(df_msg(4, struct.pack("<QBff", ts_us, 1, 24.5 - 0.080 * curr, curr)))
+        d14_path = td / "fl14_multi.bin"
+        d14_path.write_bytes(b"".join(d14_chunks))
+        d14_i1 = run_json(["analyze", "--log", str(d14_path), "--imu-instance", "1", "--bat-instance", "1", "--fft-size", "256", "--json"], "FL14_df_i1")
+        assert abs(d14_i1["subsystems"]["fft"]["dominant_peaks"][0]["freq_hz"] - 140.0) < 0.8
+        assert abs(d14_i1["subsystems"]["battery"]["pack_ir_ohm"] - 0.080) < 5e-4
+
+        # FL15: Partial logs, --log auto-detect (CSV + binary stdin '-'), windowing, human text output
+        u15_part = td / "fl15_bat.ulg"
+        u15_part_chunks = [ulog_hdr(1, 0), ulog_b(), ulg_common_defs[4], ulog_a(0, 1, "battery_status")]
+        for i in range(12):
+            curr = 10.0 + (10.0 if i % 2 else 0.0)
+            u15_part_chunks.append(ulog_d(1, struct.pack("<Qff", i * 100_000, 24.5 - 0.040 * curr, curr)))
+        u15_part.write_bytes(b"".join(u15_part_chunks))
+        u15_res = run_json(["analyze", "--log", str(u15_part), "--json"], "FL15_ulg_part")
+        assert u15_res["subsystems"]["battery"]["status"] == "PASS"
+        assert u15_res["subsystems"]["fft"]["status"] == "NOT_PRESENT"
+        assert u15_res["subsystems"]["vibe"]["status"] == "NOT_PRESENT"
+
+        d15_part = td / "fl15_vibe.bin"
+        d15_part_bytes = b"".join([df_fmt(3, 3 + 8 + 12, "VIBE", "Qfff", "TimeUS,VibeX,VibeY,VibeZ")] + [df_msg(3, struct.pack("<Qfff", i * 100_000, 6.0, 6.0, 6.0)) for i in range(10)])
+        d15_part.write_bytes(d15_part_bytes)
+        d15_res = run_json(["analyze", "--log", str(d15_part), "--json"], "FL15_df_part")
+        assert d15_res["subsystems"]["vibe"]["status"] == "PASS"
+        assert d15_res["subsystems"]["battery"]["status"] == "NOT_PRESENT"
+
+        # --log auto-detect CSV & binary stdin '-'
+        csv_via_log = run_json(["analyze", "--log", str(fl1_csv), "--cells-s", "6", "--fft-size", "512", "--json"], "FL15_csv_via_log")
+        assert csv_via_log["input_summary"]["mode"] == "single_csv"
+        sp_u = run_bytes(["analyze", "--log", "-", "--cells-s", "6", "--fft-size", "256", "--json"], u11_path.read_bytes())
+        assert sp_u.returncode == 0, sp_u.stderr
+        assert parse_strict(sp_u.stdout.decode("utf-8"), "FL15_stdin_ulg")["verdict"] == "PASS"
+        sp_d = run_bytes(["analyze", "--log", "-", "--cells-s", "6", "--fft-size", "1024", "--json"], df_path.read_bytes())
+        assert sp_d.returncode == 0, sp_d.stderr
+        assert parse_strict(sp_d.stdout.decode("utf-8"), "FL15_stdin_df")["input_summary"]["mode"] == "ardupilot_dataflash"
+
+        # Time windowing on .ulg and .bin (proves len(col) == len(time_s) with interpolated rpm/throttle)
+        uw = run_json(["analyze", "--log", str(u11_path), "--t-start", "0.2", "--t-end", "0.8", "--json"], "FL15_ulg_win")
+        assert uw["input_summary"]["duration_s"] <= 0.61
+        dw = run_json(["analyze", "--log", str(df_path), "--t-start", "0.2", "--t-end", "0.8", "--json"], "FL15_df_win")
+        assert dw["input_summary"]["duration_s"] <= 0.61
+
+        for sub_args in (
+            ["analyze", "--log", str(u11_path), "--cells-s", "6", "--fft-size", "256"],
+            ["fft", "--log", str(uh_path), "--fft-size", "1024"],
+            ["battery", "--log", str(df_path), "--cells-s", "6"],
+        ):
+            tp = run_cmd([*py, la_script, *sub_args])
+            assert tp.returncode == 0, (sub_args, tp.stderr)
+            assert "None" not in tp.stdout
+            assert not neg_zero_re.search(tp.stdout), sub_args
+            assert not re.search(r"\b(?:nan|inf|infinity)\b", tp.stdout, flags=re.IGNORECASE), sub_args
+
+        # FL16: Binary fail-closed rejection matrix
+        def wb(name: str, data: bytes) -> str:
+            p = td / name
+            p.write_bytes(data)
+            return str(p)
+
+        # ULog bad cases
+        u_app_bad = ulog_hdr(1, 0) + ulog_b(incompat=bytes([0x01, 0, 0, 0, 0, 0, 0, 0]), offsets=(999999, 0, 0))
+        u_mid_nan = b"".join([
+            ulog_hdr(1, 0), ulog_b(), ulg_common_defs[7], ulog_a(0, 1, "actuator_motors"),
+            ulog_d(1, struct.pack("<Q12f", 0, 0.5, 0.5, 0.5, 0.5, *([nan_f] * 8))),
+            ulog_d(1, struct.pack("<Q12f", 100_000, 0.5, nan_f, 0.5, 0.5, *([nan_f] * 8))),
+        ])
+        u_ao_var_nan = b"".join([
+            ulog_hdr(1, 0), ulog_b(), ulg_common_defs[6], ulog_a(0, 1, "actuator_outputs"),
+            ulog_d(1, struct.pack("<QI16f", 0, 4, 1400.0, 1400.0, 1400.0, 1400.0, *([nan_f] * 12))),
+            ulog_d(1, struct.pack("<QI16f", 100_000, 2, 1400.0, 1400.0, nan_f, 1400.0, *([nan_f] * 12))),
+        ])
+        bad_bin_cases: list[tuple[list[str], str, bytes | None]] = [
+            # ULog header / framing / flag bits
+            (["analyze", "--log", wb("b_magic.ulg", b"NOTULOG1234567890")], "magic", None),
+            (["analyze", "--log", wb("b_ver0.ulg", ulog_hdr(0, 0))], "version", None),
+            (["analyze", "--log", wb("b_ver2.ulg", ulog_hdr(2, 0))], "version", None),
+            (["analyze", "--log", wb("b_shorthdr.ulg", b"ULog\x01\x12\x35\x01")], "Truncated", None),
+            (["analyze", "--log", wb("b_trunchdr.ulg", ulog_hdr(1, 0) + b"\x04")], "Truncated", None),
+            (["analyze", "--log", wb("b_truncpay.ulg", ulog_hdr(1, 0) + struct.pack("<HB", 20, ord("B")) + b"\x00" * 5)], "Truncated", None),
+            (["analyze", "--log", wb("b_bsize.ulg", ulog_hdr(1, 0) + ulog_msg("B", b"\x00" * 39))], "40", None),
+            (["analyze", "--log", wb("b_inc02.ulg", ulog_hdr(1, 0) + ulog_b(incompat=bytes([0x02, 0, 0, 0, 0, 0, 0, 0])))], "incompat_flags", None),
+            (["analyze", "--log", wb("b_incb1.ulg", ulog_hdr(1, 0) + ulog_b(incompat=bytes([0, 0x01, 0, 0, 0, 0, 0, 0])))], "incompat_flags", None),
+            (["analyze", "--log", wb("b_appbad.ulg", u_app_bad)], "DATA_APPENDED", None),
+            (["analyze", "--log", "-"], "DATA_APPENDED", u_app_bad),
+            # ULog format 'F' / subscription 'A' / data 'D'
+            (["analyze", "--log", wb("b_cycaa.ulg", ulog_hdr(1, 0) + ulog_f("self_t", "uint64_t timestamp;self_t next;"))], "Cyclic", None),
+            (["analyze", "--log", wb("b_cycab.ulg", ulog_hdr(1, 0) + ulog_f("ta", "tb x;") + ulog_f("tb", "ta y;"))], "Cyclic", None),
+            (["analyze", "--log", wb("b_emptyf.ulg", ulog_hdr(1, 0) + ulog_f("bad", "uint64_t timestamp;;float x;"))], "Empty field", None),
+            (["analyze", "--log", wb("b_bomb.ulg", ulog_hdr(1, 0) + ulog_f("bomb", "uint64_t timestamp;float[99999] data;"))], "array length", None),
+            (["analyze", "--log", wb("b_aundef.ulg", ulog_hdr(1, 0) + ulog_a(0, 1, "no_such_msg"))], "undefined format", None),
+            (["analyze", "--log", wb("b_dunk.ulg", ulog_hdr(1, 0) + ulog_d(99, b"\x00" * 8))], "unknown", None),
+            (["analyze", "--log", wb("b_dsize.ulg", ulog_hdr(1, 0) + ulg_common_defs[4] + ulog_a(0, 1, "battery_status") + ulog_d(1, b"\x00" * 10))], "size mismatch", None),
+            # ULog NaN/Inf, mid-stream active NaN, monotonicity, duration, limits
+            (["analyze", "--log", wb("b_unan.ulg", ulog_hdr(1, 0) + ulg_common_defs[4] + ulog_a(0, 1, "battery_status") + ulog_d(1, struct.pack("<Qff", 0, nan_f, 1.0)) + ulog_d(1, struct.pack("<Qff", 1000, 24.0, 1.0)))], "Non-finite", None),
+            (["analyze", "--log", wb("b_uinf.ulg", ulog_hdr(1, 0) + ulg_common_defs[4] + ulog_a(0, 1, "battery_status") + ulog_d(1, struct.pack("<Qff", 0, float("inf"), 1.0)))], "Non-finite", None),
+            (["analyze", "--log", wb("b_midnan.ulg", u_mid_nan)], "Mid-stream NaN", None),
+            (["analyze", "--log", wb("b_aonan.ulg", u_ao_var_nan)], "Non-finite", None),
+            (["analyze", "--log", wb("b_uregr.ulg", ulog_hdr(1, 0) + ulg_common_defs[4] + ulog_a(0, 1, "battery_status") + ulog_d(1, struct.pack("<Qff", 200_000, 24.0, 1.0)) + ulog_d(1, struct.pack("<Qff", 100_000, 24.0, 1.0)))], "Regressive", None),
+            (["analyze", "--log", wb("b_uzero.ulg", ulog_hdr(1, 0) + ulg_common_defs[4] + ulog_a(0, 1, "battery_status") + ulog_d(1, struct.pack("<Qff", 1000, 24.0, 1.0)) + ulog_d(1, struct.pack("<Qff", 1000, 24.0, 1.0)))], "Zero-duration", None),
+            (["analyze", "--log", str(u11_path), "--max-file-mb", "0.001"], "max-file-mb", None),
+            (["analyze", "--log", str(u11_path), "--max-rows", "5"], "max-rows", None),
+            # DataFlash bad cases
+            (["analyze", "--log", wb("b_dfmagic.bin", b"\x00\x01\x02\x03")], "magic", None),
+            (["analyze", "--log", wb("b_dffmttr.bin", b"\xa3\x95\x80" + b"\x00" * 10)], "Truncated", None),
+            (["analyze", "--log", wb("b_dflen0.bin", df_fmt(10, 0, "BAD", "", ""))], "Length", None),
+            (["analyze", "--log", wb("b_dflen2.bin", df_fmt(10, 2, "BAD", "", ""))], "Length", None),
+            (["analyze", "--log", wb("b_dflenmm.bin", df_fmt(10, 20, "BAD", "Q", "TimeUS"))], "mismatch", None),
+            (["analyze", "--log", wb("b_dfchar.bin", df_fmt(10, 12, "BAD", "Q?", "TimeUS,X"))], "Unknown DataFlash format char", None),
+            (["analyze", "--log", wb("b_dfcolmm.bin", df_fmt(10, 15, "BAD", "Qf", "TimeUS"))], "column count mismatch", None),
+            (["analyze", "--log", wb("b_dffmtconf.bin", df_fmt(4, 19, "BAT", "Qff", "TimeUS,Volt,Curr") + df_fmt(4, 15, "BAT", "Qf", "TimeUS,Volt"))], "Conflicting", None),
+            (["analyze", "--log", wb("b_dfundef.bin", df_msg(77, b"\x00" * 8))], "Undefined DataFlash", None),
+            (["analyze", "--log", wb("b_dfsync.bin", df_fmt(4, 19, "BAT", "Qff", "TimeUS,Volt,Curr") + b"\xde\xad\xbe")], "sync lost", None),
+            (["analyze", "--log", wb("b_dftrunc.bin", df_fmt(4, 19, "BAT", "Qff", "TimeUS,Volt,Curr") + df_msg(4, b"\x00" * 5))], "Truncated", None),
+            (["analyze", "--log", wb("b_dfnan.bin", df_fmt(4, 19, "BAT", "Qff", "TimeUS,Volt,Curr") + df_msg(4, struct.pack("<Qff", 0, nan_f, 1.0)) + df_msg(4, struct.pack("<Qff", 1000, 24.0, 1.0)))], "Non-finite", None),
+            (["analyze", "--log", wb("b_dfinf.bin", df_fmt(4, 19, "BAT", "Qff", "TimeUS,Volt,Curr") + df_msg(4, struct.pack("<Qff", 0, float("inf"), 1.0)))], "Non-finite", None),
+            (["analyze", "--log", wb("b_dfregr.bin", df_fmt(4, 19, "BAT", "Qff", "TimeUS,Volt,Curr") + df_msg(4, struct.pack("<Qff", 5000, 24.0, 1.0)) + df_msg(4, struct.pack("<Qff", 1000, 24.0, 1.0)))], "Regressive", None),
+            (["analyze", "--log", wb("b_dfzero.bin", df_fmt(4, 19, "BAT", "Qff", "TimeUS,Volt,Curr") + df_msg(4, struct.pack("<Qff", 1000, 24.0, 1.0)) + df_msg(4, struct.pack("<Qff", 1000, 24.0, 1.0)))], "Zero-duration", None),
+            (["analyze", "--log", str(df_path), "--max-file-mb", "0.001"], "max-file-mb", None),
+            (["analyze", "--log", str(df_path), "--max-rows", "5"], "max-rows", None),
+            # CLI conflicts
+            (["analyze", "--log", str(u11_path), "--csv", str(fl1_csv)], "mutually exclusive", None),
+            (["analyze", "--log", str(u11_path), "--csv-dir", str(mdir)], "mutually exclusive", None),
+            (["analyze", "--log", str(u11_path), "--imu-csv", str(fl1_csv)], "mutually exclusive", None),
+            (["analyze", "--log", str(u11_path), "--imu-instance", "-1"], ">= 0", None),
+        ]
+        for bargs, hint, sbytes in bad_bin_cases:
+            assert_bad_bin(bargs, hint, stdin_bytes=sbytes)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Automated verification suite for drone-engineering plugin.")
@@ -2222,7 +2688,7 @@ def main() -> int:
         ("Battery pack optimizer (Phase 3)", check_battery_optimizer),
         ("Fixed-wing & QuadPlane calculator (Phase 4)", check_fixed_wing_vtol),
         ("RF link budget, Fresnel & EMI coexistence (Phase 5)", check_rf_link_budget),
-        ("Flight log analyzer (Phase 6a)", check_flight_log_analysis),
+        ("Flight log analyzer (Phase 6a + 6b)", check_flight_log_analysis),
     ])
     for label, fn in checks:
         fn()

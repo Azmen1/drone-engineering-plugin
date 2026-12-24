@@ -1,25 +1,50 @@
-# Flight Log Formats, Equations & Threshold Provenance (Phase 6a)
+# Flight Log Formats, Equations & Threshold Provenance (Phase 6a + 6b)
 
-Reference specification for [../scripts/log_analyzer.py](../scripts/log_analyzer.py). Sources are strictly [docs/roadmap-melhorias.md](../../../docs/roadmap-melhorias.md) (Phase 6a, locked Decision #6) and pertinent sections of [docs/analise-referencias.md](../../../docs/analise-referencias.md) (`Modulo-D`, `arXiv:2308.04326`, `arXiv:2606.19929`, `arXiv:2303.14573`, `NASA-20250010439`).
+Reference specification for [../scripts/log_analyzer.py](../scripts/log_analyzer.py) and [../scripts/binary_log_decoders.py](../scripts/binary_log_decoders.py). Sources are strictly [docs/roadmap-melhorias.md](../../../docs/roadmap-melhorias.md) (Phases 6a & 6b, locked Decision #6) and pertinent sections of [docs/analise-referencias.md](../../../docs/analise-referencias.md) (`Modulo-D`, `arXiv:2308.04326`, `arXiv:2606.19929`, `arXiv:2303.14573`, `NASA-20250010439`).
 
 > **Citation transparency note:** `NASA/TM-2018-219895` is not mirrored in the local reference archive and no internal metrics or figure constants are attributed to it. No constants are invented from non-textual PDF figures.
 
-## 1. Input Formats & Phase 6b Integration Boundary
+## 1. Input Formats & Phase 6b Native Binary Decoders
 
-### 1.1 Supported Phase 6a Inputs (Pure Python 3 `csv`)
-- **Unified normalized CSV** (`--csv <path>` or `--csv -` via `stdin`), supporting sparse multi-message rows (empty cells allowed only for entire absent subsystems, never for timestamps).
+### 1.1 Supported Inputs (Pure Python 3 `struct` + `csv`)
+- **Universal auto-detected log (`--log <path|->`):** Detects PX4 ULog v1 (`ULog\x01\x12\x35`), ArduPilot DataFlash (`0xA3 0x95`), or UTF-8 CSV by magic bytes (enforces extension guard for `.ulg`/`.bin` when magic mismatches).
+- **Unified normalized CSV** (`--csv <path>` or `--csv -` via `stdin`), supporting sparse multi-message rows (empty cells allowed only for entire absent subsystems, never for timestamps). Passing binary `.ulg`/`.bin` to `--csv` fails cleanly (`exit 2`) pointing to `--log`.
 - **Per-topic directory** (`--csv-dir <dir>`) matching `ulog2csv` / DataFlash CSV filenames (`imu.csv`, `*sensor_gyro*.csv`, `vibe.csv`, `*vehicle_imu_status*.csv`, `bat.csv`, `*battery_status*.csv`, `ekf.csv`, `xkf4.csv`, `*estimator_innovations*.csv`, `mot.csv`, `rcou.csv`, `*actuator_outputs*.csv`, `gnss.csv`, `gps.csv`, `*vehicle_gps_position*.csv`, `rc.csv`, `rcin.csv`, `*input_rc*.csv`).
 - **Explicit per-topic flags:** `--imu-csv`, `--vibe-csv`, `--bat-csv`, `--ekf-csv`, `--mot-csv`, `--gnss-csv`, `--rc-csv`.
-- **Binary rejection:** Files/streams matching PX4 ULog magic `0x55 0x4C 0x6F 0x67 0x01 0x12 0x35` (`.ulg`) or DataFlash magic `0xA3 0x95` (`.bin`) fail cleanly with `exit 2` pointing to Phase 6b decoders.
 
-### 1.2 Phase 6b Contract (`ParsedFlightLog`)
-Phase 6a decouples parsing from math via two dataclasses in `log_analyzer.py`:
+### 1.2 Decoupled Contract (`DecodedBinaryLog` → `ParsedFlightLog`)
+`binary_log_decoders.py` returns `DecodedBinaryLog` / `DecodedSeries` (zero circular imports with `log_analyzer.py`), wrapped directly into:
 - `ChannelSeries(time_s: list[float], columns: dict[str, list[float]], source: str, meta: dict[str, Any])`
-- `ParsedFlightLog(mode: str, sources: list[str], time_unit_used: str, subsystems: dict[str, ChannelSeries])`
+- `ParsedFlightLog(mode: str, sources: list[str], time_unit_used: str, subsystems: dict[str, ChannelSeries], instances_selected, instances_available, binary_meta)`
 
-Phase 6b binary `.ulg` and `.bin` `struct` decoders will populate these exact structures without duplicating any diagnostic or FFT code.
+Auxiliary streams (`rpm`, `throttle`, separate `sensor_accel`) are linearly interpolated with boundary clamping onto `imu.time_s` so every column satisfies `len(col) == len(cs.time_s)`.
 
-### 1.3 Deterministic Unit & Scale Rules
+### 1.3 PX4 ULog v1 (`.ulg`) Binary Layout
+- **Header (16 B, `<7sBQ`):** `magic = b"ULog\x01\x12\x35"`, `version = 1`, `timestamp` (`uint64` µs).
+- **Framing (`<HB`):** `msg_size` (`uint16`, payload only) + `msg_type` (printable ASCII `0x20..0x7E`).
+- **`'B'` (`FLAG_BITS`, 40 B `<8B8B3Q`):** Rejects any unsupported `incompat_flags` (`(b[0] & 0xFE) != 0` or `b[1:] != 0`). When `DATA_APPENDED` (`b[0] & 0x01`) is set, validates strictly increasing non-zero `appended_offsets` against `total_size` (both file size and bounded `stdin` buffer length).
+- **`'F'` (`FORMAT`):** Strips at most one trailing `;`, rejects internal empty fields (`;;`), treats `char[N]` as single `Ns` field (avoiding `MAX_FLAT_FIELDS` explosion), flattens arrays/nested structs with cycle (`visiting`), depth (`<= 16`), array-length (`<= 4096`), field-count (`<= 2048`), and struct-size (`<= 65535 B`) limits. Accepts both `full_size` and `stripped_size` (trailing root `_padding*` omitted) on `'D'`.
+- **`'A'`/`'R'`/`'O'`/`'D'`:** Validates subscriptions, dropouts, and per-`(msg_name, multi_id)` monotonic timestamps and `--max-rows`.
+- **PX4 Topic Mapping:**
+  - `imu`: `sensor_gyro` (+ `sensor_accel`) or `sensor_combined`; auxiliary `rpm` (`esc_status.esc[i].esc_rpm` / `rpm.indicated_frequency_rpm`), `throttle` (`-vehicle_thrust_setpoint.xyz[2]` / `actuator_controls_0.control[3]`).
+  - `vibe`: `vehicle_imu_status` (`vibe_x/y/z`, `accel_vibration_metrics[0..2]`, or scalar `accel_vibration_metric` → `vibe_x`, plus `accel_clipping[0..2]`).
+  - `battery`: `battery_status` (`voltage_filtered_v`/`voltage_v`, `current_filtered_a`/`current_a`).
+  - `ekf`: `estimator_status` or `estimator_innovation_test_ratios`.
+  - `motors`: `actuator_outputs` (skips `noutputs == 0` disarmed rows; rejects `NaN` in any slot `< max(noutputs)` across active rows) or fallback `actuator_motors` (persistently all-`NaN` slots ignored as inactive; mid-stream `NaN` in an active slot fails closed with `exit 2`; zero active slots omits `motors` as `NOT_PRESENT`). `Inf`/`-Inf` rejected everywhere.
+  - `gnss`: `vehicle_gps_position` or `sensor_gps`.
+  - `rc`: `input_rc` (`rssi`, `rc_failsafe` / `rc_lost`).
+
+### 1.4 ArduPilot DataFlash (`.bin`) Binary Layout
+- **Framing (3 B):** `0xA3 0x95` + `msg_type` (`uint8`). Sync loss or undefined `msg_type` fails closed with byte offset.
+- **`FMT` (`0x80`, 89 B total = 3 B + `<BB4s16s64s`):** Pre-registered bootstrap; identical re-definitions (including self-defining `FMT 0x80`) are accepted idempotently; conflicting re-definitions for an existing `Type` fail closed (`exit 2`). Validates `Length >= 3`, `sum(sizes) + 3 == Length`, and column count match.
+- **Format Characters (Little-Endian):** `b`/`B` (1 B), `h`/`H` (2 B), `i`/`I` (4 B), `q`/`Q` (8 B), `f` (4 B), `d` (8 B), `n` (4s), `N` (16s), `Z` (64s), `c`/`C` (2 B, `× 0.01`), `e`/`E` (4 B, `× 0.01`), `L` (4 B, `× 1e-7`), `M` (1 B), plus compat `a` (`32h`, 64 B safe-skip).
+- **DataFlash Message Mapping:** `IMU`/`GYR` (picks higher-rate `GYR` when `len(GYR) > len(IMU)`), `VIBE` (`Clip0..2` or single `Clip`; legacy no-instance `VIBE` maps to `0`), `BAT`/`CURR`, `XKF4`/`NKF4` (`C` instance), `RCOU` (`C1..C8` active `> 0`; all-zero omits `motors`), `GPS` (`I` instance), `RCIN`/`RSSI` (`RXRSSI × 100` if `[0..1]`), `ESC` (monotonic per instance, grouped by exact `TimeUS` maintaining latest positive RPM per instance and averaging before interpolation onto `imu.time_s`) / `RPM`, and `CTUN.ThO` (`/1000` if `> 1.5`).
+
+### 1.5 Instance Selection & Deterministic Unit Rules
+- **Instance flags:** `--imu-instance`, `--bat-instance`, `--ekf-instance`, `--gnss-instance` (default: `0` if present, else lowest available; explicit missing or negative instance exits `2`). Reported in `input_summary.instances_selected` and `input_summary.instances_available`.
+- **Per-stream monotonicity:** `t_i < t_{i-1}` is rejected strictly within each `(topic/msg, instance)` stream, never comparing interleaved timestamps across distinct topics or sensors.
+
+### 1.6 Deterministic CSV Unit & Scale Rules
 - **`--time-unit auto`:** Resolved strictly by column name (`*_us`, `timeus`, `timestamp` -> `us`; `*_ms` -> `ms`; `*_s` and generic fallback `t`/`time` -> `s`). Override explicitly via `--time-unit s|ms|us`.
 - **Duplicate timestamps (`t_i == t_{i-1}`):** Allowed on load (strictly decreasing `t_i < t_{i-1}` and zero-duration logs where `t[-1] <= t[0]` exit `2`). Interpolation returns `y_right` when `t_right == t_left` (zero division impossible).
 - **`--motor-scale auto`:** Values `> 2.0` select PWM normalization `u = clamp((pwm - motor_pwm_min) / (motor_pwm_max - motor_pwm_min), 0.0, 1.0)` (default `1000..2000 us`, validated `motor_pwm_min < motor_pwm_max`).

@@ -178,6 +178,7 @@ Fase 2 (Módulo A: uav_export.py SDF/URDF/.parm)[Risco: médio-baixo | Reusa uav
 ---
 
 ### Fase 6b — Decoders Binários PX4 ULog (`.ulg`) e ArduPilot DataFlash (`.bin`) (Módulo D, Parte 2)
+- **Status:** **Concluída** (`skills/flight-log-analysis/scripts/binary_log_decoders.py` + `log_analyzer.py` + testes `FL11–FL16` em `scripts/verify_plugin.py`).
 - **Objetivo e melhorias cobertas:** adicionar *decoders* binários em Python *stdlib* puro (`struct`) para **PX4 ULog (`.ulg`)** e **ArduPilot DataFlash (`.bin`)**, plugados diretamente no motor analítico entregue na Fase 6a. Conclui o **Módulo D**.
 - **Embasamento técnico:**
   - `Modulo-D-Analise-Logs-ULog-FFT.md`: layout binário oficial ULog (magic `0x55 0x4C 0x6F 0x67 0x01 0x12 0x35`, v1, `uint64_t` timestamp µs) e mensagens DataFlash (`FMT`, `VIBE`, `IMU`, `BAT`, `XKF4`).

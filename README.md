@@ -44,8 +44,9 @@ Loaded progressively on demand:
   - `scripts/uav_export.py`: Pure-stdlib exporter converting `uav_physics_sim.py` JSON specs (or `quad`/`hex`/`coax` presets) into Gazebo Harmonic `.sdf` (`MulticopterMotorModel` with commented near-hover/forward-flight estimates, CLI overrides, and `--hover-only`), ROS 2 `.urdf`, PX4 `CA_ROTOR*` (`.px4params` with per-cell `BAT1_V_*`), and ArduCopter `.parm` (linearized `MOT_THST_HOVER`, `ARMING_CHECK 1`), using exact Steiner inertia decomposition and `CW/CCW` yaw-sign validation.
   - `references/frames-and-failsafes.md`: Coordinate frame conventions and PX4 vs ArduPilot safety/EKF/notch parameter map.
 - `flight-log-analysis`
-  - `scripts/log_analyzer.py`: Pure-stdlib CSV post-flight analyzer (Phase 6a; binary `.ulg`/`.bin` decoders deferred to Phase 6b) covering `VIBE` RMS/P95, reset-proof accelerometer clipping, Welch radix-2 Hann FFT (`1x`/`2x`/`8x` harmonics per `arXiv:2308.04326`), `INS_HNTCH_*`/`IMU_GYRO_NF0_*` notch recommendations (`MODE=3` per `arXiv:2606.19929`), SoC-detrended `pack_ir` regression, EKF/motor/GNSS/RC diagnostics, and auditable threshold provenance.
-  - `references/log-formats-and-thresholds.md`: CSV column aliases, exact equations, `ParsedFlightLog` Phase 6b boundary, and threshold provenance table.
+  - `scripts/log_analyzer.py`: Pure-stdlib post-flight analyzer (Phases 6a + 6b) covering CSV, PX4 ULog v1 (`.ulg`), and ArduPilot DataFlash (`.bin`) via `--log` auto-detection, with `VIBE` RMS/P95, reset-proof accelerometer clipping, Welch radix-2 Hann FFT (`1x`/`2x`/`8x` harmonics per `arXiv:2308.04326`), `INS_HNTCH_*`/`IMU_GYRO_NF0_*` notch recommendations (`MODE=3` per `arXiv:2606.19929`), SoC-detrended `pack_ir` regression, EKF/motor/GNSS/RC diagnostics, instance selection, and auditable threshold provenance.
+  - `scripts/binary_log_decoders.py`: Pure-stdlib (`struct`) fail-closed streaming decoders for PX4 ULog v1 (`.ulg`) and ArduPilot DataFlash (`.bin`), feeding `ParsedFlightLog` / `ChannelSeries` without duplicating analytical code.
+  - `references/log-formats-and-thresholds.md`: Binary `.ulg`/`.bin` layouts, DataFlash format table, CSV column aliases, exact equations, instance selection, and threshold provenance table.
 
 ### Glob-Scoped Context Rules (`rules/`)
 
@@ -97,8 +98,10 @@ python3 -B skills/rf-link-budget/scripts/rf_link_calc.py analyze --preset elrs_9
 python3 -B skills/rf-link-budget/scripts/rf_link_calc.py fresnel --freq-mhz 2400 --distance-km 2 --d1-km 1
 python3 -B skills/rf-link-budget/scripts/rf_link_calc.py coexistence --tx-freq-mhz 1250 --tx2-freq-mhz 915 --separation-m 0.15
 
-# Post-flight CSV log analysis, Welch Hann FFT & pack_ir regression (Phase 6a)
+# Post-flight log analysis (.ulg, .bin, or CSV), Welch Hann FFT & pack_ir regression (Phases 6a + 6b)
 python3 -B skills/flight-log-analysis/scripts/log_analyzer.py thresholds
+python3 -B skills/flight-log-analysis/scripts/log_analyzer.py analyze --log flight.ulg --cells-s 6 --chemistry lipo --json
+python3 -B skills/flight-log-analysis/scripts/log_analyzer.py analyze --log flight.bin --imu-instance 0 --json
 python3 -B skills/flight-log-analysis/scripts/log_analyzer.py example --csv-template | python3 -B skills/flight-log-analysis/scripts/log_analyzer.py analyze --csv - --json
 ```
 

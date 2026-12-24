@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-stdlib UAV flight log analyzer (Phase 6a: CSV + Hann FFT + pack_ir + diagnostics)."""
+"""Pure-stdlib UAV flight log analyzer (Phase 6a + 6b: CSV, PX4 ULog .ulg & ArduPilot DataFlash .bin)."""
 
 from __future__ import annotations
 
@@ -18,15 +18,24 @@ import sys
 from pathlib import Path
 from typing import Any
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from binary_log_decoders import (  # noqa: E402
+    DATAFLASH_MAGIC,
+    ULOG_MAGIC,
+    BinaryDecodeError,
+    decode_dataflash_stream,
+    decode_ulog_stream,
+)
+
 SCHEMA_VERSION = "1.0"
-PHASE_SCOPE = "6a_csv_analytical_engine"
+PHASE_SCOPE = "6b_csv_ulog_dataflash_engine"
 G_ACCEL = 9.80665
 LOG_FLOOR = 1e-30
 MIN_FFT_SIZE = 64
 MAX_FFT_SIZE = 8192
-
-ULOG_MAGIC = b"ULog\x01\x12\x35"
-DATAFLASH_MAGIC = b"\xa3\x95"
 
 SUBSYSTEM_ORDER = ("vibe", "fft", "battery", "ekf", "motors", "gnss", "rc")
 DATA_SUBSYSTEMS = ("imu", "vibe", "battery", "ekf", "motors", "gnss", "rc")
@@ -497,6 +506,10 @@ VALID_CONFIG_KEYS = {
     "delimiter",
     "max_file_mb",
     "max_rows",
+    "imu_instance",
+    "bat_instance",
+    "ekf_instance",
+    "gnss_instance",
 }
 
 SEVERITY_RANK = {"NOT_PRESENT": 0, "PASS": 1, "CAUTION": 2, "FAIL": 3}
@@ -525,6 +538,9 @@ class ParsedFlightLog:
     sources: list[str]
     time_unit_used: str
     subsystems: dict[str, ChannelSeries]
+    instances_selected: dict[str, int] = dataclasses.field(default_factory=dict)
+    instances_available: dict[str, list[int]] = dataclasses.field(default_factory=dict)
+    binary_meta: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -709,13 +725,13 @@ def _check_binary_magic(head: bytes, suffix: str, source_label: str) -> None:
     suf = suffix.lower()
     if head.startswith(ULOG_MAGIC) or suf == ".ulg":
         raise LogError(
-            "Binary PX4 ULog (.ulg) decoding is scheduled for Phase 6b; "
-            "export to CSV (e.g. ulog2csv) for Phase 6a."
+            f"Binary PX4 ULog (.ulg) detected on --csv ('{source_label}'); "
+            "use --log <path|-> for native binary decoding."
         )
     if head.startswith(DATAFLASH_MAGIC) or suf == ".bin":
         raise LogError(
-            "Binary ArduPilot DataFlash (.bin) decoding is scheduled for Phase 6b; "
-            "export to CSV (e.g. Mission Planner / mavlogdump) for Phase 6a."
+            f"Binary ArduPilot DataFlash (.bin) detected on --csv ('{source_label}'); "
+            "use --log <path|-> for native binary decoding."
         )
     if b"\x00" in head:
         raise LogError(f"Binary or invalid UTF-8 input detected in '{source_label}'.")
@@ -1008,6 +1024,9 @@ def _slice_time_window(
             sources=log.sources,
             time_unit_used=log.time_unit_used,
             subsystems=sliced,
+            instances_selected=dict(log.instances_selected),
+            instances_available={k: list(v) for k, v in log.instances_available.items()},
+            binary_meta=dict(log.binary_meta),
         )
 
     t0_eff = min(s.time_s[0] for s in log.subsystems.values())
@@ -1036,7 +1055,192 @@ def _slice_time_window(
     return log, alignment
 
 
+def _parse_instance_opt(val: Any, name: str) -> int | None:
+    if val is None:
+        return None
+    iv = int(val)
+    if iv < 0:
+        raise LogError(f"--{name}-instance must be >= 0, got {iv}.")
+    return iv
+
+
+def _wrap_decoded_binary(decoded: Any) -> ParsedFlightLog:
+    subs: dict[str, ChannelSeries] = {
+        k: ChannelSeries(
+            time_s=ds.time_s,
+            columns=ds.columns,
+            source=ds.source,
+            meta=dict(ds.meta),
+        )
+        for k, ds in decoded.subsystems.items()
+    }
+    return ParsedFlightLog(
+        mode=decoded.mode,
+        sources=[decoded.source],
+        time_unit_used=decoded.time_unit_used,
+        subsystems=subs,
+        instances_selected=dict(decoded.instances_selected),
+        instances_available={k: list(v) for k, v in decoded.instances_available.items()},
+        binary_meta=dict(decoded.binary_meta),
+    )
+
+
+def _load_auto_log_source(
+    path_str: str,
+    delimiter: str,
+    time_unit: str,
+    gyro_unit: str,
+    max_file_mb: float,
+    max_rows: int,
+    imu_instance: int | None,
+    bat_instance: int | None,
+    ekf_instance: int | None,
+    gnss_instance: int | None,
+) -> ParsedFlightLog:
+    max_bytes = int(max_file_mb * 1024 * 1024)
+    if path_str == "-":
+        raw = sys.stdin.buffer.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise LogError(f"Stdin log exceeds --max-file-mb limit ({max_file_mb} MB).")
+        if not raw:
+            raise LogError("Stdin log stream is empty.")
+        head = raw[:16]
+        if head.startswith(ULOG_MAGIC):
+            try:
+                decoded = decode_ulog_stream(
+                    io.BytesIO(raw),
+                    "stdin",
+                    total_size=len(raw),
+                    max_rows=max_rows,
+                    imu_instance=imu_instance,
+                    bat_instance=bat_instance,
+                    ekf_instance=ekf_instance,
+                    gnss_instance=gnss_instance,
+                )
+            except BinaryDecodeError as exc:
+                raise LogError(str(exc)) from exc
+            return _wrap_decoded_binary(decoded)
+        if head.startswith(DATAFLASH_MAGIC):
+            try:
+                decoded = decode_dataflash_stream(
+                    io.BytesIO(raw),
+                    "stdin",
+                    total_size=len(raw),
+                    max_rows=max_rows,
+                    imu_instance=imu_instance,
+                    bat_instance=bat_instance,
+                    ekf_instance=ekf_instance,
+                    gnss_instance=gnss_instance,
+                )
+            except BinaryDecodeError as exc:
+                raise LogError(str(exc)) from exc
+            return _wrap_decoded_binary(decoded)
+        if b"\x00" in raw:
+            raise LogError("Unrecognized binary format in stdin stream (missing ULog/DataFlash magic bytes).")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise LogError(f"Invalid UTF-8 encoding in stdin log: {exc}") from exc
+        subs, unit_used = _read_csv_stream(
+            io.StringIO(text, newline=""),
+            "stdin",
+            delimiter=delimiter,
+            time_unit=time_unit,
+            gyro_unit=gyro_unit,
+            max_rows=max_rows,
+            allow_xyz_gyro=False,
+        )
+        return ParsedFlightLog(
+            mode="single_csv",
+            sources=["stdin"],
+            time_unit_used=unit_used,
+            subsystems=subs,
+        )
+
+    p = Path(path_str)
+    if not p.exists():
+        raise LogError(f"Input file not found: {path_str}")
+    if not p.is_file():
+        raise LogError(f"Input path is not a regular file: {path_str}")
+    size_bytes = p.stat().st_size
+    if size_bytes > max_bytes:
+        raise LogError(
+            f"File '{path_str}' ({size_bytes / (1024 * 1024):.2f} MB) exceeds --max-file-mb limit ({max_file_mb} MB)."
+        )
+    if size_bytes == 0:
+        raise LogError(f"Input file '{path_str}' is empty.")
+
+    try:
+        with p.open("rb") as fb:
+            head = fb.read(16)
+    except OSError as exc:
+        raise LogError(f"Unable to read file '{path_str}': {exc}") from exc
+
+    suf = p.suffix.lower()
+    if head.startswith(ULOG_MAGIC):
+        try:
+            with p.open("rb") as fb:
+                decoded = decode_ulog_stream(
+                    fb,
+                    p.name,
+                    total_size=size_bytes,
+                    max_rows=max_rows,
+                    imu_instance=imu_instance,
+                    bat_instance=bat_instance,
+                    ekf_instance=ekf_instance,
+                    gnss_instance=gnss_instance,
+                )
+        except BinaryDecodeError as exc:
+            raise LogError(str(exc)) from exc
+        except OSError as exc:
+            raise LogError(f"Unable to read ULog file '{path_str}': {exc}") from exc
+        return _wrap_decoded_binary(decoded)
+
+    if head.startswith(DATAFLASH_MAGIC):
+        try:
+            with p.open("rb") as fb:
+                decoded = decode_dataflash_stream(
+                    fb,
+                    p.name,
+                    total_size=size_bytes,
+                    max_rows=max_rows,
+                    imu_instance=imu_instance,
+                    bat_instance=bat_instance,
+                    ekf_instance=ekf_instance,
+                    gnss_instance=gnss_instance,
+                )
+        except BinaryDecodeError as exc:
+            raise LogError(str(exc)) from exc
+        except OSError as exc:
+            raise LogError(f"Unable to read DataFlash file '{path_str}': {exc}") from exc
+        return _wrap_decoded_binary(decoded)
+
+    if suf == ".ulg":
+        raise LogError(f"Invalid PX4 ULog magic bytes in '{path_str}'.")
+    if suf == ".bin":
+        raise LogError(f"Invalid ArduPilot DataFlash magic bytes in '{path_str}'.")
+    if b"\x00" in head:
+        raise LogError(f"Unrecognized binary format in '{path_str}' (missing ULog/DataFlash magic bytes).")
+
+    subs, unit_used = _load_single_csv_source(
+        path_str,
+        delimiter=delimiter,
+        time_unit=time_unit,
+        gyro_unit=gyro_unit,
+        max_file_mb=max_file_mb,
+        max_rows=max_rows,
+        allow_xyz_gyro=False,
+    )
+    return ParsedFlightLog(
+        mode="single_csv",
+        sources=[p.name],
+        time_unit_used=unit_used,
+        subsystems=subs,
+    )
+
+
 def _load_flight_log(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[ParsedFlightLog, dict[str, Any]]:
+    log_path = getattr(args, "log", None)
     csv_path = getattr(args, "csv", None)
     csv_dir = getattr(args, "csv_dir", None)
     topic_args = {
@@ -1050,14 +1254,18 @@ def _load_flight_log(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[Par
     }
     provided_topics = {k: v for k, v in topic_args.items() if v is not None}
 
+    if log_path is not None and (csv_path is not None or csv_dir is not None or provided_topics):
+        raise LogError("Option --log is mutually exclusive with --csv, --csv-dir, and per-topic --*-csv flags.")
     if csv_path is not None and csv_dir is not None:
         raise LogError("Options --csv and --csv-dir are mutually exclusive.")
     if csv_path is not None and provided_topics:
         raise LogError("Option --csv cannot be combined with per-topic --*-csv flags.")
     if csv_dir is not None and provided_topics:
         raise LogError("Option --csv-dir cannot be combined with per-topic --*-csv flags.")
-    if csv_path is None and csv_dir is None and not provided_topics:
-        raise LogError("Provide an input via --csv <path|->, --csv-dir <dir>, or per-topic --*-csv flags.")
+    if log_path is None and csv_path is None and csv_dir is None and not provided_topics:
+        raise LogError(
+            "Provide an input via --log <path|->, --csv <path|->, --csv-dir <dir>, or per-topic --*-csv flags."
+        )
 
     delimiter = str(_resolve_opt(getattr(args, "delimiter", None), cfg, "delimiter", ","))
     if delimiter == "\\t":
@@ -1077,12 +1285,30 @@ def _load_flight_log(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[Par
     if max_rows <= 0:
         raise LogError("--max-rows must be an integer > 0.")
 
+    imu_instance = _parse_instance_opt(_resolve_opt(getattr(args, "imu_instance", None), cfg, "imu_instance", None), "imu")
+    bat_instance = _parse_instance_opt(_resolve_opt(getattr(args, "bat_instance", None), cfg, "bat_instance", None), "bat")
+    ekf_instance = _parse_instance_opt(_resolve_opt(getattr(args, "ekf_instance", None), cfg, "ekf_instance", None), "ekf")
+    gnss_instance = _parse_instance_opt(_resolve_opt(getattr(args, "gnss_instance", None), cfg, "gnss_instance", None), "gnss")
+
     t_start = getattr(args, "t_start", None)
     t_end = getattr(args, "t_end", None)
     if t_start is not None and t_end is not None and t_start >= t_end:
         raise LogError(f"Invalid time window: --t-start ({t_start}) must be < --t-end ({t_end}).")
 
-    if csv_path is not None:
+    if log_path is not None:
+        log = _load_auto_log_source(
+            log_path,
+            delimiter=delimiter,
+            time_unit=time_unit,
+            gyro_unit=gyro_unit,
+            max_file_mb=max_file_mb,
+            max_rows=max_rows,
+            imu_instance=imu_instance,
+            bat_instance=bat_instance,
+            ekf_instance=ekf_instance,
+            gnss_instance=gnss_instance,
+        )
+    elif csv_path is not None:
         subs, unit_used = _load_single_csv_source(
             csv_path,
             delimiter=delimiter,
@@ -1970,7 +2196,7 @@ def _analyze_battery(
             status = _max_severity(status, "CAUTION")
             diagnostics.append(_diag(
                 "MEDIUM", "battery", "CAUTION", "BATT_NONPOSITIVE_IR",
-                f"Estimated pack_ir_ohm is non-positive ({pack_ir_ohm:.5f} ohm); likely voltage relaxation or sensor noise.",
+                f"Estimated pack_ir_ohm is non-positive ({_fmt_num(pack_ir_ohm, 5)} ohm); likely voltage relaxation or sensor noise.",
                 "Withheld from battery_opt_compat. Provide stepped load maneuvers and verify V/I sensor sync.",
                 "docs/roadmap-melhorias.md Phase 6a",
             ))
@@ -2546,6 +2772,25 @@ def _build_and_validate_opts(args: argparse.Namespace, cfg: dict[str, Any]) -> d
 # Subcommand handlers
 # ---------------------------------------------------------------------------
 
+def _build_input_summary(log: ParsedFlightLog, alignment: dict[str, Any], include_subsystems: bool = False) -> dict[str, Any]:
+    t0 = min(s.time_s[0] for s in log.subsystems.values())
+    t1 = max(s.time_s[-1] for s in log.subsystems.values())
+    summary: dict[str, Any] = {
+        "mode": log.mode,
+        "sources": log.sources,
+        "time_unit_used": log.time_unit_used,
+        "duration_s": _round_clean(t1 - t0, 4),
+    }
+    if include_subsystems:
+        summary["subsystems_present"] = sorted(log.subsystems.keys())
+    summary["alignment"] = alignment
+    if log.mode in ("px4_ulog", "ardupilot_dataflash"):
+        summary["instances_selected"] = dict(log.instances_selected)
+        summary["instances_available"] = {k: list(v) for k, v in log.instances_available.items()}
+        summary["binary_meta"] = dict(log.binary_meta)
+    return summary
+
+
 def _run_analyze(args: argparse.Namespace) -> dict[str, Any]:
     cfg = _load_config_json(getattr(args, "config", None))
     opts = _build_and_validate_opts(args, cfg)
@@ -2574,21 +2819,12 @@ def _run_analyze(args: argparse.Namespace) -> dict[str, Any]:
     verdict = "PASS" if overall_raw == "NOT_PRESENT" else overall_raw
     diagnostics.sort(key=lambda d: (PRIORITY_RANK.get(d["priority"], 9), d["subsystem"], d["code"]))
 
-    t0 = min(s.time_s[0] for s in log.subsystems.values())
-    t1 = max(s.time_s[-1] for s in log.subsystems.values())
     result = {
         "schema_version": SCHEMA_VERSION,
         "phase_scope": PHASE_SCOPE,
         "verdict": verdict,
         "flight_ready": verdict != "FAIL",
-        "input_summary": {
-            "mode": log.mode,
-            "sources": log.sources,
-            "time_unit_used": log.time_unit_used,
-            "duration_s": _round_clean(t1 - t0, 4),
-            "subsystems_present": sorted(log.subsystems.keys()),
-            "alignment": alignment,
-        },
+        "input_summary": _build_input_summary(log, alignment, include_subsystems=True),
         "subsystem_summary": sub_summary,
         "subsystems": subsystems_out,
         "diagnostics": diagnostics,
@@ -2608,20 +2844,12 @@ def _run_fft(args: argparse.Namespace) -> dict[str, Any]:
             raise LogError("--columns must contain at least one column name.")
     diagnostics: list[dict[str, str]] = []
     fft_res = _analyze_fft(log, opts, diagnostics, columns_override=cols_override)
-    t0 = min(s.time_s[0] for s in log.subsystems.values())
-    t1 = max(s.time_s[-1] for s in log.subsystems.values())
     verdict = "PASS" if fft_res["status"] == "NOT_PRESENT" else fft_res["status"]
     return _clean_zero({
         "schema_version": SCHEMA_VERSION,
         "phase_scope": PHASE_SCOPE,
         "verdict": verdict,
-        "input_summary": {
-            "mode": log.mode,
-            "sources": log.sources,
-            "time_unit_used": log.time_unit_used,
-            "duration_s": _round_clean(t1 - t0, 4),
-            "alignment": alignment,
-        },
+        "input_summary": _build_input_summary(log, alignment, include_subsystems=False),
         "fft": fft_res,
         "diagnostics": diagnostics,
         "thresholds_used": {
@@ -2637,20 +2865,12 @@ def _run_battery(args: argparse.Namespace) -> dict[str, Any]:
     log, alignment = _load_flight_log(args, cfg)
     diagnostics: list[dict[str, str]] = []
     bat_res = _analyze_battery(log, opts, diagnostics)
-    t0 = min(s.time_s[0] for s in log.subsystems.values())
-    t1 = max(s.time_s[-1] for s in log.subsystems.values())
     verdict = "PASS" if bat_res["status"] == "NOT_PRESENT" else bat_res["status"]
     return _clean_zero({
         "schema_version": SCHEMA_VERSION,
         "phase_scope": PHASE_SCOPE,
         "verdict": verdict,
-        "input_summary": {
-            "mode": log.mode,
-            "sources": log.sources,
-            "time_unit_used": log.time_unit_used,
-            "duration_s": _round_clean(t1 - t0, 4),
-            "alignment": alignment,
-        },
+        "input_summary": _build_input_summary(log, alignment, include_subsystems=False),
         "battery": bat_res,
         "diagnostics": diagnostics,
         "thresholds_used": {
@@ -2718,11 +2938,14 @@ def _example_override_json() -> dict[str, Any]:
 def _format_analyze_text(res: dict[str, Any]) -> str:
     inp = res["input_summary"]
     lines = [
-        f"=== Flight Log Analysis (Phase 6a CSV Engine) ===",
+        "=== Flight Log Analysis (Phase 6a + 6b: CSV / PX4 ULog / ArduPilot DataFlash) ===",
         f"Verdict      : {res['verdict']} (flight_ready={str(res['flight_ready']).lower()})",
         f"Sources      : {', '.join(inp['sources'])} ({inp['mode']}, duration={_fmt_num(inp['duration_s'], 2)} s, unit={inp['time_unit_used']})",
         "Subsystems   : " + " | ".join(f"{k}={v}" for k, v in res["subsystem_summary"].items()),
     ]
+    if inp.get("instances_selected"):
+        inst_str = ", ".join(f"{k}={v}" for k, v in sorted(inp["instances_selected"].items()))
+        lines.append(f"Instances    : {inst_str}")
     subs = res["subsystems"]
     if subs["vibe"]["status"] != "NOT_PRESENT":
         vb = subs["vibe"]
@@ -2840,6 +3063,7 @@ def _format_thresholds_text(res: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 def _add_input_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--log", help="Universal flight log path (.ulg, .bin, or .csv), or '-' for stdin (auto-detected by magic bytes).")
     p.add_argument("--csv", help="Unified normalized CSV path, or '-' for stdin.")
     p.add_argument("--csv-dir", help="Directory containing per-topic CSV files (ulog2csv / DataFlash export).")
     p.add_argument("--imu-csv", help="Per-topic IMU/gyro CSV path.")
@@ -2849,14 +3073,18 @@ def _add_input_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--mot-csv", help="Per-topic motor/actuator outputs CSV path.")
     p.add_argument("--gnss-csv", help="Per-topic GNSS CSV path.")
     p.add_argument("--rc-csv", help="Per-topic RC input CSV path.")
+    p.add_argument("--imu-instance", type=int, help="Select IMU/VIBE sensor instance (ULog multi_id or DataFlash I/IMU).")
+    p.add_argument("--bat-instance", type=int, help="Select battery instance (ULog multi_id or DataFlash Inst/I).")
+    p.add_argument("--ekf-instance", type=int, help="Select EKF core instance (ULog multi_id or DataFlash C).")
+    p.add_argument("--gnss-instance", type=int, help="Select GNSS instance (ULog multi_id or DataFlash I).")
     p.add_argument("--config", help="Optional JSON file with threshold/parameter overrides.")
     p.add_argument("--delimiter", help="CSV delimiter character (default: ',').")
     p.add_argument("--time-unit", choices=["auto", "s", "ms", "us"], help="Timestamp column unit (default: auto by name).")
     p.add_argument("--gyro-unit", choices=["rad_s", "deg_s"], help="Gyro unit in CSV (default: rad_s).")
     p.add_argument("--t-start", type=float, help="Relative window start time in seconds.")
     p.add_argument("--t-end", type=float, help="Relative window end time in seconds.")
-    p.add_argument("--max-file-mb", type=float, help="Maximum CSV file size in MB (default: 50).")
-    p.add_argument("--max-rows", type=int, help="Maximum CSV data rows per stream (default: 250000).")
+    p.add_argument("--max-file-mb", type=float, help="Maximum log file size in MB (default: 50).")
+    p.add_argument("--max-rows", type=int, help="Maximum data rows per stream (default: 250000).")
     p.add_argument("--json", action="store_true", help="Emit deterministic JSON output.")
 
 
@@ -2893,11 +3121,11 @@ def _add_battery_args(p: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Pure-stdlib UAV flight log analyzer (Phase 6a: CSV + Hann FFT + pack_ir + diagnostics)."
+        description="Pure-stdlib UAV flight log analyzer (Phase 6a + 6b: CSV, PX4 ULog .ulg & ArduPilot DataFlash .bin)."
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_an = sub.add_parser("analyze", help="Full multi-subsystem diagnostic analysis of CSV flight logs.")
+    p_an = sub.add_parser("analyze", help="Full multi-subsystem diagnostic analysis of CSV, .ulg, or .bin flight logs.")
     _add_input_args(p_an)
     _add_fft_args(p_an)
     _add_battery_args(p_an)
@@ -2987,7 +3215,7 @@ def main() -> int:
         else:
             print(_format_analyze_text(res))
         return 0
-    except (LogError, ValueError, OverflowError, KeyError, TypeError, OSError, UnicodeDecodeError, csv.Error) as exc:
+    except (BinaryDecodeError, LogError, ValueError, OverflowError, KeyError, TypeError, OSError, UnicodeDecodeError, csv.Error) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

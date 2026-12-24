@@ -1,41 +1,43 @@
 ---
 name: flight-log-analysis
 description: >-
-  Pure-stdlib UAV flight log analyzer (Phase 6a CSV engine) covering VIBE
-  RMS/P95 and reset-proof accelerometer clipping, Welch radix-2 Hann FFT with
-  1x/2x/8x harmonic detection, INS_HNTCH_*/IMU_GYRO_NF0_* notch
-  recommendations, SoC-detrended pack_ir regression, EKF/motor/GNSS/RC
-  diagnostics, and auditable threshold provenance.
+  Pure-stdlib UAV flight log analyzer (Phase 6a + 6b: CSV, PX4 ULog .ulg, and
+  ArduPilot DataFlash .bin) covering VIBE RMS/P95 and reset-proof accelerometer
+  clipping, Welch radix-2 Hann FFT with 1x/2x/8x harmonic detection,
+  INS_HNTCH_*/IMU_GYRO_NF0_* notch recommendations, SoC-detrended pack_ir
+  regression, EKF/motor/GNSS/RC diagnostics, and auditable threshold provenance.
 ---
 
-# Flight Log Analysis Workflow (Phase 6a — CSV Analytical Engine)
+# Flight Log Analysis Workflow (Phase 6a + 6b — CSV, ULog `.ulg` & DataFlash `.bin`)
 
-Use [scripts/log_analyzer.py](scripts/log_analyzer.py) (pure Python 3 stdlib, zero external dependencies) for deterministic post-flight diagnosis over CSV exports and notch/battery feedback into tuning and sizing tools.
+Use [scripts/log_analyzer.py](scripts/log_analyzer.py) with native binary decoders in [scripts/binary_log_decoders.py](scripts/binary_log_decoders.py) (pure Python 3 stdlib, zero external dependencies) for deterministic post-flight diagnosis over PX4 ULog v1 (`.ulg`), ArduPilot DataFlash (`.bin`), and CSV exports.
 
-Consult [references/log-formats-and-thresholds.md](references/log-formats-and-thresholds.md) for accepted CSV column aliases, exact equations, threshold provenance (`verified_reference` vs `initial_estimate`), and the `ParsedFlightLog` boundary prepared for Phase 6b binary `.ulg`/`.bin` decoders.
+Consult [references/log-formats-and-thresholds.md](references/log-formats-and-thresholds.md) for binary layouts, DataFlash format scaling, accepted CSV column aliases, exact equations, threshold provenance (`verified_reference` vs `initial_estimate`), and multi-instance selection rules.
 
 ## 1. Quick Start Commands
 
 ```bash
-# Full diagnostic analysis (unified CSV, stdin, or per-topic directory)
+# Auto-detected universal input (--log accepts .ulg, .bin, .csv, or binary/text stdin '-')
+python3 -B scripts/log_analyzer.py analyze --log flight.ulg --cells-s 6 --chemistry lipo --json
+python3 -B scripts/log_analyzer.py analyze --log flight.bin --imu-instance 1 --bat-instance 0 --json
+python3 -B scripts/log_analyzer.py fft --log flight.ulg --fft-size 1024 --has-esc-telemetry
+python3 -B scripts/log_analyzer.py battery --log flight.bin --cells-s 6 --cells-p 1
+
+# CSV modes (Phase 6a compatible)
 python3 -B scripts/log_analyzer.py analyze --csv flight.csv --cells-s 6 --chemistry lipo --json
 python3 -B scripts/log_analyzer.py analyze --csv-dir ./ulog_csv_export/ --hover-rpm 5400
-
-# Focused Welch Hann FFT & notch parameter recommendations
-python3 -B scripts/log_analyzer.py fft --csv flight.csv --fft-size 1024 --has-esc-telemetry
-
-# Focused battery sag, energy & pack_ir regression (compatible with battery_opt.py)
-python3 -B scripts/log_analyzer.py battery --csv flight.csv --cells-s 6 --cells-p 1
 
 # Auditable threshold catalog & templates
 python3 -B scripts/log_analyzer.py thresholds --json
 python3 -B scripts/log_analyzer.py example --csv-template | python3 -B scripts/log_analyzer.py analyze --csv - --json
 ```
 
-## 2. Diagnostic Scope & Phase Boundary
+## 2. Diagnostic Scope & Binary Safety
 
-- **Phase 6a (this tool):** Full analytical engine over normalized or per-topic **CSV** (`ulog2csv`, Mission Planner, `mavlogdump`). Exposes a decoupled `ParsedFlightLog` / `ChannelSeries` internal contract for reuse in Phase 6b.
-- **Binary `.ulg` / `.bin` rejection:** Passing PX4 `.ulg` (`ULog\x01\x12\x35`) or ArduPilot `.bin` (`0xA3 0x95`) exits cleanly with code `2` and instructs exporting to CSV; native binary decoders belong to **Phase 6b**.
+- **Unified pipeline:** Native `.ulg` and `.bin` `struct` decoders populate the exact `ParsedFlightLog` / `ChannelSeries` contract used by the Phase 6a analytical engine — zero duplicated math.
+- **Strict `--log` vs `--csv`:** `--log <path|->` auto-detects format by magic bytes (`ULog\x01\x12\x35` for PX4 `.ulg`, `0xA3 0x95` for ArduPilot `.bin`, else UTF-8 CSV). Passing a binary `.ulg`/`.bin` to `--csv` exits cleanly with code `2` instructing `--log`.
+- **Fail-closed binary parsing:** Rejects truncated headers/payloads, invalid magic bytes, unsupported ULog `incompat_flags`, cyclic `'F'` definitions, conflicting DataFlash `FMT` redefinitions, non-finite payloads (`NaN` in active slots or `Inf` anywhere), regressive timestamps within any stream/instance, and oversized inputs (`--max-file-mb`, `--max-rows`).
+- **Sensor instance selection:** Supports `--imu-instance`, `--bat-instance`, `--ekf-instance`, and `--gnss-instance` (defaulting to `0` or the lowest available instance; explicit missing instance exits `2`).
 
 ## 3. Mandatory Safety & Validity Gates
 
