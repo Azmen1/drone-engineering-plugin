@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -634,13 +635,19 @@ def run_calculator_smoke_tests() -> None:
 
 
 def main() -> int:
-    checks = [
-        ("CLI strict validator", check_cli_validator),
+    parser = argparse.ArgumentParser(description="Automated verification suite for drone-engineering plugin.")
+    parser.add_argument("--skip-cli", action="store_true", help="Skip agy CLI strict validator (for CI runners without agy).")
+    args = parser.parse_args()
+
+    checks = []
+    if not args.skip_cli:
+        checks.append(("CLI strict validator", check_cli_validator))
+    checks.extend([
         ("Manifest & license", check_manifest_and_files),
         ("Agents, skills, rules & links", check_components_and_links),
         ("Python permissions & syntax", check_python_scripts),
         ("Calculator numerical smoke tests", run_calculator_smoke_tests),
-    ]
+    ])
     for label, fn in checks:
         fn()
         print(f"[PASS] {label}")

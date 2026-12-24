@@ -289,7 +289,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="UAV CG/MoI and arm structural calculator.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_cg = sub.add_parser("cg", help="Compute 3D CG and point-mass moments of inertia.")
+    p_cg = sub.add_parser("cg", help="Compute 3D CG and parallel-axis moments of inertia (with optional dims_mm/radius_mm).")
     p_cg.add_argument("--config", help="Path to JSON array of components, or '-' for stdin.")
     p_cg.add_argument("--wheelbase-mm", type=float, help="Optional motor-to-motor wheelbase in mm.")
     p_cg.add_argument("--example", action="store_true", help="Print example component JSON and exit.")

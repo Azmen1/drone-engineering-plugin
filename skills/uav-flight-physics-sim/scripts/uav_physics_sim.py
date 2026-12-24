@@ -1524,7 +1524,7 @@ def main() -> int:
     p_ps.add_argument("--payload-y-mm", type=float)
     p_ps.add_argument("--altitude-m", type=float)
 
-    p_ss = sub.add_parser("speed-sweep", help="Sweep forward airspeed for drag, tilt, endurance, and range.")
+    p_ss = sub.add_parser("speed-sweep", help="Sweep forward groundspeed (vs headwind) for drag, tilt, wake, endurance, and range.")
     add_common(p_ss)
     p_ss.add_argument("--max-speed-ms", type=float, default=24.0)
     p_ss.add_argument("--step-ms", type=float, default=2.0)
