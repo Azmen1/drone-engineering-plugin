@@ -153,6 +153,7 @@ Fase 2 (Módulo A: uav_export.py SDF/URDF/.parm)[Risco: médio-baixo | Reusa uav
 ---
 
 ### Fase 6a — Motor Analítico de Logs de Voo (CSV + FFT + `pack_ir` + `INS_HNTCH_*`) (Módulo D, Parte 1)
+- **Status:** **Concluída** (`skills/flight-log-analysis/scripts/log_analyzer.py` + testes `check_flight_log_analysis()` em `scripts/verify_plugin.py`).
 - **Objetivo e melhorias cobertas:** adicionar a skill `flight-log-analysis` com script `log_analyzer.py` em Python *stdlib* puro focado no **motor analítico completo** sobre **CSV**: cálculo de `VIBE` RMS/clipping, **FFT radix-2 Cooley-Tukey com janela de Hann** (picos 1x/2x/8x), regressão `pack_ir = -ΔV/ΔI` e geração de parâmetros sugeridos `INS_HNTCH_*` / `IMU_GYRO_NF0_*`. Cobre a metade analítica do **Módulo D**.
 - **Embasamento técnico:**
   - `Modulo-D-Analise-Logs-ULog-FFT.md`: limiares `VIBE` (`<15` bom, `15–30` moderado, `>30 m/s²` crítico), `INS_HNTCH_MODE` (0–5) e pipeline FFT radix-2 Hann.

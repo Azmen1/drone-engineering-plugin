@@ -85,7 +85,7 @@ def check_cli_validator() -> None:
     assert report.get("findings") == [], f"Unexpected validation findings: {report.get('findings')}"
     comps = report.get("components", {})
     assert comps.get("agents") == 5, f"Expected 5 agents, got {comps.get('agents')}"
-    assert comps.get("skills") == 7, f"Expected 7 skills, got {comps.get('skills')}"
+    assert comps.get("skills") == 8, f"Expected 8 skills, got {comps.get('skills')}"
     assert comps.get("rules") == 3, f"Expected 3 rules, got {comps.get('rules')}"
     assert comps.get("hooks") == 1, f"Expected 1 hook, got {comps.get('hooks')}"
 
@@ -113,7 +113,7 @@ def check_components_and_links() -> None:
 
     # Skills & relative links
     skill_dirs = sorted(p for p in (ROOT / "skills").iterdir() if p.is_dir())
-    assert len(skill_dirs) == 7, f"Expected 7 skill directories, found {len(skill_dirs)}"
+    assert len(skill_dirs) == 8, f"Expected 8 skill directories, found {len(skill_dirs)}"
     link_re = re.compile(r"\[[^\]]+\]\(((?:scripts|references|\.\./scripts)/[^)#]+)\)")
     for sd in skill_dirs:
         skill_md = sd / "SKILL.md"
@@ -143,8 +143,8 @@ def check_components_and_links() -> None:
 
 def check_python_scripts() -> None:
     py_files = sorted([*(ROOT / "scripts").glob("*.py"), *(ROOT / "skills").glob("*/scripts/*.py")])
-    assert len(py_files) == 11, (
-        f"Expected 11 python files (1 verify + 1 safety_hook + 9 calculators/simulators/exporters/optimizers), found {len(py_files)}"
+    assert len(py_files) == 12, (
+        f"Expected 12 python files (1 verify + 1 safety_hook + 10 calculators/simulators/exporters/optimizers/analyzers), found {len(py_files)}"
     )
     with tempfile.TemporaryDirectory() as tmpdir:
         for idx, pf in enumerate(py_files):
@@ -1886,6 +1886,324 @@ def check_rf_link_budget() -> None:
         )
 
 
+def check_flight_log_analysis() -> None:
+    py = [sys.executable, "-B"]
+    la_script = str(ROOT / "skills/flight-log-analysis/scripts/log_analyzer.py")
+    neg_zero_re = re.compile(r"-0\.0+(?:e[+-]?\d+)?\b", flags=re.IGNORECASE)
+
+    def reject_const(tok: str) -> Any:
+        raise AssertionError(f"Non-finite JSON constant in log_analyzer output: {tok}")
+
+    def parse_strict(raw: str, label: str = "json") -> dict[str, Any]:
+        assert not neg_zero_re.search(raw), f"{label}: negative zero found in JSON output"
+        return json.loads(raw, parse_constant=reject_const)
+
+    def run_json(args: list[str], label: str, stdin_text: str | None = None) -> dict[str, Any]:
+        proc = run_cmd([*py, la_script, *args], stdin_text=stdin_text)
+        assert proc.returncode == 0, f"{label} failed ({proc.returncode}): {proc.stderr}"
+        return parse_strict(proc.stdout, label)
+
+    def write_csv(path: Path, header: str, rows: list[str]) -> Path:
+        path.write_text(header + "\n" + "\n".join(rows) + "\n", encoding="utf-8")
+        return path
+
+    # Simple deterministic LCG pseudo-noise helper (zero external deps, reproducible)
+    def lcg_noise(n: int, amp: float, seed: int = 12345) -> list[float]:
+        state = seed
+        out: list[float] = []
+        for _ in range(n):
+            state = (1103515245 * state + 12345) & 0x7FFFFFFF
+            out.append(amp * ((state / 0x3FFFFFFF) - 1.0))
+        return out
+
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+
+        # FL1: Nominal healthy unified CSV (all 7 subsystems PASS, quiet gyro tone below amp gate)
+        hdr_all = (
+            "time_s,gyro_x,gyro_y,gyro_z,rpm,vibe_x,vibe_y,vibe_z,clip_0,"
+            "volt,curr,XKF4.SV,XKF4.SP,XKF4.SH,XKF4.SM,XKF4.FS,"
+            "RCOU.C1,RCOU.C2,RCOU.C3,RCOU.C4,hdop,nsats,fix_type,rc_rssi,rc_failsafe"
+        )
+        n_fl1 = 1024
+        fs_fl1 = 500.0
+        noise_fl1 = lcg_noise(n_fl1, 0.004, seed=42)
+        rows_fl1: list[str] = []
+        for i in range(n_fl1):
+            t = i / fs_fl1
+            # Weak 0.03 rad/s residual tone: high SNR vs low noise floor, MUST NOT trigger CAUTION
+            gx = 0.03 * math.sin(2.0 * math.pi * 80.0 * t) + noise_fl1[i]
+            gy = 0.01 * math.cos(2.0 * math.pi * 80.0 * t) + noise_fl1[(i + 17) % n_fl1]
+            gz = 0.005 * noise_fl1[(i + 31) % n_fl1]
+            curr = 14.0 + 6.0 * (1.0 if ((i // 128) % 2 == 1) else 0.0)
+            volt = 24.6 - 0.040 * curr
+            rows_fl1.append(
+                f"{t:.6f},{gx:.6f},{gy:.6f},{gz:.6f},4800,5.5,5.2,5.8,0,"
+                f"{volt:.4f},{curr:.2f},0.18,0.15,0.12,0.10,0,"
+                f"1420,1425,1418,1422,0.9,14,3,95,0"
+            )
+        fl1_csv = write_csv(td / "fl1_nominal.csv", hdr_all, rows_fl1)
+        fl1 = run_json(
+            ["analyze", "--csv", str(fl1_csv), "--cells-s", "6", "--chemistry", "lipo", "--fft-size", "512", "--json"],
+            "FL1_nominal",
+        )
+        assert fl1["verdict"] == "PASS" and fl1["flight_ready"] is True, fl1["subsystem_summary"]
+        for k, st in fl1["subsystem_summary"].items():
+            assert st == "PASS", (k, st, fl1["diagnostics"])
+
+        # FL2: Moderate vibe (22), critical vibe (36), and low vibe (8) + reset-proof clipping (0->3->0->2)
+        def make_vibe_csv(name: str, v_amp: float, clips: list[int]) -> Path:
+            rows = [f"{i * 0.05:.3f},{v_amp:.2f},{v_amp * 0.8:.2f},{v_amp * 0.9:.2f},{clips[i]}" for i in range(len(clips))]
+            return write_csv(td / name, "time_s,vibe_x,vibe_y,vibe_z,clip_0", rows)
+
+        v22 = run_json(["analyze", "--csv", str(make_vibe_csv("v22.csv", 22.0, [0] * 20)), "--json"], "FL2_v22")
+        assert v22["subsystems"]["vibe"]["status"] == "CAUTION" and v22["verdict"] == "CAUTION"
+
+        v36 = run_json(["analyze", "--csv", str(make_vibe_csv("v36.csv", 36.0, [0] * 20)), "--json"], "FL2_v36")
+        assert v36["subsystems"]["vibe"]["status"] == "FAIL" and v36["flight_ready"] is False
+
+        clips_reset = [0, 0, 1, 3, 3, 0, 0, 2, 2, 2]
+        vc = run_json(["analyze", "--csv", str(make_vibe_csv("vclip.csv", 8.0, clips_reset)), "--json"], "FL2_clip_reset")
+        vb_c = vc["subsystems"]["vibe"]
+        assert vb_c["status"] == "FAIL" and vc["flight_ready"] is False
+        assert vb_c["clip_reset_detected"] is True
+        assert vb_c["clip_delta_total"] == 5, vb_c
+        assert any(d["priority"] == "CRITICAL" and d["code"] == "VIBE_CLIP_DETECTED" for d in vc["diagnostics"])
+
+        # FL3: Pure-stdlib FFT verification
+        # (a) 120 Hz @ 1000 Hz with deterministic noise
+        n_a = 2048
+        fs_a = 1000.0
+        nz_a = lcg_noise(n_a, 0.03, seed=77)
+        rows_a = [
+            f"{i / fs_a:.6f},{0.45 * math.sin(2.0 * math.pi * 120.0 * i / fs_a) + nz_a[i]:.6f},0.0,0.0"
+            for i in range(n_a)
+        ]
+        f3a_csv = write_csv(td / "fl3a.csv", "time_s,gyro_x,gyro_y,gyro_z", rows_a)
+        f3a = run_json(["fft", "--csv", str(f3a_csv), "--fft-size", "1024", "--json"], "FL3a_120hz")
+        top_a = f3a["fft"]["dominant_peaks"][0]
+        assert abs(top_a["freq_hz"] - 120.0) < 0.5, top_a
+        assert top_a["snr_db"] > 20.0, top_a
+        pr_a = f3a["fft"]["axes"]["gyro_x"]["parseval_ratio"]
+        assert 0.7 < pr_a < 1.3, pr_a
+
+        # (b) Off-bin 123.4 Hz parabolic interpolation accuracy (< 0.3 Hz)
+        rows_b = [
+            f"{i / fs_a:.6f},{0.40 * math.sin(2.0 * math.pi * 123.4 * i / fs_a) + nz_a[i] * 0.3:.6f},0.0,0.0"
+            for i in range(n_a)
+        ]
+        f3b_csv = write_csv(td / "fl3b.csv", "time_s,gyro_x,gyro_y,gyro_z", rows_b)
+        f3b = run_json(["fft", "--csv", str(f3b_csv), "--fft-size", "1024", "--json"], "FL3b_offbin")
+        assert abs(f3b["fft"]["dominant_peaks"][0]["freq_hz"] - 123.4) < 0.3, f3b["fft"]["dominant_peaks"][0]
+
+        # (c) Noiseless pure sinusoid (verifies LOG_FLOOR & |denom|>1e-12 guards)
+        rows_c = [
+            f"{i / fs_a:.6f},{0.30 * math.sin(2.0 * math.pi * 125.0 * i / fs_a):.6f},0.0,0.0"
+            for i in range(1024)
+        ]
+        f3c_csv = write_csv(td / "fl3c.csv", "time_s,gyro_x,gyro_y,gyro_z", rows_c)
+        f3c = run_json(["fft", "--csv", str(f3c_csv), "--fft-size", "1024", "--json"], "FL3c_noiseless")
+        assert abs(f3c["fft"]["dominant_peaks"][0]["freq_hz"] - 125.0) < 0.5
+
+        # (d) Harmonics 1x=90 Hz, 2x=180 Hz, 8x=720 Hz @ 2000 Hz + rpm=5400
+        n_d = 2048
+        fs_d = 2000.0
+        nz_d = lcg_noise(n_d, 0.015, seed=99)
+        rows_d: list[str] = []
+        for i in range(n_d):
+            t = i / fs_d
+            sig = (
+                0.35 * math.sin(2.0 * math.pi * 90.0 * t)
+                + 0.22 * math.sin(2.0 * math.pi * 180.0 * t)
+                + 0.14 * math.sin(2.0 * math.pi * 720.0 * t)
+                + nz_d[i]
+            )
+            rows_d.append(f"{t:.6f},{sig:.6f},0.0,0.0,5400")
+        f3d_csv = write_csv(td / "fl3d.csv", "time_s,gyro_x,gyro_y,gyro_z,rpm", rows_d)
+        f3d = run_json(["fft", "--csv", str(f3d_csv), "--fft-size", "1024", "--json"], "FL3d_harmonics")
+        labels_d = {p["harmonic_label"] for p in f3d["fft"]["dominant_peaks"]}
+        assert {"1x", "2x", "8x"}.issubset(labels_d), labels_d
+        assert f3d["fft"]["interactional_harmonics_detected"] == ["2x", "8x"], f3d["fft"]
+        assert any("2308.04326" in d["message"] for d in f3d["diagnostics"])
+        ap_rec = f3d["fft"]["notch_recommendations"]["ardupilot"]
+        px_rec = f3d["fft"]["notch_recommendations"]["px4"]
+        assert ap_rec["INS_HNTCH_MODE"] == 3 and "2606.19929" in ap_rec["mode_rationale"]
+        assert abs(ap_rec["INS_HNTCH_FREQ"] - 90.0) < 0.2
+        assert ap_rec["INS_HNTCH_HMNCS"] == 131, ap_rec
+        assert abs(px_rec["IMU_GYRO_NF0_FRQ"] - 90.0) < 0.2
+
+        # FL4: Battery (a) SoC-detrended pack_ir=0.040 Ohm + no silent 6S + non-positive IR guard; (b) 6S deep sag; (c) constant current
+        rows_b4a: list[str] = []
+        for i in range(40):
+            t = i * 0.5  # 19.5 s span >= 5 s
+            curr = 5.0 + 40.0 * (1.0 if ((i // 4) % 2 == 1) else 0.25 if (i % 4 == 0) else 0.0)
+            volt = 25.0 - 0.040 * curr - 0.005 * t
+            rows_b4a.append(f"{t:.2f},{volt:.5f},{curr:.2f}")
+        b4a_csv = write_csv(td / "fl4a.csv", "time_s,volt,curr", rows_b4a)
+        b4a_no_s = run_json(["battery", "--csv", str(b4a_csv), "--json"], "FL4a_no_cells")
+        bt_a = b4a_no_s["battery"]
+        assert bt_a["pack_ir_estimable"] is True
+        assert bt_a["pack_ir_method"] == "ols_soc_detrended", bt_a
+        assert abs(bt_a["pack_ir_ohm"] - 0.040) < 0.002, bt_a
+        assert bt_a["r_squared"] > 0.95, bt_a
+        assert bt_a["battery_opt_compat"]["cell_dcir_est_mohm"] is None
+        b4a_6s = run_json(["battery", "--csv", str(b4a_csv), "--cells-s", "6", "--json"], "FL4a_6s")
+        assert abs(b4a_6s["battery"]["battery_opt_compat"]["cell_dcir_est_mohm"] - (0.040 * 1000.0 / 6.0)) < 0.5
+
+        # Negative IR fixture (voltage rising with current) -> CAUTION & withheld from battery_opt_compat
+        rows_neg = [f"{i * 0.5:.2f},{22.0 + 0.02 * (10.0 + (i % 2) * 20.0):.4f},{10.0 + (i % 2) * 20.0:.2f}" for i in range(20)]
+        b4neg = run_json(["battery", "--csv", str(write_csv(td / "fl4neg.csv", "time_s,volt,curr", rows_neg)), "--cells-s", "6", "--json"], "FL4_neg_ir")
+        assert b4neg["battery"]["status"] == "CAUTION"
+        assert b4neg["battery"]["battery_opt_compat"]["pack_ir_ohm"] is None
+        assert b4neg["battery"]["battery_opt_compat"]["cell_dcir_est_mohm"] is None
+
+        # (b) 6S deep sag (19.2 V -> 3.20 V/cell < 3.30 V/cell)
+        rows_b4b = [f"{i * 0.5:.2f},{22.0 if i < 10 else 19.2:.3f},{15.0 + (i % 3) * 5.0:.2f}" for i in range(20)]
+        b4b = run_json(["battery", "--csv", str(write_csv(td / "fl4b.csv", "time_s,volt,curr", rows_b4b)), "--cells-s", "6", "--chemistry", "lipo", "--json"], "FL4b_sag")
+        assert b4b["battery"]["status"] == "FAIL" and abs(b4b["battery"]["v_per_cell_min_v"] - 3.2) < 1e-4
+
+        # (c) Constant current (std == 0)
+        rows_b4c = [f"{i * 0.5:.2f},23.5,18.0" for i in range(20)]
+        b4c = run_json(["battery", "--csv", str(write_csv(td / "fl4c.csv", "time_s,volt,curr", rows_b4c)), "--json"], "FL4c_const_i")
+        assert b4c["battery"]["pack_ir_estimable"] is False and b4c["battery"]["pack_ir_ohm"] is None
+
+        # FL5: EKF innovation spike & motor saturation/asymmetry
+        rows_fl5 = []
+        for i in range(20):
+            c1 = 1990 if i < 5 else 1720
+            sv = 1.35 if i == 10 else 0.2
+            rows_fl5.append(f"{i * 0.1:.2f},{sv},0.1,0.1,0.1,0,{c1},1350,1360,1355")
+        fl5 = run_json(
+            ["analyze", "--csv", str(write_csv(td / "fl5.csv", "time_s,XKF4.SV,XKF4.SP,XKF4.SH,XKF4.SM,XKF4.FS,RCOU.C1,RCOU.C2,RCOU.C3,RCOU.C4", rows_fl5)), "--json"],
+            "FL5_ekf_mot",
+        )
+        assert fl5["subsystems"]["ekf"]["status"] == "FAIL"
+        assert fl5["subsystems"]["motors"]["status"] == "FAIL"
+        assert any(d["subsystem"] == "ekf" and "vel_ratio" in d["message"] for d in fl5["diagnostics"])
+        assert any(d["subsystem"] == "motors" and "mot_1" in d["message"] for d in fl5["diagnostics"])
+
+        # FL6: GNSS degradation & RC failsafe
+        rows_fl6 = [f"{i * 0.2:.2f},4.2,5,2,15,1" for i in range(10)]
+        fl6 = run_json(
+            ["analyze", "--csv", str(write_csv(td / "fl6.csv", "time_s,hdop,nsats,fix_type,rc_rssi,rc_failsafe", rows_fl6)), "--json"],
+            "FL6_gnss_rc",
+        )
+        assert fl6["subsystems"]["gnss"]["status"] == "FAIL"
+        assert fl6["subsystems"]["rc"]["status"] == "FAIL"
+        assert fl6["flight_ready"] is False
+
+        # FL7: Multi-CSV --csv-dir equivalence, windowing (--t-start/--t-end), and jitter + gap + duplicate dt==0 resampling
+        mdir = td / "multi"
+        mdir.mkdir()
+        write_csv(mdir / "imu.csv", "time_s,gyro_x,gyro_y,gyro_z", [f"{i / 200.0:.6f},{0.02 * math.sin(2.0 * math.pi * 20.0 * i / 200.0):.6f},0,0" for i in range(256)])
+        write_csv(mdir / "vibe.csv", "time_s,vibe_x,vibe_y,vibe_z,clip_0", [f"{i * 0.05:.3f},6.0,5.5,5.8,0" for i in range(26)])
+        write_csv(mdir / "bat.csv", "time_s,volt,curr", [f"{i * 0.05:.3f},{24.5 - 0.04 * (10 + (i % 2) * 10):.4f},{10 + (i % 2) * 10:.2f}" for i in range(26)])
+        fl7_dir = run_json(["analyze", "--csv-dir", str(mdir), "--fft-size", "128", "--json"], "FL7_dir")
+        assert fl7_dir["input_summary"]["mode"] == "multi_csv"
+        assert fl7_dir["subsystems"]["vibe"]["status"] == "PASS"
+        assert abs(fl7_dir["subsystems"]["battery"]["pack_ir_ohm"] - 0.040) < 0.002
+
+        fl7_win = run_json(["analyze", "--csv-dir", str(mdir), "--t-start", "0.2", "--t-end", "0.8", "--json"], "FL7_win")
+        assert fl7_win["input_summary"]["duration_s"] <= 0.61
+
+        # Nonuniform timestamps with jitter > 10%, gap, and duplicate dt == 0 timestamps
+        rows_jit: list[str] = []
+        t_cur = 0.0
+        for i in range(180):
+            if i == 10 or i == 50:
+                pass  # duplicate timestamp dt == 0
+            elif i == 140:
+                t_cur += 0.05  # gap
+            else:
+                t_cur += 0.004 if (i % 2 == 0) else 0.006  # 20% jitter around 0.005 s
+            val = 0.30 * math.sin(2.0 * math.pi * 40.0 * t_cur)
+            rows_jit.append(f"{t_cur:.6f},{val:.6f},0.0,0.0")
+        fl7_jit = run_json(["fft", "--csv", str(write_csv(td / "fl7_jit.csv", "time_s,gyro_x,gyro_y,gyro_z", rows_jit)), "--fft-size", "128", "--json"], "FL7_jitter")
+        assert fl7_jit["fft"]["resampled"] is True
+        assert fl7_jit["fft"]["duplicate_timestamps"] >= 2
+        assert fl7_jit["fft"]["status"] in ("CAUTION", "FAIL")
+        assert any(d["code"] == "FFT_TIMING_JITTER" for d in fl7_jit["diagnostics"])
+
+        # FL8: thresholds catalog provenance & CLI / --config overrides
+        thr_cat = run_json(["thresholds", "--json"], "FL8_thr")
+        for k, meta in thr_cat["thresholds"].items():
+            assert meta["provenance"] in ("verified_reference", "initial_estimate"), (k, meta)
+            assert meta.get("unit") and meta.get("formula"), (k, meta)
+        v35_csv = make_vibe_csv("v35.csv", 35.0, [0] * 10)
+        fl8_cli = run_json(["analyze", "--csv", str(v35_csv), "--vibe-fail-ms2", "40", "--json"], "FL8_cli_ovr")
+        assert fl8_cli["subsystems"]["vibe"]["status"] == "CAUTION"
+        cfg_file = td / "ovr.json"
+        cfg_file.write_text(json.dumps({"vibe_fail_ms2": 40.0, "vibe_caution_ms2": 38.0}), encoding="utf-8")
+        fl8_cfg = run_json(["analyze", "--csv", str(v35_csv), "--config", str(cfg_file), "--json"], "FL8_cfg_ovr")
+        assert fl8_cfg["subsystems"]["vibe"]["status"] == "PASS"
+
+        # FL9: Human-readable text output & example --csv-template pipe (N=16 < 64 -> NOT_PRESENT)
+        tpl = run_cmd([*py, la_script, "example", "--csv-template"])
+        assert tpl.returncode == 0, tpl.stderr
+        fl9_pipe = run_json(["analyze", "--csv", "-", "--json"], "FL9_pipe", stdin_text=tpl.stdout)
+        assert fl9_pipe["subsystems"]["fft"]["status"] == "NOT_PRESENT", fl9_pipe["subsystems"]["fft"]
+
+        for sub_args in (
+            ["analyze", "--csv", str(fl1_csv), "--cells-s", "6", "--fft-size", "512"],
+            ["fft", "--csv", str(f3d_csv), "--fft-size", "1024"],
+            ["battery", "--csv", str(b4a_csv), "--cells-s", "6"],
+            ["thresholds"],
+            ["example"],
+        ):
+            tp = run_cmd([*py, la_script, *sub_args])
+            assert tp.returncode == 0, (sub_args, tp.stderr)
+            assert "None" not in tp.stdout
+            assert not neg_zero_re.search(tp.stdout), f"Negative zero in text output for {sub_args}"
+            assert not re.search(r"\b(?:nan|inf|infinity)\b", tp.stdout, flags=re.IGNORECASE), sub_args
+
+        # FL10: Clean exit-2 rejection for binary stubs, corruption, conflicts & invalid CLI
+        ulg_stub = td / "flight.ulg"
+        ulg_stub.write_bytes(b"ULog\x01\x12\x35\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+        bin_stub = td / "flight.bin"
+        bin_stub.write_bytes(b"\xa3\x95\x80" + b"\x00" * 16)
+        ragged = write_csv(td / "ragged.csv", "time_s,vibe_x", ["0.0,5.0", "0.1"])
+        open_q = td / "open_quote.csv"
+        open_q.write_text('time_s,vibe_x\n0.0,"5.0\n', encoding="utf-8")
+        nan_csv = write_csv(td / "nan.csv", "time_s,vibe_x", ["0.0,5.0", "0.1,NaN"])
+        inf_csv = write_csv(td / "inf.csv", "time_s,vibe_x", ["0.0,5.0", "0.1,inf"])
+        str_csv = write_csv(td / "str.csv", "time_s,vibe_x", ["0.0,5.0", "0.1,abc"])
+        empty_csv = td / "empty.csv"
+        empty_csv.write_text("", encoding="utf-8")
+        hdr_only = td / "hdr_only.csv"
+        hdr_only.write_text("time_s,vibe_x\n", encoding="utf-8")
+        no_ts = write_csv(td / "no_ts.csv", "vibe_x,vibe_y", ["5.0,6.0", "5.1,6.1"])
+        back_ts = write_csv(td / "back_ts.csv", "time_s,vibe_x", ["0.0,5.0", "0.2,5.1", "0.1,5.2"])
+        zero_dur = write_csv(td / "zero_dur.csv", "time_s,vibe_x", ["1.0,5.0", "1.0,5.2"])
+
+        bad_cases: list[tuple[list[str], str]] = [
+            (["analyze", "--csv", str(ulg_stub)], "Phase 6b"),
+            (["analyze", "--csv", str(bin_stub)], "Phase 6b"),
+            (["analyze", "--csv", str(ragged)], "Truncated"),
+            (["analyze", "--csv", str(open_q)], "CSV"),
+            (["analyze", "--csv", str(nan_csv)], "Non-finite"),
+            (["analyze", "--csv", str(inf_csv)], "Non-finite"),
+            (["analyze", "--csv", str(str_csv)], "Invalid numeric"),
+            (["analyze", "--csv", str(empty_csv)], "empty"),
+            (["analyze", "--csv", str(hdr_only)], "zero data"),
+            (["analyze", "--csv", str(no_ts)], "timestamp"),
+            (["analyze", "--csv", str(back_ts)], "Regressive"),
+            (["analyze", "--csv", str(zero_dur)], "Zero-duration"),
+            (["analyze", "--csv", str(fl1_csv), "--csv-dir", str(mdir)], "mutually exclusive"),
+            (["analyze", "--csv", str(fl1_csv), "--t-start", "1.0", "--t-end", "1.0"], "t-start"),
+            (["analyze", "--csv", str(fl1_csv), "--motor-pwm-min", "2000", "--motor-pwm-max", "1000"], "motor-pwm-min"),
+            (["analyze", "--csv", str(fl1_csv), "--fft-size", "300"], "power of 2"),
+            (["analyze", "--csv", str(fl1_csv), "--vibe-caution-ms2", "40", "--vibe-fail-ms2", "20"], "Inverted"),
+            (["analyze", "--csv", str(td / "missing.csv")], "not found"),
+            (["analyze", "--csv", str(fl1_csv), "--max-rows", "5"], "max-rows"),
+        ]
+        for bad_args, expected_hint in bad_cases:
+            bp = run_cmd([*py, la_script, *bad_args])
+            assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (
+                bad_args, bp.returncode, bp.stderr
+            )
+            assert expected_hint.lower() in bp.stderr.lower(), (bad_args, expected_hint, bp.stderr)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Automated verification suite for drone-engineering plugin.")
     parser.add_argument("--skip-cli", action="store_true", help="Skip agy CLI strict validator (for CI runners without agy).")
@@ -1904,6 +2222,7 @@ def main() -> int:
         ("Battery pack optimizer (Phase 3)", check_battery_optimizer),
         ("Fixed-wing & QuadPlane calculator (Phase 4)", check_fixed_wing_vtol),
         ("RF link budget, Fresnel & EMI coexistence (Phase 5)", check_rf_link_budget),
+        ("Flight log analyzer (Phase 6a)", check_flight_log_analysis),
     ])
     for label, fn in checks:
         fn()

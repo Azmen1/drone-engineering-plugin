@@ -43,6 +43,9 @@ Loaded progressively on demand:
   - `scripts/frame_transform.py`: Exact `NED/FRD` <-> `ENU/FLU` vector & quaternion converter, Euler ZYX <-> quaternion (`euler`), `SENS_BOARD_ROT`/`AHRS_ORIENTATION` lookup (`board-rot`), WGS84 `LLA` <-> local `NED/ENU` (`lla`), and motor/blade-pass harmonic notch frequency & parameter generator (`notch`).
   - `scripts/uav_export.py`: Pure-stdlib exporter converting `uav_physics_sim.py` JSON specs (or `quad`/`hex`/`coax` presets) into Gazebo Harmonic `.sdf` (`MulticopterMotorModel` with commented near-hover/forward-flight estimates, CLI overrides, and `--hover-only`), ROS 2 `.urdf`, PX4 `CA_ROTOR*` (`.px4params` with per-cell `BAT1_V_*`), and ArduCopter `.parm` (linearized `MOT_THST_HOVER`, `ARMING_CHECK 1`), using exact Steiner inertia decomposition and `CW/CCW` yaw-sign validation.
   - `references/frames-and-failsafes.md`: Coordinate frame conventions and PX4 vs ArduPilot safety/EKF/notch parameter map.
+- `flight-log-analysis`
+  - `scripts/log_analyzer.py`: Pure-stdlib CSV post-flight analyzer (Phase 6a; binary `.ulg`/`.bin` decoders deferred to Phase 6b) covering `VIBE` RMS/P95, reset-proof accelerometer clipping, Welch radix-2 Hann FFT (`1x`/`2x`/`8x` harmonics per `arXiv:2308.04326`), `INS_HNTCH_*`/`IMU_GYRO_NF0_*` notch recommendations (`MODE=3` per `arXiv:2606.19929`), SoC-detrended `pack_ir` regression, EKF/motor/GNSS/RC diagnostics, and auditable threshold provenance.
+  - `references/log-formats-and-thresholds.md`: CSV column aliases, exact equations, `ParsedFlightLog` Phase 6b boundary, and threshold provenance table.
 
 ### Glob-Scoped Context Rules (`rules/`)
 
@@ -93,6 +96,10 @@ python3 -B skills/rf-link-budget/scripts/rf_link_calc.py profiles
 python3 -B skills/rf-link-budget/scripts/rf_link_calc.py analyze --preset elrs_915_50hz --distance-km 10
 python3 -B skills/rf-link-budget/scripts/rf_link_calc.py fresnel --freq-mhz 2400 --distance-km 2 --d1-km 1
 python3 -B skills/rf-link-budget/scripts/rf_link_calc.py coexistence --tx-freq-mhz 1250 --tx2-freq-mhz 915 --separation-m 0.15
+
+# Post-flight CSV log analysis, Welch Hann FFT & pack_ir regression (Phase 6a)
+python3 -B skills/flight-log-analysis/scripts/log_analyzer.py thresholds
+python3 -B skills/flight-log-analysis/scripts/log_analyzer.py example --csv-template | python3 -B skills/flight-log-analysis/scripts/log_analyzer.py analyze --csv - --json
 ```
 
 ## Installation & Verification
@@ -130,7 +137,7 @@ agy plugin install https://github.com/Azmen1/drone-engineering-plugin
   agy --agent drone-aero-sim
   agy --agent drone-software
   ```
-- Inside an active CLI session, switch agents with `/agents`, or invoke any skill directly with `/uav-flight-physics-sim`, `/fixed-wing-vtol`, `/powertrain-budget`, `/structural-airframe-analysis`, `/pcb-hardware-review`, `/rf-link-budget`, or `/flight-software-sitl`.
+- Inside an active CLI session, switch agents with `/agents`, or invoke any skill directly with `/uav-flight-physics-sim`, `/fixed-wing-vtol`, `/powertrain-budget`, `/structural-airframe-analysis`, `/pcb-hardware-review`, `/rf-link-budget`, `/flight-software-sitl`, or `/flight-log-analysis`.
 - Enable or disable the plugin globally at any time:
   ```bash
   agy plugin disable drone-engineering
