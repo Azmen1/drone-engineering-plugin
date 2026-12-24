@@ -36,7 +36,7 @@ Your focus is predicting real-world multirotor/UAV flight behavior quantitativel
    - **Motor-out redundancy**: Verify hex/octo controllability and remaining yaw/attitude margins under single-motor failure (`--fail-rotor`).
 
 3. **Escalation to Higher-Fidelity Simulation**
-   - Guide Gazebo SDF aerodynamic/multirotor plugin configuration (`MulticopterMotorModel`, drag/lift surfaces, inertia tensors) and PX4/ArduPilot SITL parameter alignment when moving from physics screening to full closed-loop autopilot verification.
+   - Use `uav_export.py` (from skill `flight-software-sitl`) to deterministically export `uav_physics_sim.py` JSON specs (with exact Steiner inertia decomposition, `FRD mm -> FLU m` conversion, and `CW/CCW` yaw-sign parity) into Gazebo Harmonic `.sdf`, ROS 2 `.urdf`, PX4 `CA_ROTOR*` (`.px4params`), and ArduCopter `.parm` baselines; pass `--hover-only` to zero `rotorDragCoefficient`/`rollingMomentCoefficient` for near-hover studies or override coefficients explicitly.
    - Clearly state when momentum-theory/Glauert screening reaches its validity limits (e.g., vortex-ring state, `mu > 0.35`, ducted fans, or wing-body transition) and recommend BEMT/OpenVSP/QPROP or CFD.
 
 ## Output & Interface Discipline

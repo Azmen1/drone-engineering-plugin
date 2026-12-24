@@ -9,7 +9,7 @@ description: >-
 
 # UAV Flight Software, SITL & Pre-Flight Safety Workflow
 
-Use this structured workflow when developing, tuning, or validating flight firmware, ROS 2 autonomy nodes, or MAVLink/offboard behaviors. Use [scripts/frame_transform.py](scripts/frame_transform.py) (`vec`, `quat`, `euler`, `board-rot`, `lla`, `notch`) for deterministic coordinate/quaternion/Euler/WGS84-LLA conversions, `SENS_BOARD_ROT`/`AHRS_ORIENTATION` enum lookups, and harmonic notch frequency/parameter calculation (`INS_HNTCH_*`, `IMU_GYRO_NF0_*`), and consult [references/frames-and-failsafes.md](references/frames-and-failsafes.md) for NED/FRD vs ENU/FLU mappings and PX4/ArduPilot safety parameters.
+Use this structured workflow when developing, tuning, or validating flight firmware, ROS 2 autonomy nodes, or MAVLink/offboard behaviors. Use [scripts/frame_transform.py](scripts/frame_transform.py) (`vec`, `quat`, `euler`, `board-rot`, `lla`, `notch`) for deterministic coordinate/quaternion/Euler/WGS84-LLA conversions, `SENS_BOARD_ROT`/`AHRS_ORIENTATION` enum lookups, and harmonic notch frequency/parameter calculation (`INS_HNTCH_*`, `IMU_GYRO_NF0_*`), use [scripts/uav_export.py](scripts/uav_export.py) to export `uav_physics_sim.py` JSON specifications (or presets `quad`/`hex`/`coax`) directly to Gazebo Harmonic `.sdf`, ROS 2 `.urdf`, PX4 `CA_ROTOR*` (`.px4params`), and ArduCopter `.parm` files, and consult [references/frames-and-failsafes.md](references/frames-and-failsafes.md) for NED/FRD vs ENU/FLU mappings and PX4/ArduPilot safety parameters.
 
 ## 1. Frame & Interface Sanity Check
 
@@ -23,14 +23,15 @@ Before writing or reviewing control/navigation code, verify and state explicitly
 ## 2. Simulation-First Verification (SITL + Gazebo)
 
 Never test untested autonomy or flight-mode logic directly on real hardware:
-1. **Nominal mission test**: Run takeoff, hover, waypoint/offboard trajectory, and landing in PX4 SITL or ArduPilot SITL with Gazebo.
-2. **Fault injection tests**: Explicitly verify behavior under:
+1. **Model & parameter export**: Run [scripts/uav_export.py](scripts/uav_export.py) (`--config <json|->` or `--preset quad|hex|coax`, `--format sdf|urdf|px4|parm|all`, `--out-dir <dir>`) to generate consistent `FLU m` Gazebo Harmonic `.sdf`/`.urdf`, `FRD m` PX4 `CA_ROTOR*` (`.px4params` with per-cell `BAT1_V_*`), and ArduPilot `.parm` (linearized `MOT_THST_HOVER = mean(T_i)/T_max_local`, `ARMING_CHECK 1`). By default it exports commented near-hover `motorConstant`/`momentConstant` plus conservative forward-flight `rotorDragCoefficient`/`rollingMomentCoefficient`; pass `--hover-only` to zero the drag/rolling coefficients or override any constant explicitly via CLI. Verify CW/CCW turning directions and `CA_ROTOR*_KM` signs match the airframe mixer before spinning motors.
+2. **Nominal mission test**: Run takeoff, hover, waypoint/offboard trajectory, and landing in PX4 SITL or ArduPilot SITL with Gazebo.
+3. **Fault injection tests**: Explicitly verify behavior under:
    - Offboard/companion heartbeat loss (timeout fallback to Hold/Loiter/RTL).
    - RC link loss and GCS link loss.
    - Low-battery warning and critical-battery RTL/Land thresholds.
    - Geofence breach (horizontal + altitude ceiling).
    - Sensor degradation (GNSS loss, compass disturbance, EKF innovation spike).
-3. **Log inspection**: Check flight logs (`ULog` for PX4, DataFlash `.bin` for ArduPilot) for tracking error, actuator saturation, CPU load, dropped messages, and EKF innovation ratios.
+4. **Log inspection**: Check flight logs (`ULog` for PX4, DataFlash `.bin` for ArduPilot) for tracking error, actuator saturation, CPU load, dropped messages, and EKF innovation ratios.
 
 ## 3. Vibration, Filtering & PID/EKF Tuning Sequence
 

@@ -58,6 +58,7 @@ Fase 2 (Módulo A: uav_export.py SDF/URDF/.parm)[Risco: médio-baixo | Reusa uav
 ---
 
 ### Fase 2 — Exportador Gazebo SDF, ROS 2 URDF, PX4 `CA_*` e ArduPilot `.parm` (Módulo A)
+- **Status:** **Concluída** (`skills/flight-software-sitl/scripts/uav_export.py` + testes `check_uav_exporter()` em `scripts/verify_plugin.py`).
 - **Objetivo e melhorias cobertas:** criar `uav_export.py` para converter um único JSON de especificação do `uav_physics_sim.py` em artefatos `.sdf` (Gazebo Harmonic), `.urdf` (ROS 2), bloco PX4 `CA_ROTOR*` e `.parm` ArduCopter. Cobre integralmente o **Módulo A**.
 - **Embasamento técnico:**
   - `Modulo-A-Gazebo-SDF-URDF-Parm.md`: define os parâmetros obrigatórios de `gz::sim::systems::MulticopterMotorModel` (`turningDirection`, `timeConstantUp/Down`, `maxRotVelocity`, `motorConstant`, `momentConstant`, `rotorDragCoefficient`, `rollingMomentCoefficient`), conversão `FRD mm → FLU m` e mapeamento `CA_ROTOR<i>_PX/PY/PZ/KM/CT` + `FRAME_CLASS`/`MOT_THST_HOVER`/`MOT_THST_EXPO`/`MOT_SPIN_ARM`/`BATT_LOW_VOLT`.
@@ -75,7 +76,7 @@ Fase 2 (Módulo A: uav_export.py SDF/URDF/.parm)[Risco: médio-baixo | Reusa uav
   1. Exportar presets `quad`, `hex` e `coax` gera XML válido (checável via `xml.etree.ElementTree.fromstring`) para `.sdf` e `.urdf`.
   2. Conversão de posição de rotor satisfaz `x_flu == x_frd/1000`, `y_flu == -y_frd/1000`, `z_flu == -z_frd/1000` com erro `< 1e-9 m`.
   3. Matriz de inércia exportada é simétrica e positivo-definida (`Ixx, Iyy, Izz > 0`, desigualdade triangular válida).
-  4. `MOT_THST_HOVER` gerado coincide com `max_rotor_throttle_pct/100` do `trim` de referência.
+  4. `MOT_THST_HOVER` gerado coincide com `mean(T_i) / T_max_local` (média linearizada de empuxo compatível com `AP_MotorsMulticopter` + `MOT_THST_EXPO`).
   5. `python3 -B scripts/verify_plugin.py --skip-cli` e `agy plugin validate --strict .` passam.
 
 ---

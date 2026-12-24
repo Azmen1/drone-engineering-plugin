@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -142,8 +143,8 @@ def check_components_and_links() -> None:
 
 def check_python_scripts() -> None:
     py_files = sorted([*(ROOT / "scripts").glob("*.py"), *(ROOT / "skills").glob("*/scripts/*.py")])
-    assert len(py_files) == 7, (
-        f"Expected 7 python files (1 verify + 1 safety_hook + 5 calculators/simulators), found {len(py_files)}"
+    assert len(py_files) == 8, (
+        f"Expected 8 python files (1 verify + 1 safety_hook + 6 calculators/simulators/exporters), found {len(py_files)}"
     )
     with tempfile.TemporaryDirectory() as tmpdir:
         for idx, pf in enumerate(py_files):
@@ -729,6 +730,340 @@ def run_calculator_smoke_tests() -> None:
         assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (raw_bad, bp.returncode, bp.stderr)
 
 
+def check_uav_exporter() -> None:
+    py = [sys.executable, "-B"]
+    exp_script = str(ROOT / "skills/flight-software-sitl/scripts/uav_export.py")
+    sim_script = str(ROOT / "skills/uav-flight-physics-sim/scripts/uav_physics_sim.py")
+    hook_script = str(ROOT / "scripts/safety_hook.py")
+
+    def reject_const(tok: str) -> Any:
+        raise AssertionError(f"Non-finite JSON constant in exporter output: {tok}")
+
+    def parse_json_strict(raw: str) -> dict[str, Any]:
+        return json.loads(raw, parse_constant=reject_const)
+
+    def parse_px4_params(text: str) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for line in text.splitlines():
+            code = line.split("#", 1)[0].strip()
+            if code.startswith("param set-default "):
+                parts = code.split()
+                assert len(parts) == 4, f"Unexpected PX4 param line: {line!r}"
+                out[parts[2]] = float(parts[3])
+        return out
+
+    def parse_ardupilot_parm(text: str) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for line in text.splitlines():
+            code = line.split("#", 1)[0].strip()
+            if not code:
+                continue
+            parts = code.split()
+            assert len(parts) == 2, f"Unexpected ArduPilot param line: {line!r}"
+            out[parts[0]] = float(parts[1])
+        return out
+
+    def assert_pd_triangle(ixx: float, iyy: float, izz: float, ixy: float, ixz: float, iyz: float, label: str) -> None:
+        d1 = ixx
+        d2 = ixx * iyy - ixy * ixy
+        d3 = (
+            ixx * (iyy * izz - iyz * iyz)
+            - ixy * (ixy * izz - iyz * ixz)
+            + ixz * (ixy * iyz - iyy * ixz)
+        )
+        assert d1 > 0.0 and d2 > 0.0 and d3 > 0.0, f"{label}: non-PD tensor ({d1}, {d2}, {d3})"
+        assert ixx + iyy >= izz - 1e-12 and ixx + izz >= iyy - 1e-12 and iyy + izz >= ixx - 1e-12, (
+            f"{label}: triangle inequality violated ({ixx}, {iyy}, {izz})"
+        )
+
+    def assert_no_bad_tokens(xml_text: str, label: str) -> None:
+        assert not re.search(r"\b(?:nan|inf|infinity)\b", xml_text, flags=re.IGNORECASE), f"{label}: non-finite token"
+        assert not re.search(r"-0\.0+(?:e[+-]?\d+)?\b", xml_text, flags=re.IGNORECASE), f"{label}: negative zero found"
+
+    expected_frames = {"quad": (1, 1), "hex": (2, 0), "coax": (4, 1)}
+    quad_px4_text = ""
+    quad_parm_text = ""
+    quad_sdf_text = ""
+
+    # T1–T5 across quad, hex, coax presets
+    for preset in ("quad", "hex", "coax"):
+        cfg_proc = run_cmd([*py, sim_script, "example", "--preset", preset])
+        assert cfg_proc.returncode == 0, cfg_proc.stderr
+        cfg = json.loads(cfg_proc.stdout)
+        trim_proc = run_cmd([*py, sim_script, "trim", "--preset", preset, "--json"])
+        assert trim_proc.returncode == 0, trim_proc.stderr
+        trim = json.loads(trim_proc.stdout)
+
+        exp_proc = run_cmd([*py, exp_script, "--preset", preset, "--format", "all", "--json"])
+        assert exp_proc.returncode == 0, exp_proc.stderr
+        res = parse_json_strict(exp_proc.stdout)
+        arts = res["artifacts"]
+        sdf_txt, urdf_txt, px4_txt, parm_txt = arts["sdf"], arts["urdf"], arts["px4"], arts["parm"]
+        if preset == "quad":
+            quad_px4_text, quad_parm_text, quad_sdf_text = px4_txt, parm_txt, sdf_txt
+
+        # T1: XML well-formedness & schema checks
+        assert_no_bad_tokens(sdf_txt, f"{preset}.sdf")
+        assert_no_bad_tokens(urdf_txt, f"{preset}.urdf")
+        sdf_root = ET.fromstring(sdf_txt)
+        urdf_root = ET.fromstring(urdf_txt)
+        assert sdf_root.tag == "sdf" and sdf_root.attrib.get("version") == "1.9"
+        assert urdf_root.tag == "robot"
+
+        model_el = sdf_root.find("model")
+        assert model_el is not None
+        plugins = [
+            p for p in model_el.findall("plugin")
+            if p.attrib.get("name") == "gz::sim::systems::MulticopterMotorModel"
+        ]
+        active_rotors = [r for r in cfg["rotors"] if r.get("enabled", True)]
+        n = len(active_rotors)
+        assert len(plugins) == n, f"{preset}: expected {n} motor plugins, got {len(plugins)}"
+
+        # URDF attribute syntax verification
+        urdf_links = {lnk.attrib["name"]: lnk for lnk in urdf_root.findall("link")}
+        urdf_joints = {jnt.attrib["name"]: jnt for jnt in urdf_root.findall("joint")}
+        assert "base_link" in urdf_links and len(urdf_joints) == n
+        for jnt in urdf_joints.values():
+            assert jnt.attrib.get("type") == "continuous"
+            assert jnt.find("origin") is not None and "xyz" in jnt.find("origin").attrib
+
+        # T2: FRD mm -> FLU m conversion (< 1e-9 m)
+        sdf_links = {lnk.attrib["name"]: lnk for lnk in model_el.findall("link")}
+        for idx, r in enumerate(active_rotors):
+            exp_flu = (r["x_mm"] / 1000.0, -r["y_mm"] / 1000.0, -r["z_mm"] / 1000.0)
+            pose_el = sdf_links[f"rotor_{idx}"].find("pose")
+            assert pose_el is not None and pose_el.attrib.get("relative_to") == "base_link"
+            sdf_xyz = [float(v) for v in pose_el.text.split()[:3]]
+            urdf_xyz = [float(v) for v in urdf_joints[f"rotor_{idx}_joint"].find("origin").attrib["xyz"].split()]
+            for a, b, c in zip(exp_flu, sdf_xyz, urdf_xyz):
+                assert abs(a - b) < 1e-9, f"{preset} rotor_{idx} SDF pose mismatch: {a} vs {b}"
+                assert abs(a - c) < 1e-9, f"{preset} rotor_{idx} URDF origin mismatch: {a} vs {c}"
+
+        # T3: Mass conservation, CG match, PD + triangle inequality, and full Steiner inertia reconstruction
+        base_in = sdf_links["base_link"].find("inertial")
+        m_base = float(base_in.findtext("mass"))
+        r_base = tuple(float(v) for v in base_in.findtext("pose").split()[:3])
+        bi_el = base_in.find("inertia")
+        bi = {k: float(bi_el.findtext(k)) for k in ("ixx", "ixy", "ixz", "iyy", "iyz", "izz")}
+        assert_pd_triangle(bi["ixx"], bi["iyy"], bi["izz"], bi["ixy"], bi["ixz"], bi["iyz"], f"{preset}.sdf base_link")
+
+        # Verify URDF base_link mass & inertia attributes match SDF
+        u_base_in = urdf_links["base_link"].find("inertial")
+        assert abs(float(u_base_in.find("mass").attrib["value"]) - m_base) < 1e-6
+        u_bi = u_base_in.find("inertia").attrib
+        assert abs(float(u_bi["ixx"]) - bi["ixx"]) < 1e-6 and abs(float(u_bi["izz"]) - bi["izz"]) < 1e-6
+
+        total_mass = m_base
+        weighted_cg = [m_base * r_base[k] for k in range(3)]
+        rotor_data_for_steiner: list[tuple[float, tuple[float, float, float], dict[str, float]]] = []
+        for idx in range(n):
+            r_lnk = sdf_links[f"rotor_{idx}"]
+            r_in = r_lnk.find("inertial")
+            m_r = float(r_in.findtext("mass"))
+            r_pos = tuple(float(v) for v in r_lnk.findtext("pose").split()[:3])
+            ri_el = r_in.find("inertia")
+            ri = {k: float(ri_el.findtext(k)) for k in ("ixx", "ixy", "ixz", "iyy", "iyz", "izz")}
+            assert_pd_triangle(ri["ixx"], ri["iyy"], ri["izz"], ri["ixy"], ri["ixz"], ri["iyz"], f"{preset} rotor_{idx}")
+            total_mass += m_r
+            for k in range(3):
+                weighted_cg[k] += m_r * r_pos[k]
+            rotor_data_for_steiner.append((m_r, r_pos, ri))
+
+        assert abs(total_mass - trim["mass"]["auw_kg"]) < 1e-6, (preset, total_mass, trim["mass"]["auw_kg"])
+        cg_comp = tuple(weighted_cg[k] / total_mass for k in range(3))
+        cg_ref_flu = (
+            trim["mass"]["cg_mm"]["x"] / 1000.0,
+            -trim["mass"]["cg_mm"]["y"] / 1000.0,
+            -trim["mass"]["cg_mm"]["z"] / 1000.0,
+        )
+        for a, b in zip(cg_comp, cg_ref_flu):
+            assert abs(a - b) < 1e-6, f"{preset} composite CG mismatch: {cg_comp} vs {cg_ref_flu}"
+
+        def add_steiner(acc: dict[str, float], mass_k: float, pos_k: tuple[float, float, float], local_i: dict[str, float]) -> None:
+            dx, dy, dz = pos_k[0] - cg_comp[0], pos_k[1] - cg_comp[1], pos_k[2] - cg_comp[2]
+            acc["ixx"] += local_i["ixx"] + mass_k * (dy * dy + dz * dz)
+            acc["iyy"] += local_i["iyy"] + mass_k * (dx * dx + dz * dz)
+            acc["izz"] += local_i["izz"] + mass_k * (dx * dx + dy * dy)
+            acc["ixy"] += local_i["ixy"] - mass_k * dx * dy
+            acc["ixz"] += local_i["ixz"] - mass_k * dx * dz
+            acc["iyz"] += local_i["iyz"] - mass_k * dy * dz
+
+        i_comp = {"ixx": 0.0, "iyy": 0.0, "izz": 0.0, "ixy": 0.0, "ixz": 0.0, "iyz": 0.0}
+        add_steiner(i_comp, m_base, r_base, bi)
+        for m_r, r_pos, ri in rotor_data_for_steiner:
+            add_steiner(i_comp, m_r, r_pos, ri)
+
+        ref_i = trim["mass"]["inertia_kg_m2"]
+        assert abs(i_comp["ixx"] - ref_i["Ixx"]) < 1e-5, (preset, i_comp["ixx"], ref_i["Ixx"])
+        assert abs(i_comp["iyy"] - ref_i["Iyy"]) < 1e-5, (preset, i_comp["iyy"], ref_i["Iyy"])
+        assert abs(i_comp["izz"] - ref_i["Izz"]) < 1e-5, (preset, i_comp["izz"], ref_i["Izz"])
+        assert max(abs(i_comp["ixy"]), abs(i_comp["ixz"]), abs(i_comp["iyz"])) < 1e-5, (preset, i_comp)
+
+        # T4: CW/CCW turning direction & PX4 KM sign + hover yaw balance
+        px4_p = parse_px4_params(px4_txt)
+        assert int(px4_p["CA_ROTOR_COUNT"]) == n
+        yaw_sum = 0.0
+        for idx, (r, plug) in enumerate(zip(active_rotors, plugins)):
+            tdir = plug.findtext("turningDirection")
+            km_signed = px4_p[f"CA_ROTOR{idx}_KM"]
+            km_sdf = float(plug.findtext("momentConstant"))
+            if r["spin"] == 1:
+                assert tdir == "ccw" and km_signed > 0.0, (preset, idx, tdir, km_signed)
+            else:
+                assert tdir == "cw" and km_signed < 0.0, (preset, idx, tdir, km_signed)
+            assert abs(abs(km_signed) - km_sdf) < 1e-6
+            yaw_sum += km_signed * trim["rotors"][idx]["thrust_n"]
+        assert abs(yaw_sum) < 1e-3, f"{preset}: unbalanced yaw torque {yaw_sum}"
+
+        # T5: Physical coherence (k_F, k_M, coax differential, PX4 V/cell, ArduPilot frame & MOT_THST_HOVER)
+        p0 = plugins[0]
+        k_f = float(p0.findtext("motorConstant"))
+        k_m0 = float(p0.findtext("momentConstant"))
+        t0 = trim["rotors"][0]["thrust_n"]
+        q0 = trim["rotors"][0]["torque_nm"]
+        w0 = trim["rotors"][0]["rpm"] * (2.0 * math.pi / 60.0)
+        assert abs(k_f * w0 * w0 - t0) / t0 < 1e-2, (preset, k_f * w0 * w0, t0)
+        assert abs(k_m0 - (q0 / t0)) < 1e-4, (preset, k_m0, q0 / t0)
+        if preset == "coax":
+            km_upper = float(plugins[0].findtext("momentConstant"))  # U_FR
+            km_lower = float(plugins[4].findtext("momentConstant"))  # L_FR
+            assert km_lower > km_upper, (km_upper, km_lower)
+
+        assert 2.5 <= px4_p["BAT1_V_EMPTY"] < px4_p["BAT1_V_CHARGED"] <= 4.5, px4_p
+        assert px4_p["BAT1_N_CELLS"] == cfg["battery"]["cells_s"]
+
+        parm_p = parse_ardupilot_parm(parm_txt)
+        assert (int(parm_p["FRAME_CLASS"]), int(parm_p["FRAME_TYPE"])) == expected_frames[preset]
+        assert parm_p["ARMING_CHECK"] == 1.0
+        t_max_local = res["derived_parameters"]["t_max_local_n"]
+        mean_t = sum(rr["thrust_n"] for rr in trim["rotors"]) / n
+        assert abs(parm_p["MOT_THST_HOVER"] - (mean_t / t_max_local)) < 1e-4, (preset, parm_p["MOT_THST_HOVER"], mean_t / t_max_local)
+
+    # T5b: MOT_THST_HOVER invariance under shifted CG vs centered payload of same mass
+    p_centered = parse_ardupilot_parm(
+        run_cmd([*py, exp_script, "--preset", "quad", "--format", "parm", "--payload-g", "350", "--payload-x-mm", "0"]).stdout
+    )
+    p_shifted = parse_ardupilot_parm(
+        run_cmd([*py, exp_script, "--preset", "quad", "--format", "parm", "--payload-g", "350", "--payload-x-mm", "80"]).stdout
+    )
+    assert abs(p_centered["MOT_THST_HOVER"] - p_shifted["MOT_THST_HOVER"]) < 1e-4, (p_centered, p_shifted)
+
+    # T6: Locked-decision SDF comments & --hover-only mode
+    p0_def = ET.fromstring(quad_sdf_text).find("model").find("plugin")
+    assert float(p0_def.findtext("rotorDragCoefficient")) > 0.0
+    assert float(p0_def.findtext("rollingMomentCoefficient")) > 0.0
+    for marker in ("Initial estimate", "NASA-20250010439", "arXiv:2106.08015", "near-hover", "forward flight"):
+        assert marker in quad_sdf_text, f"Missing comment marker {marker!r} in default SDF"
+
+    hover_proc = run_cmd([*py, exp_script, "--preset", "quad", "--format", "sdf", "--hover-only"])
+    assert hover_proc.returncode == 0, hover_proc.stderr
+    assert_no_bad_tokens(hover_proc.stdout, "hover-only.sdf")
+    p0_hov = ET.fromstring(hover_proc.stdout).find("model").find("plugin")
+    assert float(p0_hov.findtext("rotorDragCoefficient")) == 0.0
+    assert float(p0_hov.findtext("rollingMomentCoefficient")) == 0.0
+    assert "hover-only" in hover_proc.stdout and "NASA-20250010439" in hover_proc.stdout
+
+    # T7: --config - (stdin), --out-dir, and explicit CLI overrides
+    quad_ex = run_cmd([*py, sim_script, "example", "--preset", "quad"]).stdout
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ov_proc = run_cmd(
+            [
+                *py, exp_script,
+                "--config", "-",
+                "--model-name", "custom_quad_v2",
+                "--format", "all",
+                "--out-dir", tmpdir,
+                "--motor-constant", "4.5e-6",
+                "--moment-constant", "0.012",
+                "--rotor-drag-coeff", "5.5e-5",
+                "--rolling-moment-coeff", "6.2e-7",
+                "--time-constant-up", "0.02",
+                "--time-constant-down", "0.05",
+                "--mot-thst-expo", "0.55",
+                "--frame-class", "1",
+                "--frame-type", "0",
+            ],
+            stdin_text=quad_ex,
+        )
+        assert ov_proc.returncode == 0, ov_proc.stderr
+        for ext in (".sdf", ".urdf", ".px4params", ".parm"):
+            assert (Path(tmpdir) / f"custom_quad_v2{ext}").is_file(), f"Missing exported file {ext}"
+
+        ov_sdf = (Path(tmpdir) / "custom_quad_v2.sdf").read_text(encoding="utf-8")
+        ov_p0 = ET.fromstring(ov_sdf).find("model").find("plugin")
+        assert abs(float(ov_p0.findtext("motorConstant")) - 4.5e-6) < 1e-12
+        assert abs(float(ov_p0.findtext("momentConstant")) - 0.012) < 1e-9
+        assert abs(float(ov_p0.findtext("rotorDragCoefficient")) - 5.5e-5) < 1e-12
+        assert abs(float(ov_p0.findtext("rollingMomentCoefficient")) - 6.2e-7) < 1e-13
+        assert abs(float(ov_p0.findtext("timeConstantUp")) - 0.02) < 1e-9
+        assert abs(float(ov_p0.findtext("timeConstantDown")) - 0.05) < 1e-9
+        assert "CLI override" in ov_sdf
+
+        ov_parm = parse_ardupilot_parm((Path(tmpdir) / "custom_quad_v2.parm").read_text(encoding="utf-8"))
+        assert int(ov_parm["FRAME_CLASS"]) == 1 and int(ov_parm["FRAME_TYPE"]) == 0
+        assert abs(ov_parm["MOT_THST_EXPO"] - 0.55) < 1e-6
+
+    # T8: Phase 1 integration — exported .parm and .px4params must pass safety_hook.py with decision == "allow"
+    for fname, content in (("quad.parm", quad_parm_text), ("quad.px4params", quad_px4_text)):
+        payload = json.dumps({"toolCall": {"id": "t8", "name": "write_file", "args": {"Path": f"/tmp/{fname}", "Content": content}}})
+        hp = run_cmd([*py, hook_script], stdin_text=payload)
+        assert hp.returncode == 0, hp.stderr
+        hres = parse_json_strict(hp.stdout)
+        assert hres["decision"] == "allow", f"safety_hook blocked exported {fname}: {hres}"
+
+    # T9: Clean error rejection (exit 2, no traceback), custom 5-rotor handling, and XML "--" sanitization
+    quad_cfg = json.loads(quad_ex)
+    quad_disabled = json.loads(quad_ex)
+    for r in quad_disabled["rotors"]:
+        r["enabled"] = False
+    quad_nan = quad_ex.replace('"altitude_m": 100.0', '"altitude_m": NaN')
+
+    five_rotor = json.loads(quad_ex)
+    five_rotor["rotors"] = [
+        {"id": f"M{i+1}", "x_mm": round(160.0 * math.cos(math.radians(i * 72.0)), 2), "y_mm": round(160.0 * math.sin(math.radians(i * 72.0)), 2), "z_mm": -18.0, "spin": 1 if i % 2 == 0 else -1, "enabled": True}
+        for i in range(5)
+    ]
+
+    bad_cases: list[tuple[list[str], str | None]] = [
+        (["--preset", "quad", "--hover-only", "--rotor-drag-coeff", "1e-5"], None),
+        (["--preset", "quad", "--hover-only", "--rolling-moment-coeff", "1e-7"], None),
+        (["--preset", "quad", "--rotor-drag-coeff", "nan"], None),
+        (["--preset", "quad", "--motor-constant", "inf"], None),
+        (["--preset", "quad", "--motor-constant", "0"], None),
+        (["--preset", "quad", "--motor-constant", "-1"], None),
+        (["--preset", "quad", "--mot-spin-arm", "0.10", "--mot-spin-min", "0.05"], None),
+        (["--config", "/nonexistent/uav.json"], None),
+        (["--config", "-"], quad_nan),
+        (["--config", "-"], json.dumps(quad_disabled)),
+        (["--config", "-", "--format", "parm"], json.dumps(five_rotor)),
+    ]
+    for bad_args, stdin_data in bad_cases:
+        bp = run_cmd([*py, exp_script, *bad_args], stdin_text=stdin_data)
+        assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (
+            bad_args, bp.returncode, bp.stderr
+        )
+
+    # Custom 5-rotor succeeds for --format sdf and with explicit --frame-class/--frame-type
+    five_sdf = run_cmd([*py, exp_script, "--config", "-", "--format", "sdf"], stdin_text=json.dumps(five_rotor))
+    assert five_sdf.returncode == 0, five_sdf.stderr
+    ET.fromstring(five_sdf.stdout)
+    five_parm_ov = run_cmd(
+        [*py, exp_script, "--config", "-", "--format", "parm", "--frame-class", "1", "--frame-type", "1"],
+        stdin_text=json.dumps(five_rotor),
+    )
+    assert five_parm_ov.returncode == 0, five_parm_ov.stderr
+
+    # XML comment sanitization for names containing "--"
+    quad_dash = json.loads(json.dumps(quad_cfg))
+    quad_dash["name"] = "Test -- Quad -- X4"
+    dash_proc = run_cmd([*py, exp_script, "--config", "-", "--format", "all", "--json"], stdin_text=json.dumps(quad_dash))
+    assert dash_proc.returncode == 0, dash_proc.stderr
+    dash_arts = parse_json_strict(dash_proc.stdout)["artifacts"]
+    ET.fromstring(dash_arts["sdf"])
+    ET.fromstring(dash_arts["urdf"])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Automated verification suite for drone-engineering plugin.")
     parser.add_argument("--skip-cli", action="store_true", help="Skip agy CLI strict validator (for CI runners without agy).")
@@ -743,6 +1078,7 @@ def main() -> int:
         ("Python permissions & syntax", check_python_scripts),
         ("Hooks & safety gate", check_hooks_and_safety_gate),
         ("Calculator numerical smoke tests", run_calculator_smoke_tests),
+        ("UAV exporter (Phase 2)", check_uav_exporter),
     ])
     for label, fn in checks:
         fn()

@@ -34,6 +34,7 @@ Loaded progressively on demand:
   - `references/drone-bus-specs.md`: Pixhawk/Dronecode JST-GH pinouts, DroneCAN/SPI/I2C routing rules, and power-tree isolation best practices.
 - `flight-software-sitl`
   - `scripts/frame_transform.py`: Exact `NED/FRD` <-> `ENU/FLU` vector & quaternion converter, Euler ZYX <-> quaternion (`euler`), `SENS_BOARD_ROT`/`AHRS_ORIENTATION` lookup (`board-rot`), WGS84 `LLA` <-> local `NED/ENU` (`lla`), and motor/blade-pass harmonic notch frequency & parameter generator (`notch`).
+  - `scripts/uav_export.py`: Pure-stdlib exporter converting `uav_physics_sim.py` JSON specs (or `quad`/`hex`/`coax` presets) into Gazebo Harmonic `.sdf` (`MulticopterMotorModel` with commented near-hover/forward-flight estimates, CLI overrides, and `--hover-only`), ROS 2 `.urdf`, PX4 `CA_ROTOR*` (`.px4params` with per-cell `BAT1_V_*`), and ArduCopter `.parm` (linearized `MOT_THST_HOVER`, `ARMING_CHECK 1`), using exact Steiner inertia decomposition and `CW/CCW` yaw-sign validation.
   - `references/frames-and-failsafes.md`: Coordinate frame conventions and PX4 vs ArduPilot safety/EKF/notch parameter map.
 
 ### Glob-Scoped Context Rules (`rules/`)
@@ -65,6 +66,10 @@ python3 -B skills/uav-flight-physics-sim/scripts/uav_physics_sim.py speed-sweep 
 
 # 6-DOF rigid-body gust response simulation
 python3 -B skills/uav-flight-physics-sim/scripts/uav_physics_sim.py sim --preset quad --duration-s 8 --gust-ms 6
+
+# Export Gazebo Harmonic SDF, ROS 2 URDF, PX4 CA_*, and ArduPilot .parm from preset or JSON
+python3 -B skills/flight-software-sitl/scripts/uav_export.py --preset quad --format all --out-dir ./sitl_export
+python3 -B skills/flight-software-sitl/scripts/uav_export.py --preset quad --format sdf --hover-only
 ```
 
 ## Installation & Verification
