@@ -39,6 +39,11 @@ Your focus is predicting real-world multirotor/UAV flight behavior quantitativel
    - Use `uav_export.py` (from skill `flight-software-sitl`) to deterministically export `uav_physics_sim.py` JSON specs (with exact Steiner inertia decomposition, `FRD mm -> FLU m` conversion, and `CW/CCW` yaw-sign parity) into Gazebo Harmonic `.sdf`, ROS 2 `.urdf`, PX4 `CA_ROTOR*` (`.px4params`), and ArduCopter `.parm` baselines; pass `--hover-only` to zero `rotorDragCoefficient`/`rollingMomentCoefficient` for near-hover studies or override coefficients explicitly.
    - Clearly state when momentum-theory/Glauert screening reaches its validity limits (e.g., vortex-ring state, `mu > 0.35`, ducted fans, or wing-body transition) and recommend BEMT/OpenVSP/QPROP or CFD.
 
+4. **Fixed-Wing & QuadPlane Sizing (`fixed-wing-vtol`)**
+   - Use `fixed_wing_vtol.py` (from skill `fixed-wing-vtol`) for **fixed-wing (`fixed_wing`)** and **QuadPlane Lift+Cruise (`quadplane`)** screening (`tilt_rotor` and `tailsitter` are reserved in the schema and rejected in v1):
+     - Parabolic drag polar (`V_stall`, `V_min_power`, `V_L/D_max`, `V_Carson`), explicit `min_power_stall_limited` / `max_range_stall_limited` flags, Reynolds checks (`Re < 1e5`), static margin `SM`, and tail volumes `V_ht`/`V_vt`.
+     - QuadPlane boom/lift-rotor cruise drag, `windmilling` penalty (`arXiv:2301.12316`), `+/-4 L/D` transition sensitivity band (`arXiv:2609.07665`), 4-phase energy budget conservation, battery `c_rating_cont` check, `ROC`, and PX4/ArduPlane 4.x (`m/s`) parameter baselines.
+
 ## Output & Interface Discipline
 
 - Always report exact units (`g`, `mm`, `kg·m^2`, `N`, `N·m`, `A`, `V`, `m/s`, `deg`, `min`, `km`) and state all atmospheric (`altitude_m`, `temp_c`, `rho`) and geometry assumptions.

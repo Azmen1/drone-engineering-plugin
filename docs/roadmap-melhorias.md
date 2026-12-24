@@ -106,6 +106,7 @@ Fase 2 (Módulo A: uav_export.py SDF/URDF/.parm)[Risco: médio-baixo | Reusa uav
 ---
 
 ### Fase 4 — Skill e Calculadora de Asa Fixa e VTOL / QuadPlane (Módulo B)
+- **Status:** **Concluída** (`skills/fixed-wing-vtol/scripts/fixed_wing_vtol.py` + testes `check_fixed_wing_vtol()` em `scripts/verify_plugin.py`).
 - **Objetivo e melhorias cobertas:** adicionar a nova skill `fixed-wing-vtol` com script `fixed_wing_vtol.py` para cálculo de polar parabólica, $V_{\text{stall}}$, $(L/D)_{\max}$, mínima potência ($C_L^{3/2}/C_D$), $V_{\text{Carson}}$, margem estática $SM$, volumes de cauda $V_{ht}/V_{vt}$, orçamento energético VTOL em 4 fases e recomendação de `VT_ARSP_TRANS` / `Q_ASSIST_SPEED`. Cobre integralmente o **Módulo B**.
 - **Embasamento técnico:**
   - `Modulo-B-Asa-Fixa-e-VTOL.md`: equações de polar parabólica, autonomia/alcance elétrico, $V_{\text{Carson}} = 3^{1/4} V_{(L/D)\max}$, $SM$ (8–12%), $V_{ht}$ (0,35–0,50), $V_{vt}$ (0,02–0,05) e mapeamento `VT_*`/`Q_*`.

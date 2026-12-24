@@ -85,7 +85,7 @@ def check_cli_validator() -> None:
     assert report.get("findings") == [], f"Unexpected validation findings: {report.get('findings')}"
     comps = report.get("components", {})
     assert comps.get("agents") == 5, f"Expected 5 agents, got {comps.get('agents')}"
-    assert comps.get("skills") == 5, f"Expected 5 skills, got {comps.get('skills')}"
+    assert comps.get("skills") == 6, f"Expected 6 skills, got {comps.get('skills')}"
     assert comps.get("rules") == 3, f"Expected 3 rules, got {comps.get('rules')}"
     assert comps.get("hooks") == 1, f"Expected 1 hook, got {comps.get('hooks')}"
 
@@ -113,7 +113,7 @@ def check_components_and_links() -> None:
 
     # Skills & relative links
     skill_dirs = sorted(p for p in (ROOT / "skills").iterdir() if p.is_dir())
-    assert len(skill_dirs) == 5, f"Expected 5 skill directories, found {len(skill_dirs)}"
+    assert len(skill_dirs) == 6, f"Expected 6 skill directories, found {len(skill_dirs)}"
     link_re = re.compile(r"\[[^\]]+\]\(((?:scripts|references|\.\./scripts)/[^)#]+)\)")
     for sd in skill_dirs:
         skill_md = sd / "SKILL.md"
@@ -143,8 +143,8 @@ def check_components_and_links() -> None:
 
 def check_python_scripts() -> None:
     py_files = sorted([*(ROOT / "scripts").glob("*.py"), *(ROOT / "skills").glob("*/scripts/*.py")])
-    assert len(py_files) == 9, (
-        f"Expected 9 python files (1 verify + 1 safety_hook + 7 calculators/simulators/exporters/optimizers), found {len(py_files)}"
+    assert len(py_files) == 10, (
+        f"Expected 10 python files (1 verify + 1 safety_hook + 8 calculators/simulators/exporters/optimizers), found {len(py_files)}"
     )
     with tempfile.TemporaryDirectory() as tmpdir:
         for idx, pf in enumerate(py_files):
@@ -1351,6 +1351,269 @@ def check_battery_optimizer() -> None:
         )
 
 
+def check_fixed_wing_vtol() -> None:
+    py = [sys.executable, "-B"]
+    fw_script = str(ROOT / "skills/fixed-wing-vtol/scripts/fixed_wing_vtol.py")
+    neg_zero_re = re.compile(r"-0\.0+(?:e[+-]?\d+)?\b", flags=re.IGNORECASE)
+
+    def reject_const(tok: str) -> Any:
+        raise AssertionError(f"Non-finite JSON constant in fixed_wing_vtol output: {tok}")
+
+    def parse_strict(raw: str, label: str = "json") -> dict[str, Any]:
+        assert not neg_zero_re.search(raw), f"{label}: negative zero found in JSON output"
+        return json.loads(raw, parse_constant=reject_const)
+
+    # FW1: Closed-form analytical identities & stall-limit flags
+    ratio_3_14 = 3.0 ** 0.25
+    fw_ex_raw = run_cmd([*py, fw_script, "example", "--preset", "fixed_wing_mapping"]).stdout
+    qp_ex_raw = run_cmd([*py, fw_script, "example", "--preset", "quadplane_mapping"]).stdout
+    fw_res = parse_strict(run_cmd([*py, fw_script, "analyze", "--preset", "fixed_wing_mapping", "--json"]).stdout, "FW1_fw")
+    qp_res = parse_strict(run_cmd([*py, fw_script, "analyze", "--preset", "quadplane_mapping", "--json"]).stdout, "FW1_qp")
+    for label, res in (("fw", fw_res), ("qp", qp_res)):
+        a = res["aerodynamics"]
+        exp_cl_r = math.sqrt(a["cd0_eff"] / a["induced_k"])
+        exp_cl_e = math.sqrt(3.0 * a["cd0_eff"] / a["induced_k"])
+        exp_ld_max = 1.0 / (2.0 * math.sqrt(a["induced_k"] * a["cd0_eff"]))
+        assert abs(a["cl_range"] - exp_cl_r) / exp_cl_r < 1e-4, (label, a["cl_range"], exp_cl_r)
+        assert abs(a["cl_endurance"] - exp_cl_e) / exp_cl_e < 1e-4, (label, a["cl_endurance"], exp_cl_e)
+        assert abs(a["ld_max"] - exp_ld_max) / exp_ld_max < 1e-4, (label, a["ld_max"], exp_ld_max)
+        assert abs(a["ratio_v_ld_max_to_v_min_power"] - ratio_3_14) / ratio_3_14 < 1e-4, label
+        assert abs(a["ratio_v_carson_to_v_ld_max"] - ratio_3_14) / ratio_3_14 < 1e-4, label
+    assert fw_res["aerodynamics"]["min_power_stall_limited"] is False
+    assert qp_res["aerodynamics"]["min_power_stall_limited"] is True
+
+    # FW2: Paired comparison Fixed-Wing vs QuadPlane (same mass/wing/pack)
+    cmp_proc = run_cmd([*py, fw_script, "compare", "--preset", "quadplane_mapping", "--json"])
+    assert cmp_proc.returncode == 0, cmp_proc.stderr
+    cmp_res = parse_strict(cmp_proc.stdout, "FW2")
+    fw_c, qp_c = cmp_res["fixed_wing"], cmp_res["quadplane"]
+    assert qp_c["aerodynamics"]["cd0_eff"] > fw_c["aerodynamics"]["cd0_eff"]
+    assert qp_c["aerodynamics"]["ld_max"] < fw_c["aerodynamics"]["ld_max"]
+    assert qp_c["aerodynamics"]["cruise"]["ld"] < fw_c["aerodynamics"]["cruise"]["ld"]
+    assert qp_c["aerodynamics"]["cruise"]["p_elec_total_w"] > fw_c["aerodynamics"]["cruise"]["p_elec_total_w"]
+    assert fw_c["energy_budget"]["phases_wh"]["hover_wh"] == 0.0
+    assert fw_c["energy_budget"]["phases_wh"]["transition_wh"] == 0.0
+    assert qp_c["energy_budget"]["phases_wh"]["hover_wh"] > 0.0
+    assert qp_c["energy_budget"]["phases_wh"]["transition_wh"] > 0.0
+    assert qp_c["energy_budget"]["max_range_km"] < fw_c["energy_budget"]["max_range_km"]
+    assert qp_c["energy_budget"]["max_cruise_time_min"] < fw_c["energy_budget"]["max_cruise_time_min"]
+
+    # FW3: Benchmark QuadPlane (5.75 kg / 2.394 m class) + autopilot params & ROC
+    assert qp_res["verdict"] == "PASS", qp_res
+    assert qp_res["feasible"] is True
+    qpa = qp_res["aerodynamics"]
+    qpc = qpa["cruise"]
+    qpp = qp_res["autopilot_params"]
+    qp_blk = qp_res["quadplane"]
+    assert 8.0 <= qpa["v_stall_ms"] <= 14.0, qpa["v_stall_ms"]
+    assert qpc["airspeed_ms"] >= 1.25 * qpa["v_stall_ms"]
+    assert qpp["px4"]["VT_ARSP_TRANS"] >= 1.20 * qpa["v_stall_ms"]
+    assert qpp["px4"]["VT_ARSP_BLEND"] <= qpp["px4"]["VT_ARSP_TRANS"]
+    assert qpa["v_stall_ms"] < qpp["ardupilot"]["Q_ASSIST_SPEED"] < qpp["px4"]["VT_ARSP_TRANS"]
+    assert qpp["ardupilot"]["Q_ENABLE"] == 1
+    assert abs(qpp["ardupilot"]["AIRSPEED_CRUISE"] - round(qpc["airspeed_ms"], 2)) < 1e-6
+    assert qpp["ardupilot"]["Q_TRANS_FAIL"] > 15.0
+    assert qp_blk["twr_hover"] >= 1.8
+    exp_roc = (
+        qp_res["cruise_power_check"]["p_prop_elec_max_w"] * qpc["eta_cruise_total"] - qpc["p_aero_w"]
+    ) / qp_res["geometry"]["weight_n"]
+    assert abs(qp_res["cruise_power_check"]["est_climb_rate_ms"] - exp_roc) < 1e-5
+    for key in ("cd0_clean", "oswald_e", "cl_max", "delta_cd0_boom", "delta_cd0_lift_rotors", "ld_sensitivity_delta"):
+        assert key in qp_res["assumptions_provenance"], key
+
+    # FW4: Windmilling drag ordering (Mathur & Atkins arXiv:2301.12316)
+    state_results = {}
+    for st in ("stopped_aligned", "stopped_random", "windmilling"):
+        sp = run_cmd([*py, fw_script, "analyze", "--preset", "quadplane_mapping", "--lift-rotor-state", st, "--json"])
+        assert sp.returncode == 0, sp.stderr
+        state_results[st] = parse_strict(sp.stdout, f"FW4_{st}")
+    al, rn, wm = state_results["stopped_aligned"], state_results["stopped_random"], state_results["windmilling"]
+    assert al["aerodynamics"]["cd0_eff"] < rn["aerodynamics"]["cd0_eff"] < wm["aerodynamics"]["cd0_eff"]
+    assert al["aerodynamics"]["cruise"]["p_elec_total_w"] < rn["aerodynamics"]["cruise"]["p_elec_total_w"] < wm["aerodynamics"]["cruise"]["p_elec_total_w"]
+    assert al["aerodynamics"]["ld_max"] > rn["aerodynamics"]["ld_max"] > wm["aerodynamics"]["ld_max"]
+    assert al["energy_budget"]["max_range_km"] > rn["energy_budget"]["max_range_km"] > wm["energy_budget"]["max_range_km"]
+    assert any("windmilling" in w.lower() and "2301.12316" in w for w in wm["warnings"]), wm["warnings"]
+
+    # FW5: +/-4 L/D sensitivity band & layouts (Westcott et al. arXiv:2609.07665) + clamp
+    band = qp_blk["ld_sensitivity_band"]
+    assert abs(band["ld_pessimistic"] - max(1.0, qpc["ld"] - 4.0)) < 1e-6
+    assert abs(band["ld_optimistic"] - (qpc["ld"] + 4.0)) < 1e-6
+    assert band["p_elec_cruise_pessimistic_w"] > band["p_elec_cruise_nominal_w"] > band["p_elec_cruise_optimistic_w"]
+    assert band["max_range_km_pessimistic"] < band["max_range_km_nominal"] < band["max_range_km_optimistic"]
+
+    furu_res = parse_strict(run_cmd([*py, fw_script, "analyze", "--preset", "quadplane_mapping", "--lift-rotor-layout", "furu_short_boom", "--json"]).stdout, "FW5_furu")
+    assert any("cyclic" in w.lower() and "2609.07665" in w for w in furu_res["warnings"]), furu_res["warnings"]
+    inv_res = parse_strict(run_cmd([*py, fw_script, "analyze", "--preset", "quadplane_mapping", "--lift-rotor-layout", "rear_inverted", "--json"]).stdout, "FW5_inv")
+    assert any("-4 l/d" in w.lower() and "2609.07665" in w for w in inv_res["warnings"]), inv_res["warnings"]
+
+    low_ld_cfg = json.loads(qp_ex_raw)
+    low_ld_cfg["aerodynamics"]["cd0_clean"] = 0.25
+    low_ld_cfg["quadplane"]["delta_cd0_boom"] = 0.08
+    low_ld_res = parse_strict(run_cmd([*py, fw_script, "analyze", "--config", "-", "--json"], stdin_text=json.dumps(low_ld_cfg)).stdout, "FW5_clamp")
+    low_band = low_ld_res["quadplane"]["ld_sensitivity_band"]
+    assert low_band["ld_pessimistic"] == 1.0 and low_band["ld_pessimistic_clamped"] is True
+
+    # FW6: Exact 4-phase energy conservation across modes & reserve_mode
+    def assert_energy_conserved(res: dict[str, Any], label: str) -> None:
+        eb = res["energy_budget"]
+        ph = eb["phases_wh"]
+        s_phases = ph["hover_wh"] + ph["transition_wh"] + ph["cruise_wh"] + ph["reserve_wh"]
+        assert abs(s_phases - eb["mission_total_wh"]) < 1e-6, (label, s_phases, eb["mission_total_wh"])
+        assert abs((s_phases + eb["energy_margin_wh"]) - eb["pack_energy_usable_wh"]) < 1e-6, (label, s_phases, eb)
+        pct_sum = sum(eb["phases_pct_of_mission"].values())
+        assert abs(pct_sum - 100.0) < 1e-4, (label, pct_sum)
+
+    for preset in ("fixed_wing_mapping", "quadplane_mapping"):
+        base_raw = fw_ex_raw if preset == "fixed_wing_mapping" else qp_ex_raw
+        for rmode in ("fraction", "time"):
+            for target_spec in ({}, {"cruise_time_min": 20.0}, {"target_range_km": 15.0}):
+                c6 = json.loads(base_raw)
+                c6["mission"]["reserve_mode"] = rmode
+                if rmode == "time":
+                    c6["mission"]["reserve_cruise_min"] = 5.0
+                    c6["mission"]["reserve_hover_s"] = 20.0 if preset == "quadplane_mapping" else 0.0
+                c6["mission"].update(target_spec)
+                r6 = parse_strict(
+                    run_cmd([*py, fw_script, "analyze", "--config", "-", "--json"], stdin_text=json.dumps(c6)).stdout,
+                    f"FW6_{preset}_{rmode}",
+                )
+                assert_energy_conserved(r6, f"{preset}_{rmode}_{target_spec}")
+
+    over_res = parse_strict(
+        run_cmd([*py, fw_script, "analyze", "--preset", "quadplane_mapping", "--cruise-time-min", "200", "--json"]).stdout,
+        "FW6_over",
+    )
+    assert over_res["verdict"] == "REDESIGN" and over_res["energy_budget"]["energy_margin_wh"] < 0.0
+    assert_energy_conserved(over_res, "FW6_over")
+
+    # FW7: Viability, safety, C-rate, headwind>=V_cruise, SM, V_ht/V_vt, low Re
+    qp_minp = parse_strict(
+        run_cmd([*py, fw_script, "analyze", "--preset", "quadplane_mapping", "--cruise-mode", "min_power", "--json"]).stdout,
+        "FW7_minp",
+    )
+    assert qp_minp["aerodynamics"]["min_power_stall_limited"] is True
+    assert qp_minp["verdict"] == "REDESIGN" and qp_minp["feasible"] is False
+
+    sm_low = parse_strict(run_cmd([*py, fw_script, "analyze", "--preset", "fixed_wing_mapping", "--x-cg-m", "0.088", "--x-np-m", "0.095", "--json"]).stdout, "FW7_sm_low")
+    assert any("5%" in w for w in sm_low["warnings"]), sm_low["warnings"]
+    sm_hi = parse_strict(run_cmd([*py, fw_script, "analyze", "--preset", "fixed_wing_mapping", "--x-cg-m", "0.030", "--x-np-m", "0.095", "--json"]).stdout, "FW7_sm_hi")
+    assert any("20%" in w for w in sm_hi["warnings"]), sm_hi["warnings"]
+    sm_neg = parse_strict(run_cmd([*py, fw_script, "analyze", "--preset", "fixed_wing_mapping", "--x-cg-m", "0.105", "--x-np-m", "0.095", "--json"]).stdout, "FW7_sm_neg")
+    assert sm_neg["verdict"] == "REDESIGN"
+
+    low_twr_cfg = json.loads(qp_ex_raw)
+    low_twr_cfg["quadplane"]["max_thrust_per_lift_motor_n"] = 18.0
+    assert parse_strict(run_cmd([*py, fw_script, "analyze", "--config", "-", "--json"], stdin_text=json.dumps(low_twr_cfg)).stdout, "FW7_twr")["verdict"] == "REDESIGN"
+
+    low_pwr_cfg = json.loads(fw_ex_raw)
+    low_pwr_cfg["cruise_propulsion"]["max_elec_power_w"] = 40.0
+    assert parse_strict(run_cmd([*py, fw_script, "analyze", "--config", "-", "--json"], stdin_text=json.dumps(low_pwr_cfg)).stdout, "FW7_pwr")["verdict"] == "REDESIGN"
+
+    # Battery c_rating_cont: hover fail -> REDESIGN; trans-only exceed -> CAUTION
+    c_fail_cfg = json.loads(qp_ex_raw)
+    c_fail_cfg["battery"]["c_rating_cont"] = 2.0
+    c_fail_res = parse_strict(run_cmd([*py, fw_script, "analyze", "--config", "-", "--json"], stdin_text=json.dumps(c_fail_cfg)).stdout, "FW7_cfail")
+    assert c_fail_res["verdict"] == "REDESIGN" and c_fail_res["energy_budget"]["c_rates"]["status"] == "FAIL"
+
+    c_warn_cfg = json.loads(qp_ex_raw)
+    c_warn_cfg["battery"]["c_rating_cont"] = 3.2
+    c_warn_res = parse_strict(run_cmd([*py, fw_script, "analyze", "--config", "-", "--json"], stdin_text=json.dumps(c_warn_cfg)).stdout, "FW7_cwarn")
+    assert c_warn_res["verdict"] == "CAUTION" and c_warn_res["energy_budget"]["c_rates"]["status"] == "CAUTION"
+
+    # Headwind >= V_cruise edge case (no NaN/Inf, micro-detail cruise_wh=0 & planned_cruise_time_min=0)
+    hw_res = parse_strict(run_cmd([*py, fw_script, "analyze", "--preset", "quadplane_mapping", "--headwind-ms", "20", "--json"]).stdout, "FW7_hw")
+    assert hw_res["aerodynamics"]["cruise"]["groundspeed_ms"] == 0.0
+    assert hw_res["energy_budget"]["max_range_km"] == 0.0
+    hw_tgt = parse_strict(
+        run_cmd([*py, fw_script, "analyze", "--preset", "quadplane_mapping", "--headwind-ms", "20", "--target-range-km", "10", "--json"]).stdout,
+        "FW7_hwtgt",
+    )
+    assert hw_tgt["verdict"] == "REDESIGN"
+    assert hw_tgt["energy_budget"]["phases_wh"]["cruise_wh"] == 0.0
+    assert hw_tgt["energy_budget"]["planned_cruise_time_min"] == 0.0
+    assert_energy_conserved(hw_tgt, "FW7_hwtgt")
+
+    # Low Reynolds & out-of-range tail volumes
+    re_cfg = json.loads(fw_ex_raw)
+    re_cfg["airframe"]["wingspan_m"] = 0.80
+    re_cfg["airframe"]["wing_area_m2"] = 0.06
+    re_cfg["airframe"]["mass_kg"] = 0.50
+    re_res = parse_strict(run_cmd([*py, fw_script, "analyze", "--config", "-", "--json"], stdin_text=json.dumps(re_cfg)).stdout, "FW7_re")
+    assert re_res["aerodynamics"]["cruise"]["low_reynolds_warning"] is True
+    assert re_res["stability"]["empennage_status"] == "OUT_OF_RANGE"
+
+    # FW8: speed-sweep, ISA altitude scaling, and headwind invariance of L/D
+    sw_proc = run_cmd([*py, fw_script, "speed-sweep", "--preset", "fixed_wing_mapping", "--v-min-ms", "8", "--v-max-ms", "22", "--step-ms", "0.5", "--json"])
+    assert sw_proc.returncode == 0, sw_proc.stderr
+    sw_res = parse_strict(sw_proc.stdout, "FW8_sw")
+    rs = sw_res["reference_speeds_ms"]
+    assert abs(sw_res["sweep_extrema"]["min_p_aero_row"]["airspeed_ms"] - rs["v_min_power_ms"]) <= 0.6
+    assert abs(sw_res["sweep_extrema"]["max_ld_row"]["airspeed_ms"] - rs["v_ld_max_ms"]) <= 0.6
+
+    alt_res = parse_strict(run_cmd([*py, fw_script, "analyze", "--preset", "fixed_wing_mapping", "--altitude-m", "2500", "--json"]).stdout, "FW8_alt")
+    rho_ratio = alt_res["environment"]["rho_kg_m3"] / fw_res["environment"]["rho_kg_m3"]
+    exp_stall_ratio = 1.0 / math.sqrt(rho_ratio)
+    act_stall_ratio = alt_res["aerodynamics"]["v_stall_ms"] / fw_res["aerodynamics"]["v_stall_ms"]
+    assert abs(act_stall_ratio - exp_stall_ratio) < 1e-4
+
+    hw5 = parse_strict(run_cmd([*py, fw_script, "analyze", "--preset", "fixed_wing_mapping", "--headwind-ms", "5", "--json"]).stdout, "FW8_hw5")
+    assert abs(hw5["aerodynamics"]["cruise"]["ld"] - fw_res["aerodynamics"]["cruise"]["ld"]) < 1e-9
+    assert hw5["energy_budget"]["max_range_km"] < fw_res["energy_budget"]["max_range_km"]
+
+    # FW9: Pipe example | analyze --config - --json and text formatting sanity
+    pipe_proc = run_cmd([*py, fw_script, "analyze", "--config", "-", "--json"], stdin_text=qp_ex_raw)
+    assert pipe_proc.returncode == 0, pipe_proc.stderr
+    parse_strict(pipe_proc.stdout, "FW9_pipe")
+    for sub_args in (
+        ["analyze", "--preset", "quadplane_mapping"],
+        ["speed-sweep", "--preset", "fixed_wing_mapping", "--step-ms", "2"],
+        ["compare", "--preset", "quadplane_mapping"],
+    ):
+        tp = run_cmd([*py, fw_script, *sub_args])
+        assert tp.returncode == 0, (sub_args, tp.stderr)
+        assert "None" not in tp.stdout
+        assert not neg_zero_re.search(tp.stdout), f"Negative zero in text output for {sub_args}"
+        assert not re.search(r"\b(?:nan|inf|infinity)\b", tp.stdout, flags=re.IGNORECASE), sub_args
+
+    # FW10: Clean error rejection (exit 2, Error: in stderr, no Traceback)
+    bad_nan_json = qp_ex_raw.replace('"mass_kg": 5.75', '"mass_kg": NaN')
+    bad_conflict_json = json.loads(qp_ex_raw)
+    bad_conflict_json["mission"]["cruise_time_min"] = 30.0
+    bad_conflict_json["mission"]["target_range_km"] = 20.0
+    bad_geom_json = json.loads(fw_ex_raw)
+    bad_geom_json["airframe"]["aspect_ratio"] = 12.0
+    bad_c_json = json.loads(fw_ex_raw)
+    bad_c_json["battery"]["c_rating_cont"] = 0.0
+
+    bad_cases: list[tuple[list[str], str | None]] = [
+        (["analyze", "--preset", "quadplane_mapping", "--architecture", "tilt_rotor"], None),
+        (["analyze", "--preset", "quadplane_mapping", "--architecture", "tailsitter"], None),
+        (["analyze", "--preset", "quadplane_mapping", "--architecture", "unknown_arch"], None),
+        (["analyze", "--preset", "fixed_wing_mapping", "--aspect-ratio", "0"], None),
+        (["analyze", "--preset", "fixed_wing_mapping", "--oswald-e", "0"], None),
+        (["analyze", "--preset", "fixed_wing_mapping", "--oswald-e", "1.2"], None),
+        (["analyze", "--preset", "fixed_wing_mapping", "--cd0-clean", "0"], None),
+        (["analyze", "--preset", "fixed_wing_mapping", "--cl-max", "-1"], None),
+        (["analyze", "--preset", "fixed_wing_mapping", "--mass-kg", "0"], None),
+        (["analyze", "--preset", "quadplane_mapping", "--delta-cd0-boom", "-0.01"], None),
+        (["analyze", "--preset", "quadplane_mapping", "--ld-sensitivity-delta", "-1"], None),
+        (["analyze", "--preset", "quadplane_mapping", "--cruise-time-min", "30", "--target-range-km", "20"], None),
+        (["analyze", "--preset", "quadplane_mapping", "--mass-kg", "nan"], None),
+        (["analyze", "--preset", "quadplane_mapping", "--headwind-ms", "inf"], None),
+        (["analyze", "--config", "/nonexistent/fw.json"], None),
+        (["analyze", "--config", "-"], bad_nan_json),
+        (["analyze", "--config", "-"], "[]"),
+        (["analyze", "--config", "-"], json.dumps(bad_conflict_json)),
+        (["analyze", "--config", "-"], json.dumps(bad_geom_json)),
+        (["analyze", "--config", "-"], json.dumps(bad_c_json)),
+    ]
+    for bad_args, stdin_data in bad_cases:
+        bp = run_cmd([*py, fw_script, *bad_args], stdin_text=stdin_data)
+        assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (
+            bad_args, bp.returncode, bp.stderr
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Automated verification suite for drone-engineering plugin.")
     parser.add_argument("--skip-cli", action="store_true", help="Skip agy CLI strict validator (for CI runners without agy).")
@@ -1367,6 +1630,7 @@ def main() -> int:
         ("Calculator numerical smoke tests", run_calculator_smoke_tests),
         ("UAV exporter (Phase 2)", check_uav_exporter),
         ("Battery pack optimizer (Phase 3)", check_battery_optimizer),
+        ("Fixed-wing & QuadPlane calculator (Phase 4)", check_fixed_wing_vtol),
     ])
     for label, fn in checks:
         fn()

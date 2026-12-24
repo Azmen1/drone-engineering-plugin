@@ -23,6 +23,9 @@ Loaded progressively on demand:
 - `uav-flight-physics-sim`
   - `scripts/uav_physics_sim.py`: Pure-Python aerodynamics, CG/payload sweep, rotor-wake interference (with skewed wake and per-rotor `c_tau` yaw balancing), enforced motor/battery/RPM/Mach limits, speed polar (`V_gnd` vs `V_air`), motor-out feasibility, and 6-DOF RK4 gust/payload-drop simulator with per-step torque/current/sag tracking.
   - `references/aero-wake-models.md`: FRD/NED equations, ISA atmosphere & speed of sound, Glauert induced-velocity model, wake interference penalties, motor/battery sag equations, and validity boundaries.
+- `fixed-wing-vtol`
+  - `scripts/fixed_wing_vtol.py`: Pure-stdlib Fixed-Wing and QuadPlane (Lift+Cruise v1) calculator with parabolic polar, stall/Carson/min-power speeds, stall-limit flags, Reynolds check, `SM`/`V_ht`/`V_vt`, boom/rotor `windmilling` penalties (`arXiv:2301.12316`), `+/-4 L/D` sensitivity band (`arXiv:2609.07665`), exact 4-phase energy conservation, battery `c_rating_cont` check, `ROC`, paired `compare`, and PX4/ArduPlane 4.x (`m/s`) parameter baselines (`tilt_rotor`/`tailsitter` reserved in schema).
+  - `references/vtol-aero-and-params.md`: SI equations, initial constant provenance/overrides, transition penalty divergence notes, and `VT_*`/`Q_*` parameter unit map.
 - `powertrain-budget`
   - `scripts/powertrain_calc.py`: Deterministic AUW, ISA-adjusted TWR, motor-out TWR, disk loading, hover/peak current, pack IR sag, usable Wh, flight time, temperature-aware tip speed, AWG voltage drop, and connector calculator.
   - `scripts/battery_opt.py`: Pure-stdlib `S x P` battery pack optimizer with 6 reference Li-Ion cells (`catalog`), piecewise thermal derating, coupled quadratic voltage-sag solver, `chi*(alpha)` mass-fraction tradeoff, `--uav-sim-config` import, and optional calibrated gray-box (`arXiv:2109.04741`) resistance mode.
@@ -76,6 +79,11 @@ python3 -B skills/flight-software-sitl/scripts/uav_export.py --preset quad --for
 python3 -B skills/powertrain-budget/scripts/battery_opt.py catalog
 python3 -B skills/powertrain-budget/scripts/battery_opt.py sweep --cell p45b,p50b --temp-c -20 --json
 python3 -B skills/powertrain-budget/scripts/battery_opt.py mass-tradeoff --cell p45b --structural-mass-fraction 0.5 --ideal-no-sag
+
+# Fixed-Wing & QuadPlane (Lift+Cruise v1) sizing, speed sweep, and paired comparison
+python3 -B skills/fixed-wing-vtol/scripts/fixed_wing_vtol.py analyze --preset quadplane_mapping
+python3 -B skills/fixed-wing-vtol/scripts/fixed_wing_vtol.py compare --preset quadplane_mapping
+python3 -B skills/fixed-wing-vtol/scripts/fixed_wing_vtol.py speed-sweep --preset fixed_wing_mapping --step-ms 1.0
 ```
 
 ## Installation & Verification
@@ -113,7 +121,7 @@ agy plugin install https://github.com/Azmen1/drone-engineering-plugin
   agy --agent drone-aero-sim
   agy --agent drone-software
   ```
-- Inside an active CLI session, switch agents with `/agents`, or invoke any skill directly with `/uav-flight-physics-sim`, `/powertrain-budget`, `/structural-airframe-analysis`, `/pcb-hardware-review`, or `/flight-software-sitl`.
+- Inside an active CLI session, switch agents with `/agents`, or invoke any skill directly with `/uav-flight-physics-sim`, `/fixed-wing-vtol`, `/powertrain-budget`, `/structural-airframe-analysis`, `/pcb-hardware-review`, or `/flight-software-sitl`.
 - Enable or disable the plugin globally at any time:
   ```bash
   agy plugin disable drone-engineering
