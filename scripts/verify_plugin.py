@@ -143,8 +143,8 @@ def check_components_and_links() -> None:
 
 def check_python_scripts() -> None:
     py_files = sorted([*(ROOT / "scripts").glob("*.py"), *(ROOT / "skills").glob("*/scripts/*.py")])
-    assert len(py_files) == 8, (
-        f"Expected 8 python files (1 verify + 1 safety_hook + 6 calculators/simulators/exporters), found {len(py_files)}"
+    assert len(py_files) == 9, (
+        f"Expected 9 python files (1 verify + 1 safety_hook + 7 calculators/simulators/exporters/optimizers), found {len(py_files)}"
     )
     with tempfile.TemporaryDirectory() as tmpdir:
         for idx, pf in enumerate(py_files):
@@ -1064,6 +1064,293 @@ def check_uav_exporter() -> None:
     ET.fromstring(dash_arts["urdf"])
 
 
+def check_battery_optimizer() -> None:
+    py = [sys.executable, "-B"]
+    bo_script = str(ROOT / "skills/powertrain-budget/scripts/battery_opt.py")
+    sim_script = str(ROOT / "skills/uav-flight-physics-sim/scripts/uav_physics_sim.py")
+    pt_script = str(ROOT / "skills/powertrain-budget/scripts/powertrain_calc.py")
+
+    def reject_const(tok: str) -> Any:
+        raise AssertionError(f"Non-finite JSON constant in battery_opt output: {tok}")
+
+    def parse_strict(raw: str) -> dict[str, Any]:
+        return json.loads(raw, parse_constant=reject_const)
+
+    # B1: Catalog & provenance
+    cat_proc = run_cmd([*py, bo_script, "catalog", "--json"])
+    assert cat_proc.returncode == 0, cat_proc.stderr
+    cat = parse_strict(cat_proc.stdout)
+    cells = {c["id"]: c for c in cat["cells"]}
+    expected_ids = {"p45b", "p50b", "p42a", "samsung_50s", "ampace_jp40", "murata_vtc6"}
+    assert set(cells.keys()) == expected_ids, set(cells.keys())
+    for cid, spec in cells.items():
+        assert spec["gray_box_coeffs"] is None, cid
+        assert spec["data_status"] == "nominal_reference", cid
+        if cid in ("p45b", "p50b"):
+            assert spec["provenance"] == "verified_in_roadmap_benchmarks", (cid, spec["provenance"])
+        else:
+            assert spec["provenance"] == "nominal_public_datasheet_reference", (cid, spec["provenance"])
+    assert cells["p45b"]["capacity_mah"] == 4500.0 and cells["p45b"]["i_cont_max_a"] == 45.0
+    assert cells["p45b"]["dcir_mohm_25c"] == 15.0 and cells["p45b"]["mass_g"] == 70.0
+    assert cells["p50b"]["capacity_mah"] == 5000.0 and cells["p50b"]["i_cont_max_a"] == 60.0
+    assert cells["p50b"]["dcir_mohm_25c"] == 12.8 and cells["p50b"]["mass_g"] == 71.0
+
+    # B2: S x P sweep under high load rejects 1P violations and ranks feasible descending
+    ex_cfg = parse_strict(run_cmd([*py, bo_script, "example"]).stdout)
+    sw_cfg = json.loads(json.dumps(ex_cfg))
+    sw_cfg["airframe"]["max_thrust_total_g"] = 12000.0
+    sw_cfg["propulsion_power"]["hover_power_prop_ref_w"] = 340.0
+    sw_cfg["propulsion_power"]["ref_auw_g"] = 2200.0
+    sw_cfg["propulsion_power"]["peak_power_factor"] = 3.0
+    sw_cfg["pack"]["s_values"] = [4, 5, 6]
+    sw_cfg["pack"]["p_values"] = [1, 2, 3]
+    sw_proc = run_cmd([*py, bo_script, "sweep", "--config", "-", "--cell", "p45b,p50b", "--json"], stdin_text=json.dumps(sw_cfg))
+    assert sw_proc.returncode == 0, sw_proc.stderr
+    sw_res = parse_strict(sw_proc.stdout)
+    assert sw_res["model_mode"] == "dcir_fixed"
+    assert sw_res["summary"]["evaluated_count"] == 18
+    assert sw_res["summary"]["rejected_count"] > 0 and sw_res["summary"]["feasible_count"] > 0
+    rej_1p = [c for c in sw_res["rejected_candidates"] if c["parallel_p"] == 1]
+    assert len(rej_1p) > 0, "Expected 1P packs to be rejected under high load"
+    for r in rej_1p:
+        assert r["feasible"] is False and r["verdict"] == "INFEASIBLE" and len(r["rejection_reasons"]) >= 1
+        assert r["provenance"] == "verified_in_roadmap_benchmarks"
+    feas_times = [c["hover_time_min"] for c in sw_res["feasible_candidates"]]
+    assert feas_times == sorted(feas_times, reverse=True), feas_times
+    assert sw_res["best_pack"]["pack_id"] == sw_res["feasible_candidates"][0]["pack_id"]
+
+    # B3: Exact electrical, sag, loss, and endurance identities
+    ev_proc = run_cmd([
+        *py, bo_script, "evaluate",
+        "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2",
+        "--temp-c", "25", "--interconnect-mohm", "0", "--json",
+    ])
+    assert ev_proc.returncode == 0, ev_proc.stderr
+    c3 = parse_strict(ev_proc.stdout)["candidate"]
+    assert abs(c3["r_pack_hover_ohm"] - 0.045) < 1e-9, c3["r_pack_hover_ohm"]
+    assert abs(c3["v_load_hover_nom_v"] * c3["i_hover_nom_a"] - c3["p_hover_load_w"]) < 1e-2
+    assert abs(c3["v_sag_hover_nom_v"] - c3["i_hover_nom_a"] * c3["r_pack_hover_ohm"]) < 1e-3
+    assert abs(c3["p_loss_hover_w"] - (c3["i_hover_nom_a"] ** 2) * c3["r_pack_hover_ohm"]) < 1e-2
+    t_alt = ((c3["capacity_eff_mah"] / 1000.0) * 0.80 / c3["i_hover_nom_a"]) * 60.0
+    assert abs(c3["hover_time_min"] - t_alt) < 2e-2, (c3["hover_time_min"], t_alt)
+
+    # B4: Thermal derating (25 C vs 0 C vs -20 C) + valid thermal_derating_override
+    temps = {}
+    for tc in (25, 0, -20):
+        tp = run_cmd([*py, bo_script, "evaluate", "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2", "--temp-c", str(tc), "--json"])
+        assert tp.returncode == 0, tp.stderr
+        temps[tc] = parse_strict(tp.stdout)["candidate"]
+    assert abs(temps[0]["capacity_eff_mah"] / temps[0]["capacity_nom_mah"] - 0.85) < 1e-3
+    cap_ratio_cold = temps[-20]["capacity_eff_mah"] / temps[-20]["capacity_nom_mah"]
+    assert 0.75 <= cap_ratio_cold <= 0.80, cap_ratio_cold
+    assert temps[-20]["r_pack_hover_ohm"] / temps[25]["r_pack_hover_ohm"] >= 2.0
+    assert temps[-20]["v_sag_hover_nom_v"] / temps[25]["v_sag_hover_nom_v"] >= 2.0
+    assert temps[-20]["hover_time_min"] < temps[0]["hover_time_min"] < temps[25]["hover_time_min"]
+
+    ov_cfg = json.loads(json.dumps(ex_cfg))
+    ov_cfg["battery_model"]["thermal_derating_override"] = {"capacity_factor": 0.90, "dcir_multiplier": 1.80}
+    ov_res = parse_strict(run_cmd([*py, bo_script, "evaluate", "--config", "-", "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2", "--json"], stdin_text=json.dumps(ov_cfg)).stdout)
+    assert abs(ov_res["environment"]["thermal_capacity_factor"] - 0.90) < 1e-6
+    assert abs(ov_res["environment"]["thermal_dcir_multiplier"] - 1.80) < 1e-6
+
+    # B5: Gray-box (arXiv:2109.04741) vs DCIR fixed, separate hover/peak R, clamping & extrapolation
+    gb_cfg = json.loads(json.dumps(ex_cfg))
+    gb_cfg["pack"]["interconnect_mohm"] = 0.0
+    gb_cfg["battery_model"]["gray_box"] = {
+        "b0_ohm": 0.010,
+        "b1_ohm_per_w": 0.0005,
+        "b2_ohm_per_ah": -0.001,
+        "r_min_ohm": 0.005,
+        "calibration_source": "synthetic_verify_test",
+        "calibrated_p_cell_range_w": [100.0, 200.0],
+    }
+    gb_res = parse_strict(run_cmd([*py, bo_script, "evaluate", "--config", "-", "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2", "--json"], stdin_text=json.dumps(gb_cfg)).stdout)
+    gc = gb_res["candidate"]
+    assert gb_res["model_mode"] == "gray_box_2109_04741"
+    exp_rh = max(0.010 + 0.0005 * gc["p_cell_hover_w"] - 0.001 * 4.5, 0.005)
+    exp_rp = max(0.010 + 0.0005 * gc["p_cell_peak_w"] - 0.001 * 4.5, 0.005)
+    assert abs(gc["r_cell_hover_25c_ohm"] - exp_rh) < 1e-5, (gc["r_cell_hover_25c_ohm"], exp_rh)
+    assert abs(gc["r_cell_peak_25c_ohm"] - exp_rp) < 1e-5, (gc["r_cell_peak_25c_ohm"], exp_rp)
+    assert gc["r_pack_hover_ohm"] != gc["r_pack_peak_ohm"]
+    assert gc["v_sag_hover_nom_v"] != c3["v_sag_hover_nom_v"]
+    assert any("outside calibrated range" in w for w in gc["warnings"]), gc["warnings"]
+
+    clamp_proc = run_cmd([
+        *py, bo_script, "evaluate", "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2",
+        "--gb-b0", "0.002", "--gb-b1", "0.00001", "--gb-b2", "-0.001", "--gb-r-min", "0.008", "--json",
+    ])
+    assert clamp_proc.returncode == 0, clamp_proc.stderr
+    cc = parse_strict(clamp_proc.stdout)["candidate"]
+    assert cc["gray_box_clamped_hover"] is True and cc["gray_box_clamped_peak"] is True
+    assert abs(cc["r_cell_hover_25c_ohm"] - 0.008) < 1e-6
+    assert any("clamped" in w for w in cc["warnings"]), cc["warnings"]
+
+    # B6: Mass fraction chi*(alpha) optimum & sensitivity
+    mt_coupled = parse_strict(run_cmd([
+        *py, bo_script, "mass-tradeoff",
+        "--cell", "p45b", "--structural-mass-fraction", "0.50",
+        "--avionics-power-w", "0", "--ideal-no-sag",
+        "--chi-min", "0.05", "--chi-max", "0.48", "--steps", "87", "--json",
+    ]).stdout)
+    opt_c = mt_coupled["numerical_optimum"]["chi"]
+    assert abs(mt_coupled["mass_fraction_analysis"]["chi_analytic_opt"] - (1.0 / 3.0)) < 1e-5
+    assert abs(opt_c - (1.0 / 3.0)) <= 0.03, opt_c
+    sens_c = mt_coupled["sensitivity_around_opt"]
+    assert sens_c["minus_10pct"]["hover_time_min"] < sens_c["at_analytic_opt"]["hover_time_min"]
+    assert sens_c["plus_10pct"]["hover_time_min"] < sens_c["at_analytic_opt"]["hover_time_min"]
+
+    mt_fixed = parse_strict(run_cmd([
+        *py, bo_script, "mass-tradeoff",
+        "--cell", "p45b", "--structural-mass-fraction", "0.0",
+        "--avionics-power-w", "0", "--ideal-no-sag",
+        "--chi-min", "0.05", "--chi-max", "0.90", "--steps", "86", "--json",
+    ]).stdout)
+    opt_f = mt_fixed["numerical_optimum"]["chi"]
+    assert abs(mt_fixed["mass_fraction_analysis"]["chi_analytic_opt"] - (2.0 / 3.0)) < 1e-5
+    assert abs(opt_f - (2.0 / 3.0)) <= 0.03, opt_f
+    knee_row = min(mt_fixed["rows"], key=lambda r: abs(r["chi"] - (1.0 / 3.0)))
+    assert abs(knee_row["numerical_elasticity"] - 0.50) <= 0.03, knee_row
+
+    # B7: Thermal violation & voltage collapse
+    hot_proc = run_cmd([
+        *py, bo_script, "evaluate", "--cell", "p45b", "--cells-s", "4", "--parallel-p", "1",
+        "--cell-r-th-c-per-w", "80", "--hover-power-ref-w", "600", "--json",
+    ])
+    assert hot_proc.returncode == 0, hot_proc.stderr
+    hc = parse_strict(hot_proc.stdout)["candidate"]
+    assert hc["feasible"] is False and hc["est_cell_temp_c"] > 80.0
+    assert any("temp" in r.lower() for r in hc["rejection_reasons"]), hc["rejection_reasons"]
+
+    col_proc = run_cmd([
+        *py, bo_script, "evaluate", "--cell", "murata_vtc6", "--cells-s", "3", "--parallel-p", "1",
+        "--interconnect-mohm", "800", "--hover-power-ref-w", "800", "--json",
+    ])
+    assert col_proc.returncode == 0, col_proc.stderr
+    clc = parse_strict(col_proc.stdout)["candidate"]
+    assert clc["feasible"] is False and clc["verdict"] == "INFEASIBLE"
+    assert clc["v_load_hover_nom_v"] >= 0.0
+    assert any("collapse" in r.lower() for r in clc["rejection_reasons"]), clc["rejection_reasons"]
+
+    # B8: Custom --cell-json (with chemistry fallback for max_temp_c) & text reports
+    custom_cell = {
+        "id": "custom_lipo_2200",
+        "name": "Test Custom LiPo 2200",
+        "chemistry": "lipo",
+        "capacity_mah": 2200.0,
+        "mass_g": 42.0,
+        "i_cont_max_a": 55.0,
+        "dcir_mohm_25c": 6.5,
+        "source": "synthetic_bench_sheet",
+    }
+    with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as tf:
+        json.dump(custom_cell, tf)
+        custom_path = tf.name
+    try:
+        cj_proc = run_cmd([*py, bo_script, "evaluate", "--cell-json", custom_path, "--cells-s", "4", "--parallel-p", "1", "--json"])
+        assert cj_proc.returncode == 0, cj_proc.stderr
+        cj = parse_strict(cj_proc.stdout)["candidate"]
+        assert cj["cell_max_temp_c"] == 60.0 and cj["provenance"] == "user_custom_cell"
+        txt_proc = run_cmd([*py, bo_script, "evaluate", "--cell-json", custom_path, "--cells-s", "4", "--parallel-p", "1"])
+        assert txt_proc.returncode == 0 and "DCIR Fixed" in txt_proc.stdout
+        assert "None" not in txt_proc.stdout and not re.search(r"\b(?:nan|inf|infinity)\b", txt_proc.stdout, flags=re.IGNORECASE)
+    finally:
+        Path(custom_path).unlink(missing_ok=True)
+
+    # B9: Bidirectional integration with uav_physics_sim.py & powertrain_calc.py (incl. -20 C)
+    quad_raw = run_cmd([*py, sim_script, "example", "--preset", "quad"]).stdout
+    quad_sim = json.loads(quad_raw)
+    imp_proc = run_cmd(
+        [*py, bo_script, "sweep", "--uav-sim-config", "-", "--cell", "p45b", "--p-min", "1", "--p-max", "3", "--json"],
+        stdin_text=quad_raw,
+    )
+    assert imp_proc.returncode == 0, imp_proc.stderr
+    imp_res = parse_strict(imp_proc.stdout)
+    meta = imp_res["imported_uav_sim"]
+    assert meta["excluded_battery_component"] == "6S 4500mAh LiPo"
+    assert meta["excluded_battery_mass_g"] == 620.0
+    assert 1.15 < meta["ref_rho_kg_m3"] < 1.21, meta["ref_rho_kg_m3"]
+    best_imp = imp_res["best_pack"]
+    assert best_imp is not None
+
+    sim_inj = json.loads(quad_raw)
+    sim_inj["battery"] = best_imp["compat_battery_blocks"]["uav_physics_sim"]
+    for comp in sim_inj["components"]:
+        if comp["name"] == "6S 4500mAh LiPo":
+            comp["mass_g"] = best_imp["compat_battery_blocks"]["battery_mass_g"]
+    trim_proc = run_cmd([*py, sim_script, "trim", "--config", "-", "--json"], stdin_text=json.dumps(sim_inj))
+    assert trim_proc.returncode == 0, trim_proc.stderr
+    assert parse_strict(trim_proc.stdout)["feasible"] is True
+
+    # Cold -20 C compat block validation in both uav_physics_sim.py and powertrain_calc.py
+    imp_cold = parse_strict(run_cmd(
+        [*py, bo_script, "sweep", "--uav-sim-config", "-", "--cell", "p50b,ampace_jp40", "--p-min", "2", "--p-max", "3", "--temp-c", "-20", "--json"],
+        stdin_text=quad_raw,
+    ).stdout)
+    cold_best = imp_cold["best_pack"]
+    assert cold_best is not None
+    cblk = cold_best["compat_battery_blocks"]
+    assert "k_C" in cblk["thermal_dod_note"] and cblk["uav_physics_sim"]["dod"] < 0.80
+
+    sim_cold = json.loads(quad_raw)
+    sim_cold["battery"] = cblk["uav_physics_sim"]
+    for comp in sim_cold["components"]:
+        if comp["name"] == "6S 4500mAh LiPo":
+            comp["mass_g"] = cblk["battery_mass_g"]
+    assert run_cmd([*py, sim_script, "trim", "--config", "-", "--json"], stdin_text=json.dumps(sim_cold)).returncode == 0
+
+    pt_ex = json.loads(run_cmd([*py, pt_script, "--example"]).stdout)
+    pt_ex["battery"] = cblk["powertrain_calc"]
+    pt_ex["battery_mass_g"] = cblk["battery_mass_g"]
+    pt_cold = run_cmd([*py, pt_script, "--config", "-", "--json"], stdin_text=json.dumps(pt_ex))
+    assert pt_cold.returncode == 0, pt_cold.stderr
+
+    # B10: Strict error rejection (exit 2, Error: in stderr, no Traceback)
+    bad_nan_cfg = json.dumps(ex_cfg).replace("820.0", "NaN", 1)
+    bad_partial_gb = json.loads(json.dumps(ex_cfg))
+    bad_partial_gb["battery_model"]["gray_box"] = {"b0_ohm": 0.01, "b1_ohm_per_w": 0.001}
+    bad_rmin_gb = json.loads(json.dumps(ex_cfg))
+    bad_rmin_gb["battery_model"]["gray_box"] = {"b0_ohm": 0.01, "b1_ohm_per_w": 0.0, "b2_ohm_per_ah": 0.0, "r_min_ohm": 0.0}
+    bad_alpha_cfg = json.loads(json.dumps(ex_cfg))
+    bad_alpha_cfg["airframe"]["structural_mass_fraction"] = 0.9
+    bad_therm_partial = json.loads(json.dumps(ex_cfg))
+    bad_therm_partial["battery_model"]["thermal_derating_override"] = {"capacity_factor": 0.8}
+    bad_therm_rng = json.loads(json.dumps(ex_cfg))
+    bad_therm_rng["battery_model"]["thermal_derating_override"] = {"capacity_factor": 1.2, "dcir_multiplier": 1.0}
+    bad_no_bat_sim = json.loads(quad_raw)
+    bad_no_bat_sim["components"] = [c for c in bad_no_bat_sim["components"] if c["name"] != "6S 4500mAh LiPo"]
+
+    bad_cases: list[tuple[list[str], str | None]] = [
+        (["evaluate", "--cell", "p45b", "--temp-c", "nan"], None),
+        (["evaluate", "--cell", "p45b", "--temp-c", "inf"], None),
+        (["evaluate", "--cell", "p45b", "--temp-c", "-100"], None),
+        (["evaluate", "--cell", "p45b", "--dry-mass-g", "-10"], None),
+        (["evaluate", "--cell", "p45b", "--dod", "1.5"], None),
+        (["evaluate", "--cell", "nonexistent_cell"], None),
+        (["evaluate", "--cell", "p45b", "--gb-b0", "0.01"], None),
+        (["evaluate", "--cell", "p45b", "--gb-b0", "0.01", "--gb-b1", "0", "--gb-b2", "0", "--gb-r-min", "0"], None),
+        (["sweep", "--s-min", "0", "--s-max", "4"], None),
+        (["sweep", "--s-min", "6", "--s-max", "4"], None),
+        (["sweep", "--config", "/nonexistent/battery.json"], None),
+        (["sweep", "--config", "-"], bad_nan_cfg),
+        (["sweep", "--config", "-"], "[]"),
+        (["sweep", "--config", "-"], json.dumps(bad_partial_gb)),
+        (["sweep", "--config", "-"], json.dumps(bad_rmin_gb)),
+        (["sweep", "--config", "-"], json.dumps(bad_alpha_cfg)),
+        (["sweep", "--config", "-"], json.dumps(bad_therm_partial)),
+        (["sweep", "--config", "-"], json.dumps(bad_therm_rng)),
+        (["sweep", "--uav-sim-config", "-"], json.dumps(bad_no_bat_sim)),
+        (["mass-tradeoff", "--structural-mass-fraction", "-0.1"], None),
+        (["mass-tradeoff", "--structural-mass-fraction", "0.9"], None),
+        (["mass-tradeoff", "--structural-mass-fraction", "0.5", "--chi-min", "0.1", "--chi-max", "0.5"], None),
+        (["mass-tradeoff", "--chi-min", "0.4", "--chi-max", "0.4"], None),
+    ]
+    for bad_args, bad_stdin in bad_cases:
+        bp = run_cmd([*py, bo_script, *bad_args], stdin_text=bad_stdin)
+        assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (
+            bad_args, bp.returncode, bp.stderr
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Automated verification suite for drone-engineering plugin.")
     parser.add_argument("--skip-cli", action="store_true", help="Skip agy CLI strict validator (for CI runners without agy).")
@@ -1079,6 +1366,7 @@ def main() -> int:
         ("Hooks & safety gate", check_hooks_and_safety_gate),
         ("Calculator numerical smoke tests", run_calculator_smoke_tests),
         ("UAV exporter (Phase 2)", check_uav_exporter),
+        ("Battery pack optimizer (Phase 3)", check_battery_optimizer),
     ])
     for label, fn in checks:
         fn()

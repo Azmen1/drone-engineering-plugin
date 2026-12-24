@@ -25,7 +25,8 @@ Loaded progressively on demand:
   - `references/aero-wake-models.md`: FRD/NED equations, ISA atmosphere & speed of sound, Glauert induced-velocity model, wake interference penalties, motor/battery sag equations, and validity boundaries.
 - `powertrain-budget`
   - `scripts/powertrain_calc.py`: Deterministic AUW, ISA-adjusted TWR, motor-out TWR, disk loading, hover/peak current, pack IR sag, usable Wh, flight time, temperature-aware tip speed, AWG voltage drop, and connector calculator.
-  - `references/standard-components.md`: Silicone wire AWG ampacity, XT/MR/AS connector ratings, LiPo/LiHV/Li-Ion cell curves, and target TWR guidelines.
+  - `scripts/battery_opt.py`: Pure-stdlib `S x P` battery pack optimizer with 6 reference Li-Ion cells (`catalog`), piecewise thermal derating, coupled quadratic voltage-sag solver, `chi*(alpha)` mass-fraction tradeoff, `--uav-sim-config` import, and optional calibrated gray-box (`arXiv:2109.04741`) resistance mode.
+  - `references/standard-components.md`: Silicone wire AWG ampacity, XT/MR/AS connector ratings, LiPo/LiHV/Li-Ion cell curves, 21700/18650 reference cells, thermal derating table, and target TWR guidelines.
 - `structural-airframe-analysis`
   - `scripts/arm_cg_calc.py`: 3D Center of Gravity, Parallel-Axis Moments of Inertia (`Ixx`, `Iyy`, `Izz` with cuboid/cylinder self-inertia), cantilever arm bending + torsional von Mises stress, safety factor, 1x/peak tip deflection, and 1st natural frequency vs hover-to-max RPM operating-band resonance.
   - `references/materials-and-mounts.md`: CFRP/Al/3D-print properties, standard stack/motor bolt patterns, heat-set insert dimensions, and CFRP edge rules.
@@ -70,6 +71,11 @@ python3 -B skills/uav-flight-physics-sim/scripts/uav_physics_sim.py sim --preset
 # Export Gazebo Harmonic SDF, ROS 2 URDF, PX4 CA_*, and ArduPilot .parm from preset or JSON
 python3 -B skills/flight-software-sitl/scripts/uav_export.py --preset quad --format all --out-dir ./sitl_export
 python3 -B skills/flight-software-sitl/scripts/uav_export.py --preset quad --format sdf --hover-only
+
+# Battery pack S x P sweep, thermal derating, and chi*(alpha) mass-fraction tradeoff
+python3 -B skills/powertrain-budget/scripts/battery_opt.py catalog
+python3 -B skills/powertrain-budget/scripts/battery_opt.py sweep --cell p45b,p50b --temp-c -20 --json
+python3 -B skills/powertrain-budget/scripts/battery_opt.py mass-tradeoff --cell p45b --structural-mass-fraction 0.5 --ideal-no-sag
 ```
 
 ## Installation & Verification

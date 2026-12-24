@@ -8,7 +8,7 @@ description: >-
 
 # UAV Powertrain & Mass Budget Workflow
 
-Follow this step-by-step engineering workflow whenever sizing or auditing a drone's propulsion and energy system. Use [scripts/powertrain_calc.py](scripts/powertrain_calc.py) for deterministic math and consult [references/standard-components.md](references/standard-components.md) for AWG ampacity, connector ratings, cell voltage thresholds, and target TWR guidelines.
+Follow this step-by-step engineering workflow whenever sizing or auditing a drone's propulsion and energy system. Use [scripts/powertrain_calc.py](scripts/powertrain_calc.py) for deterministic powertrain math, [scripts/battery_opt.py](scripts/battery_opt.py) for `S x P` battery pack optimization (DCIR fixed + thermal derating + `chi*(alpha)` mass tradeoff + optional calibrated gray-box `arXiv:2109.04741`), and consult [references/standard-components.md](references/standard-components.md) for AWG ampacity, connector ratings, cell voltage thresholds, reference 21700/18650 cells, and target TWR guidelines.
 
 ## 1. Collect or State Baseline Inputs
 
@@ -58,7 +58,15 @@ Compute total **All-Up Weight (AUW)** in `g` and `kg`, and weight force `W = AUW
 - Verify main battery connector rating (`XT30` ~30A, `XT60` ~60A, `XT90` ~90A continuous) and wire AWG against `I_hover` and `I_peak_total`.
 - Verify bulk low-ESR capacitor sizing on ESC power rails (especially for `6S+` or long battery leads).
 
-## 6. Output Format
+## 6. Battery Pack (`S x P`) Optimization (`battery_opt.py`)
+
+When selecting cell chemistry/model and `S x P` topology instead of auditing a single fixed pack:
+- Run `battery_opt.py catalog` to inspect the 6 reference Li-Ion cells with explicit provenance (`gray_box_coeffs: null` by default).
+- Run `battery_opt.py sweep --uav-sim-config <uav.json> --cell p45b,p50b` (or `--config <cfg.json>`) to rank feasible packs and reject configurations violating `I_cont_max`, `V_crit` under load, voltage collapse, or steady thermal limits.
+- Use `battery_opt.py mass-tradeoff` to inspect endurance sensitivity around the exact optimum `chi*(alpha) = (2/3)*(1 - alpha)` (`33.3%` for coupled `alpha=0.50`; `66.7%` unconstrained / `33.3%` 50%-elasticity knee for fixed airframe `alpha=0`).
+- Pass `--gb-b0/--gb-b1/--gb-b2/--gb-r-min` (or `battery_model.gray_box` in JSON) **only** when empirically calibrated coefficients (`arXiv:2109.04741`) are available; never invent gray-box coefficients.
+
+## 7. Output Format
 
 Present:
 1. Summary verdict (Pass / Caution / Redesign) with key KPIs (`AUW`, `TWR`, `Hover Throttle`, `Hover Current`, `Peak Current`, `Usable Flight Time`).

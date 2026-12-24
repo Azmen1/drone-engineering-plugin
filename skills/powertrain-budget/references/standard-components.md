@@ -51,3 +51,27 @@ Values below are practical UAV air-cooled guidelines for short `200 deg C` silic
 
 - On `4S-6S` multirotors, place `470 uF - 1000 uF` low-ESR electrolytic capacitor (`35V` for `4S-6S`, `50V-63V` for `8S-12S`) directly across the ESC/PDB battery pads with the shortest possible leads.
 - Add a fast unidirectional/bidirectional TVS diode (rated above `V_max` battery voltage and below buck/FET `V_ds_max`) if using long battery wires or regenerative braking (`DShot` + active braking).
+
+## 6. Reference Li-Ion Cells, Thermal Derating & Optimal Mass Fraction (`battery_opt.py`)
+
+All values below are nominal reference figures (`data_status: "nominal_reference"`, `gray_box_coeffs: null`). Always verify actual batch DCIR and thermal cutoff rules against the supplier datasheet before flight.
+
+| Cell ID | Model (Format) | `V_full / V_nom / V_low / V_crit` (V) | Cap. (mAh) | Mass (g) | `I_cont` (A) | `DCIR @ 25 C` (mOhm) | `T_max` (C) | Provenance |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `p45b` | Molicel INR-21700-P45B | `4.20 / 3.60 / 3.10 / 2.80` | `4500` | `70.0` | `45` | `15.0` | `80` | `verified_in_roadmap_benchmarks` |
+| `p50b` | Molicel INR-21700-P50B | `4.20 / 3.60 / 3.10 / 2.80` | `5000` | `71.0` | `60` | `12.8` *(upper bound)* | `80` | `verified_in_roadmap_benchmarks` |
+| `p42a` | Molicel INR-21700-P42A | `4.20 / 3.60 / 3.10 / 2.80` | `4200` | `70.0` | `45` | `16.0` | `80` | `nominal_public_datasheet_reference` |
+| `samsung_50s` | Samsung INR21700-50S | `4.20 / 3.60 / 3.10 / 2.80` | `5000` | `72.0` | `25` *(45 temp-lim)* | `14.0` | `80` | `nominal_public_datasheet_reference` |
+| `ampace_jp40` | Ampace JP40 (21700 tabless) | `4.20 / 3.60 / 3.10 / 2.80` | `4000` | `70.0` | `60` | `7.0` | `80` | `nominal_public_datasheet_reference` |
+| `murata_vtc6` | Murata/Sony US18650VTC6 | `4.20 / 3.60 / 3.10 / 2.80` | `3000` | `46.6` | `15` *(30 temp-lim)* | `20.0` | `80` | `nominal_public_datasheet_reference` |
+
+### Default Piecewise-Linear Thermal Derating Anchors (`[-40, 60] C`)
+
+| Ambient Temp (C) | `-40` | `-20` | `0` | `25` | `45` | `60` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Capacity Factor `k_C(T)` | `0.60` | `0.78` | `0.85` | `1.00` | `1.00` | `1.00` |
+| DCIR Multiplier `k_R(T)` | `3.50` | `2.50` | `1.50` | `1.00` | `0.85` | `0.80` |
+
+### Optimal Battery Mass Fraction & Optional Gray-Box (`arXiv:2109.04741`)
+- Under momentum hover scaling `P ~ m^(3/2)` with coupled structural mass fraction `alpha = m_struct / m_total`: `chi*(alpha) = (2/3)*(1 - alpha)` (`33.3%` for clean-sheet `alpha = 0.50`; `66.7%` unconstrained / `33.3%` 50%-elasticity knee for fixed airframe `alpha = 0`).
+- Optional gray-box resistance model (activated only with user-supplied calibrated parameters): `R0_cell(P_cell, C_cell) = max(b0 + b1*P_cell + b2*C_cell, R_min)` with `P_cell` in `W`, `C_cell` in `Ah`, and `b0`/`R_min` in `ohm`.

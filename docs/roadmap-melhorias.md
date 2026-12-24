@@ -82,7 +82,8 @@ Fase 2 (Módulo A: uav_export.py SDF/URDF/.parm)[Risco: médio-baixo | Reusa uav
 ---
 
 ### Fase 3 — Otimizador de Pack de Bateria `S × P` (Módulo F, Parte 2)
-- **Objetivo e melhorias cobertas:** criar `battery_opt.py` com banco de células reais (`21700`/`18650`), cálculo de fração ótima de massa $\chi^* \approx 1/3$, *derating* térmico e estimativa de *voltage sag* e autonomia por configuração `S × P`. Cobre a metade de dimensionamento energético do **Módulo F**.
+- **Status:** **Concluída** (`skills/powertrain-budget/scripts/battery_opt.py` + testes `check_battery_optimizer()` em `scripts/verify_plugin.py`).
+- **Objetivo e melhorias cobertas:** criar `battery_opt.py` com banco de células reais (`21700`/`18650`), cálculo de fração ótima de massa $\chi^*(\alpha) = \frac{2}{3}(1-\alpha)$, *derating* térmico e estimativa de *voltage sag* e autonomia por configuração `S × P`. Cobre a metade de dimensionamento energético do **Módulo F**.
 - **Embasamento técnico:**
   - `Modulo-F-Hooks-Bateria-CI.md`: banco de células (Molicel P42A/P45B/P50B, Samsung 50S, Ampace JP40, Murata VTC6), *derating* térmico (`0 °C`: ~85%, `-20 °C`: ~75–80% + DCIR 2–3×) e derivação analítica $\chi^* = m_{\text{bat}}/m_{\text{total}} \approx 1/3$.
   - `02-Benchmarks-Produtos-Industriais-UAV.md`: valores verificados de datasheet Molicel P45B (4500 mAh / 45 A / ~15 mΩ DCIR / 70 g) e P50B (5000 mAh / 60 A / ~6,5–12,8 mΩ / 71 g).
@@ -97,7 +98,7 @@ Fase 2 (Módulo A: uav_export.py SDF/URDF/.parm)[Risco: médio-baixo | Reusa uav
   - *Divergência entre DCIR fixo vs. gray-box:* resolvida (Decisão Travada #1) — padrão DCIR fixo + campo opcional *gray-box* no JSON.
 - **Critérios de aceite verificáveis e validação:**
   1. Varredura `S × P` com `P45B`/`P50B` rejeita combinações que violem `I_peak_cell > I_cont_max` ou `V_load_min < V_cutoff`.
-  2. Em teste sintético de autonomia por varredura de massa mantendo $P \propto m^{3/2}$, o ótimo numérico converge próximo de $\chi^* = 33,3\% \pm 3\%$.
+  2. Em teste sintético de autonomia por varredura de massa mantendo $P \propto m^{3/2}$, o ótimo numérico converge para $\chi^*(\alpha) = \frac{2}{3}(1-\alpha)$: **$33{,}3\% \pm 3\%$** no dimensionamento acoplado ($\alpha = 0{,}50$) e **$66{,}7\% \pm 3\%$** (com joelho de elasticidade marginal $\varepsilon = 50\%$ em $\chi = 33{,}3\%$) para airframe fixo ($\alpha = 0$).
   3. Teste térmico a `-20 °C` reduz capacidade útil para 75–80% e eleva *sag* em ≥2× frente a `25 °C`.
   4. Rejeição limpa de `NaN`/`Inf`/massa negativa (`exit 2`, `allow_nan=False`).
   5. `python3 -B scripts/verify_plugin.py --skip-cli` e `agy plugin validate --strict .` passam.
