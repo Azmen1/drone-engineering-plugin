@@ -218,34 +218,61 @@ def _self_inertia_kg_m2(comp: dict[str, Any], m_kg: float) -> tuple[float, float
     return (0.0, 0.0, 0.0)
 
 
+def _opt_num(d: dict[str, Any], key: str, default: float) -> float:
+    val = d.get(key)
+    return default if val is None else float(val)
+
+
+def _normalize_zero(obj: Any) -> Any:
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (str, int)):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite output value computed: {obj!r}")
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, list):
+        return [_normalize_zero(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _normalize_zero(v) for k, v in obj.items()}
+    return obj
+
+
+def _fmt_f(val: float, digits: int = 2) -> str:
+    v = 0.0 if val == 0.0 else val
+    text = f"{v:.{digits}f}"
+    if float(text) == 0.0 and text.startswith("-"):
+        return text[1:]
+    return text
+
+
 def compute_mass_properties(
     cfg: dict[str, Any],
     payload_g_override: float | None = None,
     payload_x_override: float | None = None,
     payload_y_override: float | None = None,
 ) -> dict[str, Any]:
-    items = list(cfg.get("components", []))
+    items = list(cfg.get("components") or [])
     for c in items:
         if float(c["mass_g"]) < 0.0:
             raise ValueError(f"Component '{c.get('name', '?')}' mass_g must be >= 0.")
 
-    pl = dict(cfg.get("payload", {}))
-    pl_mass = float(payload_g_override if payload_g_override is not None else pl.get("mass_g", 0.0))
+    pl = dict(cfg.get("payload") or {})
+    pl_mass = float(payload_g_override if payload_g_override is not None else _opt_num(pl, "mass_g", 0.0))
     if pl_mass < 0.0:
         raise ValueError("Payload mass_g must be >= 0.")
     if pl_mass > 0.0:
         pl_item: dict[str, Any] = {
             "name": pl.get("name", "Payload"),
             "mass_g": pl_mass,
-            "x_mm": float(payload_x_override if payload_x_override is not None else pl.get("x_mm", 0.0)),
-            "y_mm": float(payload_y_override if payload_y_override is not None else pl.get("y_mm", 0.0)),
-            "z_mm": float(pl.get("z_mm", 0.0)),
+            "x_mm": float(payload_x_override if payload_x_override is not None else _opt_num(pl, "x_mm", 0.0)),
+            "y_mm": float(payload_y_override if payload_y_override is not None else _opt_num(pl, "y_mm", 0.0)),
+            "z_mm": _opt_num(pl, "z_mm", 0.0),
         }
-        if "dims_mm" in pl:
+        if "dims_mm" in pl and pl["dims_mm"] is not None:
             pl_item["dims_mm"] = pl["dims_mm"]
-        if "radius_mm" in pl:
+        if "radius_mm" in pl and pl["radius_mm"] is not None:
             pl_item["radius_mm"] = pl["radius_mm"]
-            pl_item["height_mm"] = pl.get("height_mm", 0.0)
+            pl_item["height_mm"] = _opt_num(pl, "height_mm", 0.0)
         items.append(pl_item)
 
     total_g = sum(float(c["mass_g"]) for c in items)
@@ -273,7 +300,7 @@ def compute_mass_properties(
     izz = max(izz, 1.5e-4)
 
     xy_off_mm = math.hypot(cg_x, cg_y)
-    wb_mm = float(cfg.get("airframe", {}).get("wheelbase_mm", 300.0))
+    wb_mm = _opt_num(cfg.get("airframe") or {}, "wheelbase_mm", 300.0)
     return {
         "auw_g": round(total_g, 2),
         "auw_kg": round(total_g / 1000.0, 4),
@@ -630,9 +657,9 @@ def validate_cfg(cfg: dict[str, Any]) -> None:
 
     if "environment" in cfg and cfg["environment"] is not None:
         env = _require_dict(cfg["environment"], "environment")
-        if "altitude_m" in env:
+        if env.get("altitude_m") is not None:
             _as_num(env["altitude_m"], "environment.altitude_m")
-        if "temp_c" in env:
+        if env.get("temp_c") is not None:
             _as_num(env["temp_c"], "environment.temp_c")
 
     if "payload" in cfg and cfg["payload"] is not None:
@@ -722,9 +749,9 @@ def solve_static_trim(
     groundspeed_ms: float | None = None,
 ) -> dict[str, Any]:
     validate_cfg(cfg)
-    env = cfg.get("environment", {})
-    alt = float(altitude_m if altitude_m is not None else env.get("altitude_m", 0.0))
-    temp_c = float(env.get("temp_c", 20.0))
+    env = cfg.get("environment") or {}
+    alt = float(altitude_m if altitude_m is not None else _opt_num(env, "altitude_m", 0.0))
+    temp_c = _opt_num(env, "temp_c", 20.0)
     rho = isa_air_density(alt, temp_c)
     a_sound = speed_of_sound(alt, temp_c)
 
@@ -767,10 +794,10 @@ def solve_static_trim(
     v_air_xy = math.hypot(vx_air, vy_air)
 
     af = cfg["airframe"]
-    pl = cfg.get("payload", {})
-    cda_f = float(af.get("cd_area_front_m2", 0.02)) + (float(pl.get("cd_area_front_m2", 0.0)) if mass_props["payload_g"] > 0 else 0.0)
-    cda_s = float(af.get("cd_area_side_m2", 0.02)) + (float(pl.get("cd_area_front_m2", 0.0)) if mass_props["payload_g"] > 0 else 0.0)
-    cda_t = float(af.get("cd_area_top_m2", 0.04)) + (float(pl.get("cd_area_top_m2", 0.0)) if mass_props["payload_g"] > 0 else 0.0)
+    pl = cfg.get("payload") or {}
+    cda_f = _opt_num(af, "cd_area_front_m2", 0.02) + (_opt_num(pl, "cd_area_front_m2", 0.0) if mass_props["payload_g"] > 0 else 0.0)
+    cda_s = _opt_num(af, "cd_area_side_m2", 0.02) + (_opt_num(pl, "cd_area_front_m2", 0.0) if mass_props["payload_g"] > 0 else 0.0)
+    cda_t = _opt_num(af, "cd_area_top_m2", 0.04) + (_opt_num(pl, "cd_area_top_m2", 0.0) if mass_props["payload_g"] > 0 else 0.0)
 
     # Fixed-point trim iteration for tilt and parasitic drag
     pitch_rad = 0.0
@@ -904,8 +931,10 @@ def solve_static_trim(
     i_tot = p_elec_tot / v_bus_nom
     pack_ir_loss_w = (i_tot**2) * pack_ir
     cap_ah = float(bat["capacity_mah"]) / 1000.0
-    bat_cont_a = cap_ah * float(bat.get("c_rating_cont", 999.0))
-    bat_burst_a = cap_ah * float(bat.get("c_rating_burst", float(bat.get("c_rating_cont", 999.0)) * 1.5))
+    bat_c_cont = _opt_num(bat, "c_rating_cont", 999.0)
+    bat_c_burst = _opt_num(bat, "c_rating_burst", bat_c_cont * 1.5)
+    bat_cont_a = cap_ah * bat_c_cont
+    bat_burst_a = cap_ah * bat_c_burst
     usable_wh = v_bus_nom * cap_ah * float(bat.get("dod", 0.80))
     flight_time_min = (usable_wh / p_elec_tot) * 60.0 if p_elec_tot > 0 else 0.0
 
@@ -959,11 +988,12 @@ def solve_static_trim(
     elif i_tot > bat_cont_a:
         critical = True
         warnings.append(f"Total battery current ({i_tot:.1f} A) exceeds battery continuous rating ({bat_cont_a:.1f} A).")
-    if peak_torque > float(cfg["motor"].get("max_torque_nm", 999.0)):
+    mot_max_torque = _opt_num(cfg["motor"], "max_torque_nm", 999.0)
+    if peak_torque > mot_max_torque:
         critical = True
-        warnings.append(f"Peak motor torque ({peak_torque:.3f} N·m) exceeds motor max ({cfg['motor']['max_torque_nm']} N·m).")
+        warnings.append(f"Peak motor torque ({peak_torque:.3f} N·m) exceeds motor max ({mot_max_torque} N·m).")
     if abs(net_yaw_nm) > 0.01:
-        warnings.append(f"Unbalanced residual yaw torque ({net_yaw_nm:.4f} N·m > 0.01 N·m).")
+        warnings.append(f"Unbalanced residual yaw torque ({_fmt_f(net_yaw_nm, 4)} N·m > 0.01 N·m).")
     if peak_tip_mach > 0.70:
         warnings.append(f"Propeller tip Mach ({peak_tip_mach:.3f}) exceeds 0.70 compressibility/noise limit.")
     if any(rr["thrust_n"] < 1e-3 for rr in rotor_rows):
@@ -1238,9 +1268,9 @@ def run_6dof_sim(
     if not math.isfinite(steps_f) or steps_f > MAX_SIM_STEPS:
         raise ValueError(f"Simulation exceeds max steps ({MAX_SIM_STEPS}); increase --dt or reduce --duration-s.")
 
-    env = cfg.get("environment", {})
-    alt = float(altitude_m if altitude_m is not None else env.get("altitude_m", 0.0))
-    temp_c = float(env.get("temp_c", 20.0))
+    env = cfg.get("environment") or {}
+    alt = float(altitude_m if altitude_m is not None else _opt_num(env, "altitude_m", 0.0))
+    temp_c = _opt_num(env, "temp_c", 20.0)
     rho = isa_air_density(alt, temp_c)
     a_sound = speed_of_sound(alt, temp_c)
 
@@ -1252,15 +1282,15 @@ def run_6dof_sim(
     m_rot = len(active_rotors)
 
     af = cfg["airframe"]
-    pl = cfg.get("payload", {})
+    pl = cfg.get("payload") or {}
     pl_has_mass = trim0["mass"]["payload_g"] > 0.0
-    cda_f_base = float(af.get("cd_area_front_m2", 0.02))
-    cda_s_base = float(af.get("cd_area_side_m2", 0.02))
-    cda_t_base = float(af.get("cd_area_top_m2", 0.04))
-    cda_pl_f = float(pl.get("cd_area_front_m2", 0.0)) if pl_has_mass else 0.0
-    cda_pl_t = float(pl.get("cd_area_top_m2", 0.0)) if pl_has_mass else 0.0
+    cda_f_base = _opt_num(af, "cd_area_front_m2", 0.02)
+    cda_s_base = _opt_num(af, "cd_area_side_m2", 0.02)
+    cda_t_base = _opt_num(af, "cd_area_top_m2", 0.04)
+    cda_pl_f = _opt_num(pl, "cd_area_front_m2", 0.0) if pl_has_mass else 0.0
+    cda_pl_t = _opt_num(pl, "cd_area_top_m2", 0.0) if pl_has_mass else 0.0
 
-    tau_s = max(0.005, float(cfg["motor"].get("tau_s", 0.03)))
+    tau_s = max(0.005, _opt_num(cfg["motor"], "tau_s", 0.03))
     t_max_rotor_n = (float(cfg["propeller"]["max_thrust_g"]) / 1000.0) * G_ACCEL * (rho / RHO_SL)
     c_tau_vec = [
         max(1e-4, r["torque_nm"] / max(1e-3, r["thrust_n"]))
@@ -1467,9 +1497,12 @@ def run_6dof_sim(
 
         if csv_path and (step % max(1, int(round(0.02 / dt))) == 0):
             trace_rows.append([
-                round(t, 3), round(x, 3), round(y, 3), round(-z, 3),
-                round(math.degrees(phi), 2), round(math.degrees(theta), 2), round(math.degrees(psi), 2),
-                round(max(thrusts), 2), round(v_bus_inst, 2),
+                0.0 if v == 0.0 else v
+                for v in (
+                    round(t, 3), round(x, 3), round(y, 3), round(-z, 3),
+                    round(math.degrees(phi), 2), round(math.degrees(theta), 2), round(math.degrees(psi), 2),
+                    round(max(thrusts), 2), round(v_bus_inst, 2),
+                )
             ])
 
         def deriv(s_vec: list[float]) -> list[float]:
@@ -1655,7 +1688,7 @@ def main() -> int:
         cfg = load_cfg(args.config, args.preset)
         _ensure_finite_json(cfg)
         if args.cmd == "trim":
-            res = solve_static_trim(
+            res = _normalize_zero(solve_static_trim(
                 cfg,
                 airspeed_ms=args.airspeed_ms,
                 wind_ms=args.wind_ms,
@@ -1666,7 +1699,7 @@ def main() -> int:
                 payload_y_mm=args.payload_y_mm,
                 fail_rotor=args.fail_rotor,
                 groundspeed_ms=args.groundspeed_ms,
-            )
+            ))
             _ensure_finite_json(res, "result")
             if args.json:
                 print(json.dumps(res, indent=2, allow_nan=False))
@@ -1675,7 +1708,7 @@ def main() -> int:
             return 0
 
         if args.cmd == "payload-sweep":
-            res = run_payload_sweep(cfg, args.max_payload_g, args.steps, args.payload_x_mm, args.payload_y_mm, args.altitude_m)
+            res = _normalize_zero(run_payload_sweep(cfg, args.max_payload_g, args.steps, args.payload_x_mm, args.payload_y_mm, args.altitude_m))
             _ensure_finite_json(res, "result")
             if args.json:
                 print(json.dumps(res, indent=2, allow_nan=False))
@@ -1687,7 +1720,7 @@ def main() -> int:
             return 0
 
         if args.cmd == "speed-sweep":
-            res = run_speed_sweep(cfg, args.max_speed_ms, args.step_ms, args.headwind_ms, args.altitude_m, args.payload_g)
+            res = _normalize_zero(run_speed_sweep(cfg, args.max_speed_ms, args.step_ms, args.headwind_ms, args.altitude_m, args.payload_g))
             _ensure_finite_json(res, "result")
             if args.json:
                 print(json.dumps(res, indent=2, allow_nan=False))
@@ -1699,7 +1732,7 @@ def main() -> int:
                     print(f"{r['groundspeed_ms']:>10.1f} {r['air_rel_ms']:>11.1f} {r['drag_n']:>8.2f} {r['tilt_deg']:>10.1f} {r['max_kappa_wake']:>9.3f} {r['max_throttle_pct']:>10.1f} {r['total_power_w']:>9.1f} {r['endurance_min']:>9.1f} {r['range_km']:>10.2f}  {r['verdict']}")
             return 0
 
-        res = run_6dof_sim(
+        res = _normalize_zero(run_6dof_sim(
             cfg,
             duration_s=args.duration_s,
             dt=args.dt,
@@ -1715,7 +1748,7 @@ def main() -> int:
             payload_x_mm=args.payload_x_mm,
             payload_y_mm=args.payload_y_mm,
             fail_rotor=args.fail_rotor,
-        )
+        ))
         _ensure_finite_json(res, "result")
         if args.json:
             print(json.dumps(res, indent=2, allow_nan=False))

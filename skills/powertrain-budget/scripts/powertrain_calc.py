@@ -128,6 +128,20 @@ def _as_int(val: Any, label: str) -> int:
     return val
 
 
+def _normalize_zero(obj: Any) -> Any:
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (str, int)):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite output value computed: {obj!r}")
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, list):
+        return [_normalize_zero(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _normalize_zero(v) for k, v in obj.items()}
+    return obj
+
+
 def _ensure_finite_json(obj: Any, path: str = "config") -> None:
     if isinstance(obj, float) and not math.isfinite(obj):
         raise ValueError(f"{path} contains non-finite value ({obj}).")
@@ -462,7 +476,7 @@ def main() -> int:
             with open(args.config, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
         _ensure_finite_json(cfg)
-        res = evaluate_powertrain(cfg)
+        res = _normalize_zero(evaluate_powertrain(cfg))
         _ensure_finite_json(res, "result")
         if args.json:
             print(json.dumps(res, indent=2, allow_nan=False))

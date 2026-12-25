@@ -37,7 +37,8 @@ Fase 2 (Módulo A: uav_export.py SDF/URDF/.parm)[Risco: médio-baixo | Reusa uav
 ## 2. Detalhamento das Fases
 
 ### Fase 1 — Hooks de Segurança `PreToolUse` (Módulo F, Parte 1)
-- **Objetivo e melhorias cobertas:** implantar *guardrail* ativo de execução (`hooks.json` + script Python *fail-closed*) que intercepta `edit_file` e `write_file` em arquivos de parâmetros de voo (`.parm`, `.params`, `.px4params`). Cobre a metade de segurança em runtime do **Módulo F**.
+- **Status:** **Concluída** (`hooks.json` + `scripts/safety_hook.py` + testes `check_hooks_and_safety_gate()` em `scripts/verify_plugin.py`).
+- **Objetivo e melhorias cobertas:** implantar *guardrail* ativo de execução (`hooks.json` + script Python *fail-closed*) que intercepta `edit_file`, `write_file` e `run_command` em arquivos de parâmetros de voo (`.parm`, `.param`, `.params`, `.px4params`). Cobre a metade de segurança em runtime do **Módulo F**.
 - **Embasamento técnico:**
   - `antigravity-hooks-official.md` (seções *Schema and file format*, *Matcher*, *Timeouts and failure behavior*): define `hooks.json` na raiz `<plugin-root>/hooks.json`, regex exata sobre `edit_file|write_file`, payload `stdin` camelCase (`toolCall.name`, `toolCall.args`), execução relativa ao `<plugin-root>` e o comportamento **fail-open** em erros/exit≠0/timeout.
   - `antigravity-build-plugins-official.md`: confirma que `hooks.json` é empacotado na raiz e que plugins instalados ficam em diretório *read-only*.
@@ -45,10 +46,10 @@ Fase 2 (Módulo A: uav_export.py SDF/URDF/.parm)[Risco: médio-baixo | Reusa uav
 - **Arquivos/módulos provavelmente afetados:**
   - *Novos:* `hooks.json`, `scripts/safety_hook.py`.
   - *Atualizados:* `scripts/verify_plugin.py` (testes de contrato JSON/fail-closed), `README.md` (seção de hooks).
-- **Fora do escopo:** não implementar ainda `battery_opt.py`, não alterar nenhum dos 5 scripts de cálculo existentes, não usar hooks em `run_command` nesta fase.
+- **Fora do escopo:** não implementar ainda `battery_opt.py` nem alterar nenhum dos 5 scripts de cálculo existentes.
 - **Riscos, dependências e mitigação:**
   - *Risco principal:* exceção silenciosa virar *fail-open*. *Mitigação:* envolver todo `main()` em `try/except BaseException` que imprime `{"decision": "deny", "reason": "..."}` e retorna `0`.
-  - *Risco cross-OS:* ausência de `python3` no PATH ou uso de shell script. *Mitigação:* comando direto com `python3 ./scripts/safety_hook.py` e timeout curto (`10 s`).
+  - *Risco cross-OS:* ausência de `python3` no PATH ou uso de shell script. *Mitigação:* comando direto com `python3 -B ./scripts/safety_hook.py` e timeout curto (`10 s`).
 - **Critérios de aceite verificáveis e validação:**
   1. Teste via `stdin` simulando `write_file` com `ARMING_CHECK 0` sem `PROPS-OFF` retorna `exit 0` e JSON válido com `decision` em `{"deny", "force_ask"}`.
   2. Teste com `PROPS-OFF` no comentário ou edição inofensiva retorna `{"decision": "allow"}`.

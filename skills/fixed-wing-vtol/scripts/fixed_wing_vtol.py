@@ -730,21 +730,21 @@ def _validate_and_analyze(cfg: dict[str, Any]) -> dict[str, Any]:
             sm_pct = 100.0 * sm_frac
             if sm_pct <= 0.0:
                 sm_status = "UNSTABLE"
-                failures.append(f"Static margin SM={sm_pct:.2f}% <= 0% (longitudinally unstable; move CG forward or NP aft).")
+                failures.append(f"Static margin SM={_fmt_f(sm_pct, 2)}% <= 0% (longitudinally unstable; move CG forward or NP aft).")
             elif sm_pct < 5.0:
                 sm_status = "CRITICAL_LOW"
-                warnings.append(f"Static margin SM={sm_pct:.2f}% < 5% (critically low; target 8-12%).")
+                warnings.append(f"Static margin SM={_fmt_f(sm_pct, 2)}% < 5% (critically low; target 8-12%).")
             elif sm_pct < 8.0:
                 sm_status = "LOW"
-                warnings.append(f"Static margin SM={sm_pct:.2f}% below 8-12% target band.")
+                warnings.append(f"Static margin SM={_fmt_f(sm_pct, 2)}% below 8-12% target band.")
             elif sm_pct <= 12.0:
                 sm_status = "OPTIMAL"
             elif sm_pct <= 20.0:
                 sm_status = "HIGH"
-                warnings.append(f"Static margin SM={sm_pct:.2f}% above 8-12% target band (higher trim drag).")
+                warnings.append(f"Static margin SM={_fmt_f(sm_pct, 2)}% above 8-12% target band (higher trim drag).")
             else:
                 sm_status = "EXCESSIVE"
-                warnings.append(f"Static margin SM={sm_pct:.2f}% > 20% (excessive stability / elevator trim demand).")
+                warnings.append(f"Static margin SM={_fmt_f(sm_pct, 2)}% > 20% (excessive stability / elevator trim demand).")
 
         emp_raw = stab_dict.get("empennage")
         if emp_raw is not None:
@@ -1490,7 +1490,7 @@ def run_speed_sweep(
     }
 
 
-def run_compare(cfg: dict[str, Any]) -> dict[str, Any]:
+def run_compare(cfg: dict[str, Any], *, explicit_vtol_times: bool = False) -> dict[str, Any]:
     fw_cfg = _deep_copy_json(cfg)
     fw_cfg["architecture"] = "fixed_wing"
     fw_cfg["quadplane"] = None
@@ -1506,7 +1506,9 @@ def run_compare(cfg: dict[str, Any]) -> dict[str, Any]:
         qp_cfg["quadplane"] = _deep_copy_json(PRESETS["quadplane_mapping"]["quadplane"])
     qp_m = qp_cfg.setdefault("mission", {})
     if (
-        qp_m.get("hover_takeoff_s", 0.0) == 0.0
+        not explicit_vtol_times
+        and cfg.get("architecture") != "quadplane"
+        and qp_m.get("hover_takeoff_s", 0.0) == 0.0
         and qp_m.get("hover_landing_s", 0.0) == 0.0
         and qp_m.get("transition_fwd_s", 0.0) == 0.0
         and qp_m.get("transition_back_s", 0.0) == 0.0
@@ -1551,10 +1553,19 @@ def run_compare(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _fmt_f(val: float, digits: int = 2, *, signed: bool = False) -> str:
+    v = 0.0 if val == 0.0 else val
+    spec = f"+.{digits}f" if signed else f".{digits}f"
+    text = f"{v:{spec}}"
+    if float(text) == 0.0 and text.startswith("-"):
+        return text[1:]
+    return text
+
+
 def _fmt_opt(val: float | None, digits: int = 2, suffix: str = "") -> str:
     if val is None:
         return "n/a"
-    return f"{val:.{digits}f}{suffix}"
+    return f"{_fmt_f(val, digits)}{suffix}"
 
 
 def _format_analyze_text(res: dict[str, Any]) -> str:
@@ -1569,9 +1580,9 @@ def _format_analyze_text(res: dict[str, Any]) -> str:
     lines = [
         f"=== Fixed-Wing / VTOL Analysis ({res['architecture']}) — Verdict: {res['verdict']} ===",
         f"Config: {res['name']}",
-        f"Env: alt={res['environment']['altitude_m']:.0f} m | temp_sl={res['environment']['temp_c']:.1f} C "
-        f"(OAT={res['environment']['temp_local_c']:.1f} C) | "
-        f"rho={res['environment']['rho_kg_m3']:.4f} kg/m3 | headwind={res['environment']['headwind_ms']:.2f} m/s",
+        f"Env: alt={_fmt_f(res['environment']['altitude_m'], 0)} m | temp_sl={_fmt_f(res['environment']['temp_c'], 1)} C "
+        f"(OAT={_fmt_f(res['environment']['temp_local_c'], 1)} C) | "
+        f"rho={res['environment']['rho_kg_m3']:.4f} kg/m3 | headwind={_fmt_f(res['environment']['headwind_ms'], 2)} m/s",
         f"Wing: m={g['mass_kg']:.2f} kg ({g['weight_n']:.2f} N) | b={g['wingspan_m']:.3f} m | "
         f"S={g['wing_area_m2']:.3f} m2 | AR={g['aspect_ratio']:.2f} | W/S={g['wing_loading_n_m2']:.2f} N/m2",
         f"Polar: CD0_eff={a['cd0_eff']:.4f} (clean={a['cd0_clean']:.4f}, boom={a['delta_cd0_boom']:.4f}, "
@@ -1582,7 +1593,7 @@ def _format_analyze_text(res: dict[str, Any]) -> str:
         f"{c['stall_margin_ratio']:.2f}x V_stall) | CL={c['cl']:.3f} | L/D={c['ld']:.2f} | "
         f"Re={c['reynolds_cruise']:.0f}",
         f"Power: P_prop_elec={c['p_prop_elec_w']:.1f} W / {pc['p_prop_elec_max_w']:.1f} W "
-        f"(margin={pc['power_margin_ratio']:.2f}x, ROC={pc['est_climb_rate_ms']:.2f} m/s) | "
+        f"(margin={pc['power_margin_ratio']:.2f}x, ROC={_fmt_f(pc['est_climb_rate_ms'], 2)} m/s) | "
         f"P_total={c['p_elec_total_w']:.1f} W",
         f"Stability: SM={_fmt_opt(s['static_margin_pct'], 2, '%')} ({s['static_margin_status']}) | "
         f"V_ht={_fmt_opt(s['v_ht'], 3)} | V_vt={_fmt_opt(s['v_vt'], 3)}",
@@ -1642,10 +1653,10 @@ def _format_compare_text(res: dict[str, Any]) -> str:
         f"QuadPlane:  CD0_eff={qp['aerodynamics']['cd0_eff']:.4f} | (L/D)_max={qp['aerodynamics']['ld_max']:.2f} | "
         f"P_cruise={qp['aerodynamics']['cruise']['p_elec_total_w']:.1f} W | "
         f"Max={qp['energy_budget']['max_cruise_time_min']:.1f} min ({qp['energy_budget']['max_range_km']:.1f} km)",
-        f"Deltas (QP - FW): dCD0={d['cd0_eff']:+.4f} | d(L/D)_max={d['ld_max']:+.2f} | "
-        f"dP_cruise={d['p_elec_total_cruise_w']:+.1f} W | dE_hover={d['hover_wh']:+.2f} Wh | "
-        f"dE_trans={d['transition_wh']:+.2f} Wh | dTime={d['max_cruise_time_min']:+.1f} min | "
-        f"dRange={d['max_range_km']:+.1f} km",
+        f"Deltas (QP - FW): dCD0={_fmt_f(d['cd0_eff'], 4, signed=True)} | d(L/D)_max={_fmt_f(d['ld_max'], 2, signed=True)} | "
+        f"dP_cruise={_fmt_f(d['p_elec_total_cruise_w'], 1, signed=True)} W | dE_hover={_fmt_f(d['hover_wh'], 2, signed=True)} Wh | "
+        f"dE_trans={_fmt_f(d['transition_wh'], 2, signed=True)} Wh | dTime={_fmt_f(d['max_cruise_time_min'], 1, signed=True)} min | "
+        f"dRange={_fmt_f(d['max_range_km'], 1, signed=True)} km",
     ]
     return "\n".join(lines)
 
@@ -1735,7 +1746,8 @@ def main() -> int:
             return 0
 
         if args.command == "compare":
-            res = _normalize_numbers(run_compare(cfg))
+            explicit_vtol = args.hover_time_s is not None or args.transition_time_s is not None
+            res = _normalize_numbers(run_compare(cfg, explicit_vtol_times=explicit_vtol))
             print(_dump_json(res) if args.json else _format_compare_text(res))
             return 0
 

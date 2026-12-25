@@ -21,6 +21,40 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+_NEG_ZERO_STR_RE = re.compile(r"(?<![A-Za-z0-9_.\-])-0\.0+(?![0-9.])")
+
+
+def _reject_json_constant(tok: str) -> Any:
+    raise AssertionError(f"Non-finite JSON constant in output: {tok}")
+
+
+def _assert_no_neg_zero(obj: Any, path: str = "root") -> None:
+    if isinstance(obj, bool) or obj is None or isinstance(obj, int):
+        return
+    if isinstance(obj, float):
+        assert not (obj == 0.0 and math.copysign(1.0, obj) < 0.0), f"Negative zero float at {path}"
+        return
+    if isinstance(obj, str):
+        assert not _NEG_ZERO_STR_RE.search(obj), f"Negative zero formatted string at {path}: {obj!r}"
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            _assert_no_neg_zero(v, f"{path}.{k}")
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            _assert_no_neg_zero(v, f"{path}[{i}]")
+
+
+def parse_strict_json(raw: str, label: str = "json") -> Any:
+    data = json.loads(raw, parse_constant=_reject_json_constant)
+    _assert_no_neg_zero(data, label)
+    return data
+
+
+def _strip_markdown_code(text: str) -> str:
+    # Remove fenced code blocks (``` or ~~~) and inline code spans before link extraction.
+    no_fenced = re.sub(r"(?ms)^[ \t]*(```|~~~).*?^[ \t]*\1[ \t]*$", "", text)
+    return re.sub(r"`[^`\n]*`", "", no_fenced)
 
 
 def parse_frontmatter(md_path: Path) -> tuple[dict[str, Any], str]:
@@ -114,10 +148,10 @@ def check_components_and_links() -> None:
         assert isinstance(fm.get("subagent"), bool), f"{af}: subagent must be boolean"
         assert "tools" not in fm, f"{af}: do not specify unvalidated tools allowlist"
 
-    # Skills & relative links
+    # Skills & relative links (README, agents, rules, skills, references)
     skill_dirs = sorted(p for p in (ROOT / "skills").iterdir() if p.is_dir())
     assert len(skill_dirs) == 8, f"Expected 8 skill directories, found {len(skill_dirs)}"
-    link_re = re.compile(r"\[[^\]]+\]\(((?:scripts|references|\.\./scripts)/[^)#]+)\)")
+    md_to_check: list[Path] = [ROOT / "README.md", *agent_files]
     for sd in skill_dirs:
         skill_md = sd / "SKILL.md"
         assert skill_md.is_file(), f"Missing {skill_md}"
@@ -125,12 +159,8 @@ def check_components_and_links() -> None:
         assert fm.get("name") == sd.name, f"{skill_md}: name {fm.get('name')!r} != {sd.name!r}"
         desc = fm.get("description", "")
         assert 1 <= len(desc) <= 1024, f"{skill_md}: invalid description length {len(desc)}"
-
-        for md in [skill_md, *sorted((sd / "references").glob("*.md"))]:
-            content = md.read_text(encoding="utf-8")
-            for target in link_re.findall(content):
-                resolved = (md.parent / target).resolve()
-                assert resolved.is_file(), f"{md}: broken relative link '{target}' -> {resolved}"
+        md_to_check.append(skill_md)
+        md_to_check.extend(sorted((sd / "references").glob("*.md")))
 
     # Rules (glob-only, no always_on pollution)
     assert not (ROOT / "rules" / "AGENTS.md").exists(), "Global rules/AGENTS.md must not exist"
@@ -142,6 +172,22 @@ def check_components_and_links() -> None:
         assert isinstance(fm.get("globs"), str) and fm["globs"].strip(), (
             f"{rf}: globs must be a comma-separated string, got {type(fm.get('globs'))}"
         )
+        md_to_check.append(rf)
+
+    md_link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+    for md in md_to_check:
+        cleaned = _strip_markdown_code(md.read_text(encoding="utf-8"))
+        for raw_target in md_link_re.findall(cleaned):
+            target = raw_target.strip()
+            if not target or target.startswith(("#", "http://", "https://", "mailto:")):
+                continue
+            target_no_title = target.split()[0].strip("<>")
+            rel_part = target_no_title.split("#", 1)[0].split("?", 1)[0]
+            if not rel_part:
+                continue
+            resolved = (md.parent / rel_part).resolve()
+            assert resolved.is_relative_to(ROOT), f"{md}: link escapes repo root '{raw_target}' -> {resolved}"
+            assert resolved.exists(), f"{md}: broken relative link '{raw_target}' -> {resolved}"
 
 
 def check_python_scripts() -> None:
@@ -149,11 +195,24 @@ def check_python_scripts() -> None:
     assert len(py_files) == 14, (
         f"Expected 14 python files (1 verify + 1 safety_hook + 12 calculators/simulators/exporters/optimizers/analyzers/decoders/auditors), found {len(py_files)}"
     )
+    cli_files: list[Path] = []
+    non_cli_names: list[str] = []
     with tempfile.TemporaryDirectory() as tmpdir:
         for idx, pf in enumerate(py_files):
             mode = pf.stat().st_mode
             assert mode & stat.S_IXUSR, f"{pf} is not executable (chmod 0755 required)"
             py_compile.compile(str(pf), cfile=os.path.join(tmpdir, f"mod_{idx}.pyc"), doraise=True)
+            if "ArgumentParser" in pf.read_text(encoding="utf-8"):
+                cli_files.append(pf)
+            else:
+                non_cli_names.append(pf.name)
+    assert len(cli_files) == 12, f"Expected 12 CLI scripts with ArgumentParser, found {len(cli_files)}: {cli_files}"
+    assert sorted(non_cli_names) == ["binary_log_decoders.py", "safety_hook.py"], non_cli_names
+    for cli in cli_files:
+        hp = run_cmd([sys.executable, "-B", str(cli), "--help"])
+        assert hp.returncode == 0, f"{cli} --help failed (rc={hp.returncode}): {hp.stderr}"
+        assert "usage:" in hp.stdout.lower(), f"{cli} --help missing usage line: {hp.stdout[:200]!r}"
+        assert "Traceback" not in hp.stderr, f"{cli} --help emitted Traceback: {hp.stderr}"
 
 
 def check_hooks_and_safety_gate() -> None:
@@ -946,6 +1005,65 @@ def run_calculator_smoke_tests() -> None:
     assert quad_drags["0"]["drag_n"] < quad_drags["45"]["drag_n"] < quad_drags["90"]["drag_n"], quad_drags
     assert quad_drags["0"]["tilt_deg"] < quad_drags["45"]["tilt_deg"] < quad_drags["90"]["tilt_deg"], quad_drags
 
+    # Wave 4 regressions (P2-06 optional nulls & P3-01 strict JSON / anti -0.0 across all 5 Phase 1 calculators)
+    null_sim = parse_strict_json(run_cmd([*py, sim_script, "example", "--preset", "quad"]).stdout, "W4_sim_ex")
+    null_sim["battery"]["c_rating_cont"] = None
+    null_sim["battery"]["c_rating_burst"] = None
+    null_sim["motor"]["tau_s"] = None
+    null_sim["motor"]["max_torque_nm"] = None
+    null_sim["airframe"]["wheelbase_mm"] = None
+    null_sim["airframe"]["cd_area_front_m2"] = None
+    null_sim["payload"] = None
+    null_sim["environment"]["altitude_m"] = None
+    null_sim["environment"]["temp_c"] = None
+    ns_trim = run_cmd([*py, sim_script, "trim", "--config", "-", "--json"], stdin_text=json.dumps(null_sim))
+    assert ns_trim.returncode == 0, ns_trim.stderr
+    parse_strict_json(ns_trim.stdout, "W4_P2_06_trim")
+    ns_sim = run_cmd([*py, sim_script, "sim", "--config", "-", "--duration-s", "0.5", "--json"], stdin_text=json.dumps(null_sim))
+    assert ns_sim.returncode == 0, ns_sim.stderr
+    parse_strict_json(ns_sim.stdout, "W4_P2_06_sim")
+
+    # P3-01: frame_transform, arm_cg_calc, uav_physics_sim, powertrain_calc, pcb_trace_calc
+    for ft_args in (
+        ["vec", "--from", "ned", "--to", "enu", "--x", "0", "--y", "0", "--z", "0", "--json"],
+        ["board-rot", "--id", "12", "--json"],
+        ["lla", "--lat0", "0", "--lon0", "0", "--alt0", "100", "--to-local", "--lat", "0", "--lon", "0", "--alt", "100", "--json"],
+    ):
+        fp = run_cmd([*py, ft_script, *ft_args])
+        assert fp.returncode == 0, (ft_args, fp.stderr)
+        parse_strict_json(fp.stdout, f"W4_ft_{ft_args[0]}")
+
+    arm_neg0 = run_cmd([*py, arm_script, "cg", "--config", "-", "--json"], stdin_text=json.dumps([
+        {"name": "frame", "mass_g": 500.0, "x_mm": -1e-9, "y_mm": -1e-9, "z_mm": -1e-9}
+    ]))
+    assert arm_neg0.returncode == 0, arm_neg0.stderr
+    parse_strict_json(arm_neg0.stdout, "W4_arm_neg0")
+
+    sim_neg0 = run_cmd([*py, sim_script, "trim", "--preset", "quad", "--airspeed-ms", "0.01", "--json"])
+    assert sim_neg0.returncode == 0, sim_neg0.stderr
+    parse_strict_json(sim_neg0.stdout, "W4_sim_neg0")
+
+    pt_neg0_cfg = json.loads(json.dumps(pt_tpl))
+    pt_neg0_cfg["environment"] = {"altitude_m": -0.0, "temp_c": -0.0}
+    pt_neg0 = run_cmd([*py, pt_script, "--config", "-", "--json"], stdin_text=json.dumps(pt_neg0_cfg))
+    assert pt_neg0.returncode == 0, pt_neg0.stderr
+    parse_strict_json(pt_neg0.stdout, "W4_pt_neg0")
+
+    pcb_neg0 = run_cmd([*py, pcb_script, "i2c", "--vol-max", "-0.0", "--json"])
+    assert pcb_neg0.returncode == 0, pcb_neg0.stderr
+    parse_strict_json(pcb_neg0.stdout, "W4_pcb_neg0")
+
+    # Strict parse of Phase 1 calculator outputs already obtained (parse_constant + anti -0.0)
+    for raw_label, raw_out in (
+        ("pt_res", pt.stdout), ("pt_hi", pt_hi.stdout), ("cg_res", cg.stdout),
+        ("arm_res", arm.stdout), ("tr_res", tr.stdout), ("i2c_res", i2c.stdout),
+        ("div_res", div.stdout), ("sh_res", sh.stdout), ("vec", vec.stdout),
+        ("q1", q1.stdout), ("e1", e1.stdout), ("br", br.stdout), ("lla1", lla1.stdout),
+        ("notch", notch.stdout), ("qt", qt.stdout), ("ps", ps.stdout), ("ss", ss.stdout),
+        ("sim6", sim6.stdout),
+    ):
+        parse_strict_json(raw_out, raw_label)
+
 
 def check_uav_exporter() -> None:
     py = [sys.executable, "-B"]
@@ -1354,13 +1472,14 @@ def check_battery_optimizer() -> None:
     sim_script = str(ROOT / "skills/uav-flight-physics-sim/scripts/uav_physics_sim.py")
     pt_script = str(ROOT / "skills/powertrain-budget/scripts/powertrain_calc.py")
 
-    def reject_const(tok: str) -> Any:
-        raise AssertionError(f"Non-finite JSON constant in battery_opt output: {tok}")
-
     def parse_strict(raw: str) -> dict[str, Any]:
-        return json.loads(raw, parse_constant=reject_const)
+        return parse_strict_json(raw, "battery_opt")
 
     # B1: Catalog & provenance
+    ex_schema = parse_strict(run_cmd([*py, bo_script, "example"]).stdout)
+    assert ex_schema.get("schema_version") == "1.0", ex_schema.get("schema_version")
+    neg0_bo = parse_strict(run_cmd([*py, bo_script, "evaluate", "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2", "--temp-c", "-0.001", "--json"]).stdout)
+    assert all("-0.0" not in w for w in neg0_bo["candidate"]["warnings"]), neg0_bo["candidate"]["warnings"]
     cat_proc = run_cmd([*py, bo_script, "catalog", "--json"])
     assert cat_proc.returncode == 0, cat_proc.stderr
     cat = parse_strict(cat_proc.stdout)
@@ -1644,6 +1763,14 @@ def check_battery_optimizer() -> None:
                 "propulsion_power": {"mode": "momentum_disk", "rotors": 4, "prop_diameter_in": 7.0, "coaxial": "false", "prop_efficiency": 0.65},
             }),
         ),
+        # Wave 4 (P2-05): switching from momentum_disk to reference_hover requires --ref-mass-g
+        (
+            ["evaluate", "--config", "-", "--hover-power-ref-w", "250"],
+            json.dumps({
+                **ex_cfg,
+                "propulsion_power": {"mode": "momentum_disk", "rotors": 4, "prop_diameter_in": 10.0, "coaxial": False, "prop_efficiency": 0.65},
+            }),
+        ),
     ]
     for bad_args, bad_stdin in bad_cases:
         bp = run_cmd([*py, bo_script, *bad_args], stdin_text=bad_stdin)
@@ -1651,18 +1778,25 @@ def check_battery_optimizer() -> None:
             bad_args, bp.returncode, bp.stderr
         )
 
+    # Wave 4 (P2-05): momentum_disk + --hover-power-ref-w WITH --ref-mass-g succeeds cleanly
+    md_ok = run_cmd(
+        [*py, bo_script, "evaluate", "--config", "-", "--hover-power-ref-w", "250", "--ref-mass-g", "5000", "--json"],
+        stdin_text=json.dumps({
+            **ex_cfg,
+            "propulsion_power": {"mode": "momentum_disk", "rotors": 4, "prop_diameter_in": 10.0, "coaxial": False, "prop_efficiency": 0.65},
+        }),
+    )
+    assert md_ok.returncode == 0, md_ok.stderr
+    parse_strict(md_ok.stdout)
+
 
 def check_fixed_wing_vtol() -> None:
     py = [sys.executable, "-B"]
     fw_script = str(ROOT / "skills/fixed-wing-vtol/scripts/fixed_wing_vtol.py")
     neg_zero_re = re.compile(r"-0\.0+(?:e[+-]?\d+)?\b", flags=re.IGNORECASE)
 
-    def reject_const(tok: str) -> Any:
-        raise AssertionError(f"Non-finite JSON constant in fixed_wing_vtol output: {tok}")
-
     def parse_strict(raw: str, label: str = "json") -> dict[str, Any]:
-        assert not neg_zero_re.search(raw), f"{label}: negative zero found in JSON output"
-        return json.loads(raw, parse_constant=reject_const)
+        return parse_strict_json(raw, label)
 
     # FW1: Closed-form analytical identities & stall-limit flags
     ratio_3_14 = 3.0 ** 0.25
@@ -1698,6 +1832,22 @@ def check_fixed_wing_vtol() -> None:
     assert qp_c["energy_budget"]["phases_wh"]["transition_wh"] > 0.0
     assert qp_c["energy_budget"]["max_range_km"] < fw_c["energy_budget"]["max_range_km"]
     assert qp_c["energy_budget"]["max_cruise_time_min"] < fw_c["energy_budget"]["max_cruise_time_min"]
+
+    # Wave 4 (P2-04): explicit --hover-time-s 0 --transition-time-s 0 must NOT be overwritten
+    for pr in ("quadplane_mapping", "fixed_wing_mapping"):
+        cmp0_p = run_cmd([*py, fw_script, "compare", "--preset", pr, "--hover-time-s", "0", "--transition-time-s", "0", "--json"])
+        assert cmp0_p.returncode == 0, cmp0_p.stderr
+        cmp0 = parse_strict(cmp0_p.stdout, f"W4_P2_04_{pr}")
+        assert cmp0["quadplane"]["energy_budget"]["phases_wh"]["hover_wh"] == 0.0, (pr, cmp0["quadplane"]["energy_budget"]["phases_wh"])
+        assert cmp0["quadplane"]["energy_budget"]["phases_wh"]["transition_wh"] == 0.0, (pr, cmp0["quadplane"]["energy_budget"]["phases_wh"])
+    cmp_fw_def = parse_strict(run_cmd([*py, fw_script, "compare", "--preset", "fixed_wing_mapping", "--json"]).stdout, "W4_P2_04_fw_def")
+    assert cmp_fw_def["quadplane"]["energy_budget"]["phases_wh"]["hover_wh"] > 0.0
+    assert cmp_fw_def["quadplane"]["energy_budget"]["phases_wh"]["transition_wh"] > 0.0
+
+    # Wave 4 (P3-01): SM=-0.00% must format without negative sign
+    sm_neg0_p = run_cmd([*py, fw_script, "analyze", "--preset", "quadplane_mapping", "--x-cg-m", "0.101001", "--x-np-m", "0.101", "--json"])
+    assert sm_neg0_p.returncode == 0, sm_neg0_p.stderr
+    parse_strict(sm_neg0_p.stdout, "W4_P3_01_sm")
 
     # FW3: Benchmark QuadPlane (5.75 kg / 2.394 m class) + autopilot params & ROC
     assert qp_res["verdict"] == "PASS", qp_res
@@ -1996,12 +2146,8 @@ def check_rf_link_budget() -> None:
     rf_script = str(ROOT / "skills/rf-link-budget/scripts/rf_link_calc.py")
     neg_zero_re = re.compile(r"-0\.0+(?:e[+-]?\d+)?\b", flags=re.IGNORECASE)
 
-    def reject_const(tok: str) -> Any:
-        raise AssertionError(f"Non-finite JSON constant in rf_link_calc output: {tok}")
-
     def parse_strict(raw: str, label: str = "json") -> dict[str, Any]:
-        assert not neg_zero_re.search(raw), f"{label}: negative zero found in JSON output"
-        return json.loads(raw, parse_constant=reject_const)
+        return parse_strict_json(raw, label)
 
     # RF1: Analytical FSPL identities (ITU-R P.525) & +6.0206 dB per doubling
     def run_json(args: list[str], label: str, stdin_text: str | None = None) -> dict[str, Any]:
@@ -2013,6 +2159,10 @@ def check_rf_link_budget() -> None:
     r2400 = run_json(["analyze", "--freq-mhz", "2400", "--distance-km", "1", "--json"], "RF1_2400")
     r915_2k = run_json(["analyze", "--freq-mhz", "915", "--distance-km", "2", "--json"], "RF1_915_2k")
     r1830 = run_json(["analyze", "--freq-mhz", "1830", "--distance-km", "1", "--json"], "RF1_1830")
+    fr_schema = run_json(["fresnel", "--freq-mhz", "2400", "--distance-km", "2", "--d1-km", "1", "--json"], "W4_P3_02_fresnel")
+    assert fr_schema.get("schema_version") == "1.0", fr_schema
+    # Wave 4 (P3-01): near-zero negative warning values must not emit "-0.00 dB" / "-0.00 dBm"
+    run_json(["analyze", "--preset", "elrs_915_50hz", "--tx-power-dbm", "20", "--tx-gain-dbi", "10.001", "--tx-cable-loss-db", "0", "--tx-conn-loss-db", "0", "--eirp-limit-dbm", "30", "--region", "fcc", "--json"], "W4_P3_01_rf_eirp")
     assert abs(r915["link_budget"]["fspl_db"] - 91.68) <= 0.05, r915["link_budget"]["fspl_db"]
     assert abs(r2400["link_budget"]["fspl_db"] - 100.05) <= 0.05, r2400["link_budget"]["fspl_db"]
     expected_double = 20.0 * math.log10(2.0)
@@ -3142,12 +3292,15 @@ def check_flight_log_analysis() -> None:
         df_fmt_only_trunc = wb("fmt_only_trunc.bin", df_fmt(4, 19, "BAT", "Qff", "TimeUS,Volt,Curr") + b"\xa3\x95\x80\x01")
         assert run_cmd([*py, la_script, "analyze", "--log", df_fmt_only_trunc, "--allow-truncated-eof", "--json"]).returncode == 2
 
-        # battery_opt_compat.cell_r_ohm matches cell_dcir_est_mohm / 1000
+        # battery_opt_compat.cell_r_ohm matches cell_dcir_est_mohm / 1000 (unconditional assertion)
         bat_res_p = run_cmd([*py, la_script, "battery", "--log", str(u11_path), "--cells-s", "6", "--cells-p", "2", "--json"])
         assert bat_res_p.returncode == 0, bat_res_p.stderr
-        compat = json.loads(bat_res_p.stdout)["battery"]["battery_opt_compat"]
-        if compat["cell_dcir_est_mohm"] is not None:
-            assert abs(compat["cell_r_ohm"] - compat["cell_dcir_est_mohm"] / 1000.0) < 1e-6, compat
+        compat = parse_strict_json(bat_res_p.stdout, "FL_compat")["battery"]["battery_opt_compat"]
+        assert compat["cell_dcir_est_mohm"] is not None, compat
+        assert compat["cell_r_ohm"] is not None, compat
+        assert compat["dcir_mohm_25c"] == compat["cell_dcir_est_mohm"], compat
+        assert compat["cells_s"] == 6 and compat["parallel_p"] == 2 and compat["model_mode"] == "dcir_fixed", compat
+        assert abs(compat["cell_r_ohm"] - compat["cell_dcir_est_mohm"] / 1000.0) < 1e-6, compat
 
         # Wave 1 (P0-04): ULog format redefinition DoS must fail fast (< 1.0 s) with rc=2
         def _umsg(t: str, p: bytes) -> bytes:
@@ -4603,6 +4756,263 @@ def check_kicad_audit() -> None:
         f_0r = [f for f in w3b_0r["findings"] if f["rule_id"] == "I2C_PULLUP_BELOW_RP_MIN"]
         assert len(f_0r) == 2 and all(f["measured"] == 0.0 for f in f_0r), f_0r
 
+        # Wave 4: 100% remaining KiCad rule coverage (11 rules) + CLI flag coverage (8 flags) + example schema_version
+        assert ex_cfg.get("schema_version") == "1.0", ex_cfg
+        ex_cfg_path = write_txt("w4_ka_example_cfg.json", json.dumps(ex_cfg))
+        w4_ex_ok = run_json(["audit", "--sch", sch_i2c_0r, "--config", ex_cfg_path, "--json"], "W4_ka_ex_cfg")
+        assert w4_ex_ok["schema_version"] == "1.0"
+
+        # 1) CAN_NO_TERMINATION_DETECTED & I2C_NO_PULLUP_DETECTED & I2C_ASYMMETRIC_PULLUPS
+        sch_can_none = write_txt(
+            "w4_can_none.kicad_sch",
+            make_sch(
+                20231120,
+                standard_libs(),
+                sch_sym("Connector:JST_GH_4P", "J1", "CAN1", 200, 100)
+                + sch_lbl("+5V", 200, 100.00)
+                + sch_lbl("CAN1_H", 200, 97.46)
+                + sch_lbl("CAN1_L", 200, 94.92)
+                + sch_lbl("GND", 200, 92.38),
+            ),
+        )
+        r_can_none = run_json(["audit", "--sch", sch_can_none, "--json"], "W4_can_none")
+        assert any(f["rule_id"] == "CAN_NO_TERMINATION_DETECTED" for f in r_can_none["findings"]), r_can_none["findings"]
+
+        sch_i2c_none = write_txt(
+            "w4_i2c_none.kicad_sch",
+            make_sch(
+                20231120,
+                standard_libs(),
+                sch_sym("Connector:JST_GH_4P", "J2", "I2C1", 200, 100)
+                + sch_lbl("+5V", 200, 100.00)
+                + sch_lbl("I2C1_SCL", 200, 97.46)
+                + sch_lbl("I2C1_SDA", 200, 94.92)
+                + sch_lbl("GND", 200, 92.38),
+            ),
+        )
+        r_i2c_none = run_json(["audit", "--sch", sch_i2c_none, "--format", "sch", "--json"], "W4_i2c_none")
+        assert any(f["rule_id"] == "I2C_NO_PULLUP_DETECTED" for f in r_i2c_none["findings"]), r_i2c_none["findings"]
+
+        # Test --include-autopilot-i2c-pullup, --autopilot-i2c-pullup-ohm, --i2c-vdd, --i2c-vol-max
+        r_i2c_ap = run_json([
+            "audit", "--sch", sch_i2c_none,
+            "--include-autopilot-i2c-pullup", "--autopilot-i2c-pullup-ohm", "2200",
+            "--i2c-vdd", "3.3", "--i2c-vol-max", "0.4", "--json",
+        ], "W4_i2c_ap")
+        assert not any(f["rule_id"] == "I2C_NO_PULLUP_DETECTED" for f in r_i2c_ap["findings"]), r_i2c_ap["findings"]
+
+        sch_i2c_asym = write_txt(
+            "w4_i2c_asym.kicad_sch",
+            build_nominal_sch(i2c_pullups=[
+                ("I2C1_SCL", "1.0k", "+3V3", False),
+                ("I2C1_SDA", "4.7k", "+3V3", False),
+            ]),
+        )
+        r_i2c_asym = run_json(["audit", "--sch", sch_i2c_asym, "--json"], "W4_i2c_asym")
+        assert any(f["rule_id"] == "I2C_ASYMMETRIC_PULLUPS" for f in r_i2c_asym["findings"]), r_i2c_asym["findings"]
+
+        # 2) MCU_VDD_NO_BULK_CAP & MCU_VREF_MISSING_DECOUPLING
+        lib_mcu_vref = (
+            lib_2pin("Device:C")
+            + '(symbol "MCU:STM32F405_VREF" (symbol "STM32F405_VREF_1_1"\n'
+            '  (pin power_in line (at -10 10 0) (length 2.54) (name "VDD") (number "1"))\n'
+            '  (pin power_in line (at -10 0 0) (length 2.54) (name "VDDA") (number "2"))\n'
+            '  (pin power_in line (at -10 -10 0) (length 2.54) (name "VREF+") (number "3"))))\n'
+        )
+        sch_mcu_vref = write_txt(
+            "w4_mcu_vref.kicad_sch",
+            make_sch(
+                20231120,
+                lib_mcu_vref,
+                sch_sym("MCU:STM32F405_VREF", "U1", "STM32F405RGT6", 100, 100)
+                + sch_lbl("+3V3", 90, 90)
+                + sch_lbl("VDDA", 90, 100)
+                + sch_lbl("VREF_EXT", 90, 110)
+                + sch_sym("Device:C", "C1", "100nF", 130, 90)
+                + sch_lbl("+3V3", 130, 86.19)
+                + sch_lbl("GND", 130, 93.81),
+            ),
+        )
+        r_mcu_vref = run_json(["audit", "--sch", sch_mcu_vref, "--json"], "W4_mcu_vref")
+        rids_vref = {f["rule_id"] for f in r_mcu_vref["findings"]}
+        assert "MCU_VDD_NO_BULK_CAP" in rids_vref, rids_vref
+        assert "MCU_VREF_MISSING_DECOUPLING" in rids_vref, rids_vref
+
+        # 3) PCB rules: CAN_PAIR_SKEW_EXCEEDED, CARBON_MOUNTING_HOLE_STANDOFF_MARGIN, MOUNTING_HOLE_ON_HV_NET,
+        #    PWR_VIA_DRILL_OR_ANNULAR_SMALL (drill + annular), RF_MARGINAL_SEPARATION_FROM_NOISE, STACKUP_MISSING_IMPEDANCE_DATA
+        pcb_w4_body = (
+            '(segment (start 0 0) (end 10 0) (width 1.0) (layer "F.Cu") (net 1))\n'
+            '(via (at 2 0) (size 0.6) (drill 0.20) (layers "F.Cu" "B.Cu") (net 1))\n'
+            '(via (at 4 0) (size 0.5) (drill 0.35) (layers "F.Cu" "B.Cu") (net 1))\n'
+            '(segment (start 0 20) (end 20 20) (width 0.2) (layer "F.Cu") (net 2))\n'
+            '(segment (start 0 22) (end 10 22) (width 0.2) (layer "F.Cu") (net 3))\n'
+            '(segment (start 0 40) (end 10 40) (width 0.25) (layer "F.Cu") (net 4))\n'
+            '(segment (start 0 44) (end 10 44) (width 0.25) (layer "F.Cu") (net 5))\n'
+            '(footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (at 30 0)\n'
+            '  (property "Reference" "H1")\n'
+            '  (pad "1" thru_hole circle (at 0 0) (size 6.0 6.0) (drill 3.2) (layers "*.Cu") (net 1 "VBAT")))\n'
+            '(footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (at 5 4.5)\n'
+            '  (property "Reference" "H2")\n'
+            '  (pad "1" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu")))\n'
+        )
+        pcb_w4 = write_txt(
+            "w4_all_pcb.kicad_pcb",
+            make_pcb(
+                20240108,
+                [(1, "VBAT"), (2, "CAN1_H"), (3, "CAN1_L"), (4, "RF_ANT"), (5, "BUCK_SW")],
+                pcb_w4_body,
+                diel_mm=None,
+                eps_r=None,
+            ),
+        )
+        r_pcb_w4 = run_json([
+            "audit", "--pcb", pcb_w4, "--format", "pcb",
+            "--carbon-frame", "--carbon-clearance-mm", "2.0", "--via-amp-a", "2.0", "--json",
+        ], "W4_all_pcb")
+        rids_pcb = {f["rule_id"] for f in r_pcb_w4["findings"]}
+        for expected_rid in (
+            "CAN_PAIR_SKEW_EXCEEDED",
+            "CARBON_MOUNTING_HOLE_STANDOFF_MARGIN",
+            "MOUNTING_HOLE_ON_HV_NET",
+            "PWR_VIA_DRILL_OR_ANNULAR_SMALL",
+            "RF_MARGINAL_SEPARATION_FROM_NOISE",
+            "STACKUP_MISSING_IMPEDANCE_DATA",
+        ):
+            assert expected_rid in rids_pcb, (expected_rid, rids_pcb)
+        via_msgs = [f["message"].lower() for f in r_pcb_w4["findings"] if f["rule_id"] == "PWR_VIA_DRILL_OR_ANNULAR_SMALL"]
+        assert any("drill" in m for m in via_msgs) and any("annular" in m for m in via_msgs), via_msgs
+
+        # --format conflict rejected cleanly (exit 2)
+        assert_bad(["audit", "--pcb", pcb_w4, "--format", "sch"], "conflicts")
+
+
+def check_cross_skill_bridges() -> None:
+    py = [sys.executable, "-B"]
+    la_script = str(ROOT / "skills/flight-log-analysis/scripts/log_analyzer.py")
+    bo_script = str(ROOT / "skills/powertrain-budget/scripts/battery_opt.py")
+    sim_script = str(ROOT / "skills/uav-flight-physics-sim/scripts/uav_physics_sim.py")
+    fw_script = str(ROOT / "skills/fixed-wing-vtol/scripts/fixed_wing_vtol.py")
+    pt_script = str(ROOT / "skills/powertrain-budget/scripts/powertrain_calc.py")
+    arm_script = str(ROOT / "skills/structural-airframe-analysis/scripts/arm_cg_calc.py")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        # E2E 1: log_analyzer.py -> battery_opt.py (--from-log-json & --cell-dcir-mohm)
+        rows = ["time_s,volt,curr"]
+        for i in range(60):
+            t = i * 0.2
+            curr = 10.0 + (15.0 if (i // 10) % 2 == 1 else 0.0)
+            volt = 24.6 - 0.060 * curr  # 6S2P pack_ir=0.060 ohm -> cell_dcir=20.0 mOhm
+            rows.append(f"{t:.2f},{volt:.4f},{curr:.2f}")
+        csv_text = "\n".join(rows) + "\n"
+
+        la_an = run_cmd([*py, la_script, "analyze", "--csv", "-", "--cells-s", "6", "--cells-p", "2", "--json"], stdin_text=csv_text)
+        assert la_an.returncode == 0, la_an.stderr
+        la_an_data = parse_strict_json(la_an.stdout, "CS_la_an")
+        compat = la_an_data["subsystems"]["battery"]["battery_opt_compat"]
+        assert compat["dcir_mohm_25c"] == compat["cell_dcir_est_mohm"]
+        assert compat["cells_s"] == 6 and compat["parallel_p"] == 2 and compat["model_mode"] == "dcir_fixed"
+        assert abs(compat["dcir_mohm_25c"] - 20.0) < 0.5, compat
+
+        la_bat = run_cmd([*py, la_script, "battery", "--csv", "-", "--cells-s", "6", "--cells-p", "2", "--json"], stdin_text=csv_text)
+        assert la_bat.returncode == 0, la_bat.stderr
+        parse_strict_json(la_bat.stdout, "CS_la_bat")
+
+        log_json_p = td / "la_analyze.json"
+        log_json_p.write_text(la_an.stdout, encoding="utf-8")
+        bat_json_p = td / "la_battery.json"
+        bat_json_p.write_text(la_bat.stdout, encoding="utf-8")
+
+        for label, jp in (("analyze", log_json_p), ("battery", bat_json_p)):
+            bo_p = run_cmd([
+                *py, bo_script, "evaluate", "--from-log-json", str(jp),
+                "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2",
+                "--temp-c", "25", "--interconnect-mohm", "0", "--json",
+            ])
+            assert bo_p.returncode == 0, (label, bo_p.stderr)
+            bo_d = parse_strict_json(bo_p.stdout, f"CS_bo_from_{label}")
+            meta = bo_d["imported_flight_log"]
+            assert meta["source_cells_s"] == 6 and meta["source_parallel_p"] == 2, meta
+            assert abs(meta["dcir_mohm_used"] - 20.0) < 0.5, meta
+            assert abs(bo_d["candidate"]["r_cell_hover_25c_ohm"] - compat["cell_r_ohm"]) < 1e-4, bo_d["candidate"]
+            assert abs(bo_d["candidate"]["r_pack_hover_ohm"] - compat["pack_ir_ohm"]) < 1e-3, bo_d["candidate"]
+
+        bo_cli = run_cmd([
+            *py, bo_script, "evaluate", "--cell-dcir-mohm", str(compat["dcir_mohm_25c"]),
+            "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2",
+            "--temp-c", "25", "--interconnect-mohm", "0", "--json",
+        ])
+        assert bo_cli.returncode == 0, bo_cli.stderr
+        bo_cli_d = parse_strict_json(bo_cli.stdout, "CS_bo_cli_dcir")
+        assert abs(bo_cli_d["candidate"]["r_cell_hover_25c_ohm"] - compat["cell_r_ohm"]) < 1e-4
+
+        # Fail-closed negative tests for --from-log-json & --cell-dcir-mohm
+        la_nocells = run_cmd([*py, la_script, "battery", "--csv", "-", "--json"], stdin_text=csv_text)
+        assert la_nocells.returncode == 0, la_nocells.stderr
+        nocells_p = td / "la_nocells.json"
+        nocells_p.write_text(la_nocells.stdout, encoding="utf-8")
+        bad_utf8_p = td / "bad_utf8.json"
+        bad_utf8_p.write_bytes(b"\xff\xfe{bad")
+        for bargs, bstdin in (
+            (["evaluate", "--from-log-json", str(nocells_p), "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2"], None),
+            (["evaluate", "--cell-dcir-mohm", "0", "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2"], None),
+            (["evaluate", "--cell-dcir-mohm", "nan", "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2"], None),
+            (["evaluate", "--cell-dcir-mohm", "15", "--gb-b0", "0.01", "--gb-b1", "0", "--gb-b2", "0", "--gb-r-min", "0.005"], None),
+            (["evaluate", "--config", "-", "--from-log-json", "-", "--cell", "p45b"], "{}"),
+            (["evaluate", "--from-log-json", str(bad_utf8_p), "--cell", "p45b"], None),
+        ):
+            bp = run_cmd([*py, bo_script, *bargs], stdin_text=bstdin)
+            assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (
+                bargs, bp.returncode, bp.stderr
+            )
+
+        # E2E 2: battery_opt.py -> uav_physics_sim.py & fixed_wing_vtol.py & powertrain_calc.py
+        ev = parse_strict_json(
+            run_cmd([*py, bo_script, "evaluate", "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2", "--json"]).stdout,
+            "CS_bo_compat",
+        )
+        cblk = ev["candidate"]["compat_battery_blocks"]
+        assert cblk["uav_physics_sim"]["c_rating_burst"] == cblk["powertrain_calc"]["c_rating_burst"], cblk
+        assert set(cblk["fixed_wing_vtol"].keys()) == {"cells_s", "v_nom_per_cell_v", "capacity_mah", "dod", "c_rating_cont"}
+
+        qp_cfg = parse_strict_json(run_cmd([*py, fw_script, "example", "--preset", "quadplane_mapping"]).stdout, "CS_fw_ex")
+        qp_cfg["battery"] = cblk["fixed_wing_vtol"]
+        fw_out = run_cmd([*py, fw_script, "analyze", "--config", "-", "--json"], stdin_text=json.dumps(qp_cfg))
+        assert fw_out.returncode == 0, fw_out.stderr
+        parse_strict_json(fw_out.stdout, "CS_fw_injected")
+
+        sim_cfg = parse_strict_json(run_cmd([*py, sim_script, "example", "--preset", "quad"]).stdout, "CS_sim_ex")
+        sim_cfg["battery"] = cblk["uav_physics_sim"]
+        sim_out = run_cmd([*py, sim_script, "trim", "--config", "-", "--json"], stdin_text=json.dumps(sim_cfg))
+        assert sim_out.returncode == 0, sim_out.stderr
+        parse_strict_json(sim_out.stdout, "CS_sim_injected")
+
+        pt_cfg = parse_strict_json(run_cmd([*py, pt_script, "--example"]).stdout, "CS_pt_ex")
+        pt_cfg["battery"] = cblk["powertrain_calc"]
+        pt_cfg["battery_mass_g"] = cblk["battery_mass_g"]
+        pt_out = run_cmd([*py, pt_script, "--config", "-", "--json"], stdin_text=json.dumps(pt_cfg))
+        assert pt_out.returncode == 0, pt_out.stderr
+        parse_strict_json(pt_out.stdout, "CS_pt_injected")
+
+        # E2E 3: arm_cg_calc.py <-> uav_physics_sim.py (mass, 3D CG, MoI parity)
+        quad_ex = parse_strict_json(run_cmd([*py, sim_script, "example", "--preset", "quad"]).stdout, "CS_q_ex")
+        quad_ex["payload"] = {"mass_g": 0.0}
+        arm_p = run_cmd(
+            [*py, arm_script, "cg", "--config", "-", "--wheelbase-mm", "310", "--json"],
+            stdin_text=json.dumps(quad_ex["components"]),
+        )
+        assert arm_p.returncode == 0, arm_p.stderr
+        arm_d = parse_strict_json(arm_p.stdout, "CS_arm_cg")
+        sim_tr = parse_strict_json(
+            run_cmd([*py, sim_script, "trim", "--config", "-", "--json"], stdin_text=json.dumps(quad_ex)).stdout,
+            "CS_sim_cg",
+        )["mass"]
+        assert abs(arm_d["total_mass_g"] - sim_tr["auw_g"]) < 0.1, (arm_d["total_mass_g"], sim_tr["auw_g"])
+        for ax in ("x", "y", "z"):
+            assert abs(arm_d["cg_mm"][ax] - sim_tr["cg_mm"][ax]) < 0.05, (ax, arm_d["cg_mm"], sim_tr["cg_mm"])
+        for ik in ("Ixx", "Iyy", "Izz"):
+            assert abs(arm_d["inertia_kg_m2"][ik] - sim_tr["inertia_kg_m2"][ik]) < 1e-4, (ik, arm_d["inertia_kg_m2"], sim_tr["inertia_kg_m2"])
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Automated verification suite for drone-engineering plugin.")
@@ -4624,6 +5034,7 @@ def main() -> int:
         ("RF link budget, Fresnel & EMI coexistence (Phase 5)", check_rf_link_budget),
         ("Flight log analyzer (Phase 6a + 6b)", check_flight_log_analysis),
         ("KiCad S-expression auditor (Phase 7)", check_kicad_audit),
+        ("Cross-skill E2E bridges", check_cross_skill_bridges),
     ])
     for label, fn in checks:
         fn()

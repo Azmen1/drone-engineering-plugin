@@ -4,7 +4,7 @@ Technical specification of the analytical and numerical models implemented in [.
 
 ## 1. Coordinate Frame & Sign Conventions (FRD / NED)
 
-- **World Frame (`NED`)**: `+X` North, `+Y` East, `+Z` Down (`g = +9.81 m/s^2` along `+Z`).
+- **World Frame (`NED`)**: `+X` North, `+Y` East, `+Z` Down (`g = +9.80665 m/s^2` along `+Z`).
 - **Body Frame (`FRD`)**: `+X` Forward, `+Y` Right, `+Z` Down.
 - Each rotor `i` sits at `(x_i, y_i, z_i)` relative to the frame origin, and relative to the computed 3D Center of Gravity `(cg_x, cg_y, cg_z)`:
   - `rx_i = (x_i - cg_x) / 1000`, `ry_i = (y_i - cg_y) / 1000` (in meters).
@@ -40,7 +40,7 @@ For total air-relative velocity magnitude `V` and rotor disk angle of attack `al
 Each rotor `i` receives a multiplicative induced-power penalty `kappa_wake_i >= 1.0`:
 1. **Lateral tip-clearance interference (`s/D`)**:
    - For coplanar/near-coplanar rotor pairs (`|dz| < 0.25 * D`), tip-to-tip gap `s = d_xy - D`.
-   - When `s / D < 0.30`, induced power increases smoothly (`delta_kappa = 0.16 * (1 - clamp(s / (0.30 * D), 0, 1))^1.5`).
+   - When `s / D < 0.30`, induced power increases smoothly (`delta_kappa = 0.14 * (1 - clamp(s / (0.30 * D), 0, 1))^1.5`).
    - Physical overlap (`s < 0` and `|dz| < 0.08 * D`) triggers an explicit collision/overlap error.
 2. **Coaxial upper-to-lower slipstream (`z/D`)**:
    - When rotor `i` lies beneath rotor `j` (`z_i > z_j`, `d_xy < D`), rotor `i` operates in the contracted wake of `j`. Based on momentum theory (`kappa_coax ~ 1.22 - 1.38` pair-equivalent), the lower rotor sees `delta_kappa = overlap_area_frac * (0.28 + 0.12 * exp(-dz / (0.5 * D)))`, plus slight upstream influence on the upper rotor.

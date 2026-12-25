@@ -28,7 +28,7 @@ Tabulate every subsystem in grams (`g`):
 - Battery pack
 - **Contingency margin**: add `5-10%` on estimated dry mass for early designs (wiring, solder, zip-ties, adhesives).
 
-Compute total **All-Up Weight (AUW)** in `g` and `kg`, and weight force `W = AUW_kg * 9.81` (N).
+Compute total **All-Up Weight (AUW)** in `g` and `kg`, and weight force `W = AUW_kg * 9.80665` (N).
 
 ## 3. Verify Thrust-to-Weight & Hover Point
 
@@ -64,7 +64,8 @@ When selecting cell chemistry/model and `S x P` topology instead of auditing a s
 - Run `battery_opt.py catalog` to inspect the 6 reference Li-Ion cells with explicit provenance (`gray_box_coeffs: null` by default).
 - Run `battery_opt.py sweep --uav-sim-config <uav.json> --cell p45b,p50b` (or `--config <cfg.json>`) to rank feasible packs and reject configurations violating `I_cont_max`, `V_crit` under load, voltage collapse, or steady thermal limits.
 - Use `battery_opt.py mass-tradeoff` to inspect endurance sensitivity around the exact optimum `chi*(alpha) = (2/3)*(1 - alpha)` (`33.3%` for coupled `alpha=0.50`; `66.7%` unconstrained / `33.3%` 50%-elasticity knee for fixed airframe `alpha=0`).
-- Pass `--gb-b0/--gb-b1/--gb-b2/--gb-r-min` (or `battery_model.gray_box` in JSON) **only** when empirically calibrated coefficients (`arXiv:2109.04741`) are available; never invent gray-box coefficients.
+- Pass `--from-log-json <log.json|->` (directly consuming `log_analyzer.py analyze|battery --json`) or `--cell-dcir-mohm <mOhm>` to apply a flight-measured single-point cell DCIR override in `dcir_fixed` mode (mutually exclusive with `--gb-*`).
+- Pass `--gb-b0/--gb-b1/--gb-b2/--gb-r-min` (or `battery_model.gray_box` in JSON) **only** when empirically calibrated 4-parameter gray-box coefficients (`arXiv:2109.04741`) are available; never invent gray-box coefficients.
 
 ## 7. Output Format
 

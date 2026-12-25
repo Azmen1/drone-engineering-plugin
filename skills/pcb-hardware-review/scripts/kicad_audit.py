@@ -226,6 +226,7 @@ THRESHOLD_SPECS: dict[str, dict[str, Any]] = {
 }
 
 CONFIG_ALLOWED_KEYS = frozenset({
+    "schema_version",
     "mcu",
     "bus_standard",
     "copper_oz",
@@ -4056,6 +4057,8 @@ def _load_config(config_path: str | None) -> dict[str, Any]:
         raise AuditError(f"Invalid config 'mcu': {data['mcu']!r}")
     if "bus_standard" in data and data["bus_standard"] not in VALID_BUS_STANDARDS:
         raise AuditError(f"Invalid config 'bus_standard': {data['bus_standard']!r}")
+    if "schema_version" in data and not isinstance(data["schema_version"], str):
+        raise AuditError("Config 'schema_version' must be a string")
     if "coated" in data and not isinstance(data["coated"], bool):
         raise AuditError("Config 'coated' must be a boolean")
     if "carbon_frame" in data and not isinstance(data["carbon_frame"], bool):
@@ -4322,6 +4325,7 @@ def run_inspect(args: argparse.Namespace) -> dict[str, Any]:
 
 def _example_config() -> dict[str, Any]:
     return {
+        "schema_version": SCHEMA_VERSION,
         "mcu": "auto",
         "bus_standard": "auto",
         "copper_oz": None,

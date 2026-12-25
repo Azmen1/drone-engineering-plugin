@@ -313,6 +313,20 @@ def _ensure_finite_json(obj: Any, path: str = "config") -> None:
             _ensure_finite_json(v, f"{path}[{idx}]")
 
 
+def _normalize_zero(obj: Any) -> Any:
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (str, int)):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite output value computed: {obj!r}")
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, list):
+        return [_normalize_zero(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _normalize_zero(v) for k, v in obj.items()}
+    return obj
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="UAV CG/MoI and arm structural calculator.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -358,7 +372,7 @@ def main() -> int:
                 with open(args.config, "r", encoding="utf-8") as f:
                     comps = json.load(f)
             _ensure_finite_json(comps)
-            res = compute_cg(comps, args.wheelbase_mm)
+            res = _normalize_zero(compute_cg(comps, args.wheelbase_mm))
             _ensure_finite_json(res, "result")
             if args.json:
                 print(json.dumps(res, indent=2, allow_nan=False))
@@ -390,7 +404,7 @@ def main() -> int:
 
     try:
         _ensure_finite_args(args)
-        res = compute_arm(
+        res = _normalize_zero(compute_arm(
             length_mm=args.length_mm,
             thrust_max_g=args.thrust_max_g,
             load_factor=args.load_factor,
@@ -407,7 +421,7 @@ def main() -> int:
             blades=args.blades,
             hover_rpm=args.hover_rpm,
             motor_torque_nm=args.motor_torque_nm,
-        )
+        ))
         _ensure_finite_json(res, "result")
         if args.json:
             print(json.dumps(res, indent=2, allow_nan=False))

@@ -342,6 +342,20 @@ def _ensure_finite_json(obj: Any, path: str = "result") -> None:
             _ensure_finite_json(v, f"{path}[{idx}]")
 
 
+def _normalize_zero(obj: Any) -> Any:
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (str, int)):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite output value computed: {obj!r}")
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, list):
+        return [_normalize_zero(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _normalize_zero(v) for k, v in obj.items()}
+    return obj
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="PCB trace width, I2C pull-up, ADC divider, and current shunt calculator.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -402,6 +416,7 @@ def main() -> int:
             )
         else:
             res = calc_shunt(args.current_max_a, args.shunt_mohm, args.amp_gain, args.adc_max_v)
+        res = _normalize_zero(res)
         _ensure_finite_json(res, "result")
         if args.json:
             print(json.dumps(res, indent=2, allow_nan=False))

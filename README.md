@@ -21,7 +21,7 @@ All 5 agents are configured with `mainAgent: true` (selectable directly via `/ag
 Loaded progressively on demand:
 
 - `uav-flight-physics-sim`
-  - `scripts/uav_physics_sim.py`: Pure-Python aerodynamics, CG/payload sweep, rotor-wake interference (with skewed wake and per-rotor `c_tau` yaw balancing), enforced motor/battery/RPM/Mach limits, speed polar (`V_gnd` vs `V_air`), motor-out feasibility, and 6-DOF RK4 gust/payload-drop simulator with per-step torque/current/sag tracking.
+  - `scripts/uav_physics_sim.py`: Pure-Python aerodynamics, CG/payload sweep, rotor-wake interference (with skewed wake and per-rotor `c_tau` yaw balancing), enforced motor/battery/RPM limits and Mach tip-speed warnings, speed polar (`V_gnd` vs `V_air`), motor-out feasibility, and 6-DOF RK4 gust/payload-drop simulator with per-step torque/current/sag tracking.
   - `references/aero-wake-models.md`: FRD/NED equations, ISA atmosphere & speed of sound, Glauert induced-velocity model, wake interference penalties, motor/battery sag equations, and validity boundaries.
 - `fixed-wing-vtol`
   - `scripts/fixed_wing_vtol.py`: Pure-stdlib Fixed-Wing and QuadPlane (Lift+Cruise v1) calculator with parabolic polar, stall/Carson/min-power speeds, stall-limit flags, Reynolds check, `SM`/`V_ht`/`V_vt`, boom/rotor `windmilling` penalties (`arXiv:2301.12316`), `+/-4 L/D` sensitivity band (`arXiv:2609.07665`), exact 4-phase energy conservation, battery `c_rating_cont` check, `ROC`, paired `compare`, and PX4/ArduPlane 4.x (`m/s`) parameter baselines (`tilt_rotor`/`tailsitter` reserved in schema).
@@ -45,7 +45,7 @@ Loaded progressively on demand:
   - `scripts/uav_export.py`: Pure-stdlib exporter converting `uav_physics_sim.py` JSON specs (or `quad`/`hex`/`coax` presets) into Gazebo Harmonic `.sdf` (`MulticopterMotorModel` with commented near-hover/forward-flight estimates, CLI overrides, and `--hover-only`), ROS 2 `.urdf`, PX4 `CA_ROTOR*` (`.px4params` with per-cell `BAT1_V_*`), and ArduCopter `.parm` (linearized `MOT_THST_HOVER`, `ARMING_CHECK 1`), using exact Steiner inertia decomposition and `CW/CCW` yaw-sign validation.
   - `references/frames-and-failsafes.md`: Coordinate frame conventions and PX4 vs ArduPilot safety/EKF/notch parameter map.
 - `flight-log-analysis`
-  - `scripts/log_analyzer.py`: Pure-stdlib post-flight analyzer (Phases 6a + 6b) covering CSV (UTF-8 BOM safe), PX4 ULog v1 (`.ulg`), and ArduPilot DataFlash (`.bin`) via `--log` auto-detection (with opt-in `--allow-truncated-eof` salvage raising `CAUTION`), with `VIBE` RMS/P95, reset-proof accelerometer clipping, Welch radix-2 Hann FFT (`1x`/`2x`/`8x` harmonics per `arXiv:2308.04326`), `INS_HNTCH_*`/`IMU_GYRO_NF0_*` notch recommendations (`MODE=3` per `arXiv:2606.19929`), SoC-detrended `pack_ir` regression (exposing `battery_opt_compat.cell_r_ohm` directly for `battery_opt.py --gb-b0`), EKF/motor/GNSS/RC diagnostics, instance selection, and auditable threshold provenance.
+  - `scripts/log_analyzer.py`: Pure-stdlib post-flight analyzer (Phases 6a + 6b) covering CSV (UTF-8 BOM safe), PX4 ULog v1 (`.ulg`), and ArduPilot DataFlash (`.bin`) via `--log` auto-detection (with opt-in `--allow-truncated-eof` salvage raising `CAUTION`), with `VIBE` RMS/P95, reset-proof accelerometer clipping, Welch radix-2 Hann FFT (`1x`/`2x`/`8x` harmonics per `arXiv:2308.04326`), `INS_HNTCH_*`/`IMU_GYRO_NF0_*` notch recommendations (`MODE=3` per `arXiv:2606.19929`), SoC-detrended `pack_ir` regression (exposing `battery_opt_compat.dcir_mohm_25c` / `cell_dcir_est_mohm` for `battery_opt.py --from-log-json` or `--cell-dcir-mohm`; full 4-parameter gray-box mode requires bench calibration of `--gb-b0/--gb-b1/--gb-b2/--gb-r-min`), EKF/motor/GNSS/RC diagnostics, instance selection, and auditable threshold provenance.
   - `scripts/binary_log_decoders.py`: Pure-stdlib (`struct`) fail-closed streaming decoders for PX4 ULog v1 (`.ulg`) and ArduPilot DataFlash (`.bin`), feeding `ParsedFlightLog` / `ChannelSeries` without duplicating analytical code.
   - `references/log-formats-and-thresholds.md`: Binary `.ulg`/`.bin` layouts, DataFlash format table, CSV column aliases, exact equations, instance selection, and threshold provenance table.
 
@@ -55,7 +55,7 @@ Activated **only** when matching engineering files are in context (zero pollutio
 
 - `kicad-pcb-safety.md` (`**/*.kicad_sch, **/*.kicad_pcb, **/*.kicad_pro, **/*.kicad_sym, **/*.kicad_mod`)
 - `cad-dfm-hygiene.md` (`**/*.scad, **/*.FCStd, **/*.FCMacro, **/*.fcmacro, **/*.step, **/*.stp, **/*.stl, **/*.3mf, **/*.dxf`)
-- `flight-firmware-safety.md` (`**/*.parm, **/*.params, **/*.px4params, **/px4*.cmake, **/uorb/**/*.msg, **/mavlink/**/*.xml, **/*.urdf, **/*.xacro, **/*.sdf, **/*.world`)
+- `flight-firmware-safety.md` (`**/*.parm, **/*.param, **/*.params, **/*.px4params, **/px4*.cmake, **/uorb/**/*.msg, **/mavlink/**/*.xml, **/*.urdf, **/*.xacro, **/*.sdf, **/*.world`)
 
 ### Safety Hooks (`hooks.json`)
 
@@ -63,7 +63,7 @@ A native Antigravity `PreToolUse` hook (`flight-param-safety-gate` → `scripts/
 
 - Resolves symlinks and trims trailing whitespace on target paths, parses quoted parameter names, and performs read-only context-aware checks for partial `edit_file` replacements.
 - Triggers `force_ask` when disabling safety checks (`ARMING_CHECK` set to `0`/non-numeric, or `CBRK_*` set to non-zero/non-numeric) across ArduPilot, QGC 5-column (TSV/space), PX4 `param set`/`param set-default`, and scripted/shell mutations targeting parameter files.
-- Evaluates each `Edits[]` item independently and requires a **dedicated** `# PROPS-OFF` (or `// PROPS-OFF`) comment inside the same snippet to waive bench-only overrides (prose mentions do not bypass the gate).
+- Evaluates `Edits[]` sequentially over file context (including empty-string deletions, `Append: true` tail checks, and files `> 512 KB` falling back to `force_ask`), strips UTF-8 BOM, handles `ARMING_CHECK <= 0`, guards shell/script mutations (`sed -Ei`/`--in-place`, `gawk -i inplace`, `cp`/`mv`, unquoted redirects), and requires a **dedicated** `# PROPS-OFF` (or `// PROPS-OFF`) comment line inside the same snippet to waive bench-only overrides (prose mentions do not bypass the gate).
 
 ## Physics Simulator Quick Examples
 

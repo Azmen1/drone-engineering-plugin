@@ -200,6 +200,7 @@ CELL_CATALOG: dict[str, dict[str, Any]] = {
 }
 
 EXAMPLE_CONFIG: dict[str, Any] = {
+    "schema_version": SCHEMA_VERSION,
     "name": "7-inch Endurance Quad Pack Study",
     "airframe": {
         "dry_mass_no_battery_g": 820.0,
@@ -341,8 +342,22 @@ def _deep_copy_json(obj: Any) -> Any:
     return json.loads(json.dumps(obj, allow_nan=False))
 
 
+def _normalize_zero(obj: Any) -> Any:
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (str, int)):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite numeric value encountered: {obj}")
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, list):
+        return [_normalize_zero(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _normalize_zero(v) for k, v in obj.items()}
+    return obj
+
+
 def _dump_json(obj: Any) -> str:
-    return json.dumps(obj, indent=2, allow_nan=False)
+    return json.dumps(_normalize_zero(obj), indent=2, allow_nan=False)
 
 
 def isa_air_density(altitude_m: float, temp_c: float) -> float:
@@ -974,12 +989,102 @@ def _compute_cell_r_25c(
     return r_val, clamped, notes
 
 
+def _resolve_measured_dcir_override(
+    args: argparse.Namespace,
+    cfg: dict[str, Any],
+) -> tuple[float | None, dict[str, Any] | None, str | None]:
+    cell_dcir_arg = getattr(args, "cell_dcir_mohm", None)
+    from_log_arg = getattr(args, "from_log_json", None)
+
+    stdin_count = sum(
+        1 for x in (getattr(args, "config", None), getattr(args, "uav_sim_config", None), from_log_arg)
+        if x == "-"
+    )
+    if stdin_count > 1:
+        raise ValueError("Only one input flag may read from stdin ('-').")
+
+    if cell_dcir_arg is None and from_log_arg is None:
+        return None, None, None
+    if cell_dcir_arg is not None and from_log_arg is not None:
+        raise ValueError("Provide either --cell-dcir-mohm or --from-log-json, not both.")
+    if any(v is not None for v in (args.gb_b0, args.gb_b1, args.gb_b2, args.gb_r_min)):
+        raise ValueError("Cannot combine --cell-dcir-mohm/--from-log-json with --gb-* gray-box flags.")
+    if cfg.get("battery_model", {}).get("gray_box") is not None:
+        raise ValueError("Cannot combine --cell-dcir-mohm/--from-log-json with config battery_model.gray_box.")
+
+    if cell_dcir_arg is not None:
+        dcir_val = _as_float(cell_dcir_arg, "--cell-dcir-mohm")
+        if dcir_val <= 0.0:
+            raise ValueError("--cell-dcir-mohm must be > 0.")
+        note = (
+            f"Using CLI measured cell DCIR override ({_fmt_f(dcir_val, 3)} mOhm); "
+            "confirm it reflects the target cell temperature (nominal catalog DCIR is referenced to 25 C)."
+        )
+        return dcir_val, None, note
+
+    raw_log = _load_json_input(from_log_arg)
+    if not isinstance(raw_log, dict):
+        raise ValueError("--from-log-json root must be a JSON object.")
+
+    bat_block: Any = raw_log.get("battery")
+    if bat_block is None and isinstance(raw_log.get("subsystems"), dict):
+        bat_block = raw_log["subsystems"].get("battery")
+    if not isinstance(bat_block, dict):
+        raise ValueError("--from-log-json must contain a 'battery' or 'subsystems.battery' object from log_analyzer.py.")
+
+    compat = bat_block.get("battery_opt_compat")
+    if not isinstance(compat, dict):
+        raise ValueError("--from-log-json battery block is missing 'battery_opt_compat' object.")
+
+    src_field: str | None = None
+    dcir_mohm: float | None = None
+    if compat.get("dcir_mohm_25c") is not None:
+        src_field = "dcir_mohm_25c"
+        dcir_mohm = _as_float(compat["dcir_mohm_25c"], "battery_opt_compat.dcir_mohm_25c")
+    elif compat.get("cell_dcir_est_mohm") is not None:
+        src_field = "cell_dcir_est_mohm"
+        dcir_mohm = _as_float(compat["cell_dcir_est_mohm"], "battery_opt_compat.cell_dcir_est_mohm")
+    elif compat.get("cell_r_ohm") is not None:
+        src_field = "cell_r_ohm"
+        dcir_mohm = _as_float(compat["cell_r_ohm"], "battery_opt_compat.cell_r_ohm") * 1000.0
+
+    if dcir_mohm is None:
+        raise ValueError(
+            "--from-log-json has no cell DCIR in battery_opt_compat "
+            "(ensure log_analyzer.py ran with --cells-s and estimated pack_ir_ohm > 0)."
+        )
+    if not math.isfinite(dcir_mohm) or dcir_mohm <= 0.0:
+        raise ValueError(f"--from-log-json {src_field} must be > 0, got {dcir_mohm!r}.")
+
+    raw_s = compat.get("cells_s") if compat.get("cells_s") is not None else compat.get("cells_s_used")
+    raw_p = compat.get("parallel_p") if compat.get("parallel_p") is not None else compat.get("cells_p_used")
+    raw_pack_ir = compat.get("pack_ir_ohm")
+    src_s = _as_pos_int(raw_s, "battery_opt_compat.cells_s") if raw_s is not None else None
+    src_p = _as_pos_int(raw_p, "battery_opt_compat.parallel_p") if raw_p is not None else None
+    src_pack_ir = _as_float(raw_pack_ir, "battery_opt_compat.pack_ir_ohm") if raw_pack_ir is not None else None
+
+    meta = {
+        "source_path": from_log_arg,
+        "source_field": src_field,
+        "source_cells_s": src_s,
+        "source_parallel_p": src_p,
+        "source_pack_ir_ohm": _r(src_pack_ir, 6) if src_pack_ir is not None else None,
+        "dcir_mohm_used": _r(dcir_mohm, 3),
+    }
+    note = (
+        f"Using flight-log measured cell DCIR ({_fmt_f(dcir_mohm, 3)} mOhm via battery_opt_compat.{src_field}); "
+        "measured resistance reflects flight ambient temperature, not necessarily 25 C."
+    )
+    return dcir_mohm, meta, note
+
+
 def evaluate_candidate(
     cfg: dict[str, Any],
     cell: dict[str, Any],
     cells_s: int,
     parallel_p: int,
     gb_override: dict[str, Any] | None = None,
+    dcir_note: str | None = None,
 ) -> dict[str, Any]:
     af = cfg["airframe"]
     pp = cfg["propulsion_power"]
@@ -1051,6 +1156,8 @@ def evaluate_candidate(
 
     rejection_reasons: list[str] = []
     warnings: list[str] = []
+    if dcir_note:
+        warnings.append(dcir_note)
 
     if gb_active is not None:
         if clamped_h:
@@ -1069,11 +1176,11 @@ def evaluate_candidate(
 
     if temp_c < 0.0:
         warnings.append(
-            f"Cold ambient ({temp_c:.1f} C): thermal derating applied (k_C={k_c:.3f}, k_R={k_r:.3f})."
+            f"Cold ambient ({_fmt_f(temp_c, 1)} C): thermal derating applied (k_C={k_c:.3f}, k_R={k_r:.3f})."
         )
     elif temp_c > 40.0:
         warnings.append(
-            f"Hot ambient ({temp_c:.1f} C): reduced thermal headroom to cell limit ({cell['max_temp_c']:.1f} C)."
+            f"Hot ambient ({_fmt_f(temp_c, 1)} C): reduced thermal headroom to cell limit ({_fmt_f(cell['max_temp_c'], 1)} C)."
         )
 
     i_hover_nom_a: float | None = h_nom["i_a"]
@@ -1232,7 +1339,7 @@ def evaluate_candidate(
     )
     if abs(k_c - 1.0) < 1e-9:
         thermal_dod_note = (
-            f"dod equals nominal dod ({dod:.4f}) because k_C(T)=1.000 at reference temperature {temp_c:.1f} C."
+            f"dod equals nominal dod ({dod:.4f}) because k_C(T)=1.000 at reference temperature {_fmt_f(temp_c, 1)} C."
         )
     else:
         thermal_dod_note = (
@@ -1308,7 +1415,7 @@ def evaluate_candidate(
         "est_cell_temp_c": _opt_r(est_cell_temp_c, 2),
         "cell_max_temp_c": _r(cell["max_temp_c"], 1),
         "thermal_model_note": (
-            f"Thermal factors ({thermal_source}): k_C={k_c:.4f}, k_R={k_r:.4f} at T_amb={temp_c:.1f} C; "
+            f"Thermal factors ({thermal_source}): k_C={k_c:.4f}, k_R={k_r:.4f} at T_amb={_fmt_f(temp_c, 1)} C; "
             f"steady-state cell rise uses R_th={pack_cfg['cell_r_th_c_per_w']:.1f} C/W."
         ),
         "usable_chem_wh": _r(usable_chem_wh, 3),
@@ -1329,6 +1436,7 @@ def evaluate_candidate(
                 "capacity_mah": _r(cap_pack_nom_mah, 1),
                 "pack_ir_ohm": _r(r_pack_hover_ohm, 6),
                 "c_rating_cont": _r(c_rating_cont, 3),
+                "c_rating_burst": _r(c_rating_burst, 3),
                 "dod": _r(dod_eff, 6),
             },
             "powertrain_calc": {
@@ -1339,6 +1447,13 @@ def evaluate_candidate(
                 "c_rating_cont": _r(c_rating_cont, 3),
                 "c_rating_burst": _r(c_rating_burst, 3),
                 "dod": _r(dod_eff, 6),
+            },
+            "fixed_wing_vtol": {
+                "cells_s": cells_s,
+                "v_nom_per_cell_v": _r(cell["v_nom_v"], 4),
+                "capacity_mah": _r(cap_pack_nom_mah, 1),
+                "dod": _r(dod_eff, 6),
+                "c_rating_cont": _r(c_rating_cont, 3),
             },
         },
     }
@@ -1376,6 +1491,8 @@ def run_sweep(
     objective: str = "endurance",
     gb_override: dict[str, Any] | None = None,
     imported_meta: dict[str, Any] | None = None,
+    imported_log_meta: dict[str, Any] | None = None,
+    dcir_note: str | None = None,
 ) -> dict[str, Any]:
     env = cfg["environment"]
     pack_cfg = cfg["pack"]
@@ -1388,7 +1505,7 @@ def run_sweep(
     for cell in cells:
         for s in pack_cfg["s_values"]:
             for p in pack_cfg["p_values"]:
-                cand = evaluate_candidate(cfg, cell, s, p, gb_override=gb_override)
+                cand = evaluate_candidate(cfg, cell, s, p, gb_override=gb_override, dcir_note=dcir_note)
                 modes.add(cand["model_mode"])
                 if cand["feasible"]:
                     feasible.append(cand)
@@ -1426,6 +1543,8 @@ def run_sweep(
     }
     if imported_meta is not None:
         out["imported_uav_sim"] = imported_meta
+    if imported_log_meta is not None:
+        out["imported_flight_log"] = imported_log_meta
     return out
 
 
@@ -1436,11 +1555,13 @@ def run_evaluate(
     parallel_p: int,
     gb_override: dict[str, Any] | None = None,
     imported_meta: dict[str, Any] | None = None,
+    imported_log_meta: dict[str, Any] | None = None,
+    dcir_note: str | None = None,
 ) -> dict[str, Any]:
     env = cfg["environment"]
     rho = isa_air_density(env["altitude_m"], env["temp_c"])
     k_c, k_r, thermal_source = get_thermal_factors(env["temp_c"], cfg["battery_model"]["thermal_derating_override"])
-    cand = evaluate_candidate(cfg, cell, cells_s, parallel_p, gb_override=gb_override)
+    cand = evaluate_candidate(cfg, cell, cells_s, parallel_p, gb_override=gb_override, dcir_note=dcir_note)
     out: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "name": cfg["name"],
@@ -1458,6 +1579,8 @@ def run_evaluate(
     }
     if imported_meta is not None:
         out["imported_uav_sim"] = imported_meta
+    if imported_log_meta is not None:
+        out["imported_flight_log"] = imported_log_meta
     return out
 
 
@@ -1588,10 +1711,18 @@ def run_mass_tradeoff(
     }
 
 
+def _fmt_f(val: float, digits: int = 2) -> str:
+    v = 0.0 if val == 0.0 else val
+    text = f"{v:.{digits}f}"
+    if float(text) == 0.0 and text.startswith("-"):
+        return text[1:]
+    return text
+
+
 def _fmt_num(val: float | None, digits: int = 2, suffix: str = "") -> str:
     if val is None:
         return "N/A"
-    return f"{val:.{digits}f}{suffix}"
+    return f"{_fmt_f(val, digits)}{suffix}"
 
 
 def _format_catalog_text(cells: list[dict[str, Any]]) -> str:
@@ -1644,7 +1775,7 @@ def _format_sweep_text(res: dict[str, Any]) -> str:
     )
     lines = [
         f"=== Battery Pack S x P Sweep: {res['name']} ===",
-        f"Mode: {mode_lbl} | Objective: {s['objective']} | Temp: {env['temp_c']:.1f} C (k_C={env['thermal_capacity_factor']:.3f}, k_R={env['thermal_dcir_multiplier']:.3f}) | rho={env['rho_kg_m3']:.4f} kg/m3",
+        f"Mode: {mode_lbl} | Objective: {s['objective']} | Temp: {_fmt_f(env['temp_c'], 1)} C (k_C={env['thermal_capacity_factor']:.3f}, k_R={env['thermal_dcir_multiplier']:.3f}) | rho={env['rho_kg_m3']:.4f} kg/m3",
         f"Evaluated: {s['evaluated_count']} | Feasible: {s['feasible_count']} | Rejected: {s['rejected_count']} | "
         f"chi*_analytic(alpha={mf['structural_mass_fraction_alpha']:.2f})={mf['chi_analytic_opt']*100:.1f}% | knee={mf['chi_knee_50pct_elasticity']*100:.1f}%",
         "",
@@ -1661,7 +1792,7 @@ def _format_evaluate_text(res: dict[str, Any]) -> str:
     env = res["environment"]
     lines = [
         f"=== Battery Pack Evaluation: {res['name']} ===",
-        f"Temp: {env['temp_c']:.1f} C (k_C={env['thermal_capacity_factor']:.3f}, k_R={env['thermal_dcir_multiplier']:.3f}) | rho={env['rho_kg_m3']:.4f} kg/m3",
+        f"Temp: {_fmt_f(env['temp_c'], 1)} C (k_C={env['thermal_capacity_factor']:.3f}, k_R={env['thermal_dcir_multiplier']:.3f}) | rho={env['rho_kg_m3']:.4f} kg/m3",
         "",
     ]
     lines.extend(_format_candidate_lines(res["candidate"]))
@@ -1674,7 +1805,7 @@ def _format_tradeoff_text(res: dict[str, Any]) -> str:
     env = res["environment"]
     lines = [
         f"=== Mass Fraction Tradeoff: {res['name']} ({res['cell_name']}) ===",
-        f"Temp: {env['temp_c']:.1f} C (k_C={env['thermal_capacity_factor']:.3f}, k_R={env['thermal_dcir_multiplier']:.3f}) | "
+        f"Temp: {_fmt_f(env['temp_c'], 1)} C (k_C={env['thermal_capacity_factor']:.3f}, k_R={env['thermal_dcir_multiplier']:.3f}) | "
         f"alpha={mf['structural_mass_fraction_alpha']:.2f} | ideal_no_sag={res['ideal_no_sag']}",
         f"Analytic opt chi* = {mf['chi_analytic_opt']*100:.2f}% | 50%-elasticity knee = {mf['chi_knee_50pct_elasticity']*100:.2f}%",
         f"Numerical opt     = chi {opt['chi']*100:.2f}% | t_hover = {opt['hover_time_min']:.2f} min | "
@@ -1688,6 +1819,20 @@ def _add_gray_box_cli_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--gb-b1", type=float, default=None, help="Gray-box b1 (ohm/W) [arXiv:2109.04741].")
     p.add_argument("--gb-b2", type=float, default=None, help="Gray-box b2 (ohm/Ah) [arXiv:2109.04741].")
     p.add_argument("--gb-r-min", type=float, default=None, help="Gray-box floor R_min (ohm) > 0.")
+
+
+def _add_measured_dcir_cli_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--cell-dcir-mohm",
+        type=float,
+        default=None,
+        help="Override cell DCIR (mOhm, > 0) in dcir_fixed mode (e.g. from bench or flight log).",
+    )
+    p.add_argument(
+        "--from-log-json",
+        default=None,
+        help="Path to log_analyzer.py analyze|battery --json output (or '-') to import measured cell DCIR.",
+    )
 
 
 def _add_common_source_args(p: argparse.ArgumentParser) -> None:
@@ -1760,10 +1905,17 @@ def _apply_mass_power_overrides(cfg: dict[str, Any], args: argparse.Namespace) -
         if val <= 0.0:
             raise ValueError("--hover-power-ref-w must be > 0.")
         if cfg["propulsion_power"]["mode"] != "reference_hover":
+            if getattr(args, "ref_mass_g", None) is None:
+                raise ValueError(
+                    "--ref-mass-g is required when switching from momentum_disk to reference_hover via --hover-power-ref-w."
+                )
+            ref_mass_val = _as_float(args.ref_mass_g, "--ref-mass-g")
+            if ref_mass_val <= 0.0:
+                raise ValueError("--ref-mass-g must be > 0.")
             cfg["propulsion_power"] = {
                 "mode": "reference_hover",
                 "hover_power_prop_ref_w": val,
-                "ref_auw_g": 1800.0,
+                "ref_auw_g": ref_mass_val,
                 "ref_rho_kg_m3": RHO_SL,
                 "peak_power_factor": cfg["propulsion_power"]["peak_power_factor"],
             }
@@ -1817,6 +1969,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sw = sub.add_parser("sweep", help="Sweep S x P configurations across one or more cells.")
     _add_common_source_args(p_sw)
     _add_gray_box_cli_args(p_sw)
+    _add_measured_dcir_cli_args(p_sw)
     p_sw.add_argument("--cell", default=None, help="Comma-separated cell IDs (e.g. p45b,p50b) or 'all'.")
     p_sw.add_argument("--s-min", type=int, default=None, help="Minimum series count S.")
     p_sw.add_argument("--s-max", type=int, default=None, help="Maximum series count S.")
@@ -1832,6 +1985,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev = sub.add_parser("evaluate", help="Evaluate a single explicit S x P pack configuration.")
     _add_common_source_args(p_ev)
     _add_gray_box_cli_args(p_ev)
+    _add_measured_dcir_cli_args(p_ev)
     p_ev.add_argument("--cell", default=None, help="Cell ID from catalog or custom cell list.")
     p_ev.add_argument("--cells-s", type=int, default=6, help="Series cell count S.")
     p_ev.add_argument("--parallel-p", type=int, default=1, help="Parallel cell count P.")
@@ -1902,8 +2056,19 @@ def main() -> int:
                 raise ValueError(f"S x P sweep exceeds limit ({MAX_SP_COMBINATIONS} combinations).")
 
             gb_ov = _gray_box_from_cli(args)
+            dcir_ov, log_meta, dcir_note = _resolve_measured_dcir_override(args, cfg)
             cells = _resolve_cells(args.cell, args.cell_json, cfg["pack"])
-            res = run_sweep(cfg, cells, objective=args.objective, gb_override=gb_ov, imported_meta=imported_meta)
+            if dcir_ov is not None:
+                cells = [{**c, "dcir_mohm_25c": dcir_ov} for c in cells]
+            res = run_sweep(
+                cfg,
+                cells,
+                objective=args.objective,
+                gb_override=gb_ov,
+                imported_meta=imported_meta,
+                imported_log_meta=log_meta,
+                dcir_note=dcir_note,
+            )
             _ensure_finite_json(res, "result")
             print(_dump_json(res) if args.json else _format_sweep_text(res))
             return 0
@@ -1914,11 +2079,22 @@ def main() -> int:
             s_val = _as_pos_int(args.cells_s, "--cells-s")
             p_val = _as_pos_int(args.parallel_p, "--parallel-p")
             gb_ov = _gray_box_from_cli(args)
+            dcir_ov, log_meta, dcir_note = _resolve_measured_dcir_override(args, cfg)
             cell_arg = args.cell if args.cell is not None else (None if args.cell_json else "p45b")
             cells = _resolve_cells(cell_arg, args.cell_json, cfg["pack"])
             if len(cells) != 1:
                 raise ValueError("evaluate requires exactly one cell.")
-            res = run_evaluate(cfg, cells[0], s_val, p_val, gb_override=gb_ov, imported_meta=imported_meta)
+            eval_cell = {**cells[0], "dcir_mohm_25c": dcir_ov} if dcir_ov is not None else cells[0]
+            res = run_evaluate(
+                cfg,
+                eval_cell,
+                s_val,
+                p_val,
+                gb_override=gb_ov,
+                imported_meta=imported_meta,
+                imported_log_meta=log_meta,
+                dcir_note=dcir_note,
+            )
             _ensure_finite_json(res, "result")
             print(_dump_json(res) if args.json else _format_evaluate_text(res))
             return 0

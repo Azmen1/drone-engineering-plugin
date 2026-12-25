@@ -21,6 +21,8 @@ Reference guidelines for preliminary powertrain sizing. Always confirm exact mot
 | **Low-Battery Warning (under load)** | `3.50 - 3.55 V` | `3.55 - 3.60 V` | `3.10 - 3.20 V` |
 | **Critical / Land-Now (under load)** | `3.30 - 3.35 V` | `3.35 - 3.40 V` | `2.80 - 2.90 V` |
 
+> **Threshold domain distinction:** Under-load telemetry warnings (`log_analyzer.py`) use `3.50 V/cell` (LiPo/LiHV), whereas pre-sag `20%`-SoC open-circuit baselines in `battery_opt.py` and `uav_physics_sim.py` use `3.45 V/cell` (LiPo) and `3.50 V/cell` (LiHV). Similarly, `4.20 V/cell` is nominal full charge (`BAT1_V_CHARGED` in `uav_export.py`), while `4.25 V/cell` in `pcb_trace_calc.py` and `kicad_audit.py` adds a conservative ADC over-charge protection margin.
+>
 > **Li-Ion note:** High-drain `21700` cells (e.g., Molicel P42A/P45B) typically support `~30-45 A` continuous per parallel cell (`1P`), whereas high-capacity `18650`/`21700` energy cells may only support `10-15 A` continuous before severe voltage sag and overheating. Check real continuous cell discharge rating, not marketing peak numbers.
 
 ## 3. Silicone Wire AWG Ampacity & Resistance (Chassis/Air-Cooled UAV Leads)

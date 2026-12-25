@@ -3,8 +3,9 @@ name: flight-software-sitl
 description: >-
   Simulation-first flight software verification, PID/EKF tuning, ROS 2/MAVLink
   integration, and pre-flight safety workflow for PX4, ArduPilot, and custom
-  UAV firmware. Use when configuring SITL/Gazebo, analyzing flight logs,
-  tuning controllers, or preparing bench/flight tests.
+  UAV firmware. Use when configuring SITL/Gazebo, converting coordinate frames,
+  tuning controllers, or preparing bench/flight tests (use flight-log-analysis
+  for post-flight ULog/DataFlash/CSV diagnosis).
 ---
 
 # UAV Flight Software, SITL & Pre-Flight Safety Workflow
@@ -31,7 +32,7 @@ Never test untested autonomy or flight-mode logic directly on real hardware:
    - Low-battery warning and critical-battery RTL/Land thresholds.
    - Geofence breach (horizontal + altitude ceiling).
    - Sensor degradation (GNSS loss, compass disturbance, EKF innovation spike).
-4. **Log inspection**: Check flight logs (`ULog` for PX4, DataFlash `.bin` for ArduPilot) for tracking error, actuator saturation, CPU load, dropped messages, and EKF innovation ratios.
+4. **Log inspection**: Delegate post-flight log analysis (`.ulg`, `.bin`, or CSV) to the `flight-log-analysis` skill (`log_analyzer.py` + `binary_log_decoders.py`) to check tracking error, `VIBE`/clipping, FFT gyro harmonics, actuator saturation, `pack_ir`, and EKF innovation ratios.
 
 ## 3. Vibration, Filtering & PID/EKF Tuning Sequence
 

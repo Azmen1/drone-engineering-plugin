@@ -922,6 +922,7 @@ def compute_fresnel(
         }
 
     return {
+        "schema_version": SCHEMA_VERSION,
         "wavelength_m": wavelength_m,
         "earth_k_factor": earth_k_factor,
         "effective_earth_radius_m": r_eff_m,
@@ -962,7 +963,7 @@ def _evaluate_regulatory(
         exceeds = eirp_dbm > eirp_limit_override
         upper_exceeds = tx_plus_gain_dbm > eirp_limit_override
         advisory = (
-            f"Using user-supplied EIRP limit override ({eirp_limit_override:.2f} dBm)."
+            f"Using user-supplied EIRP limit override ({_fmt(eirp_limit_override, 2)} dBm)."
         )
         return {
             "region": region,
@@ -1277,12 +1278,12 @@ def analyze_link(cfg: dict[str, Any]) -> dict[str, Any]:
     warnings: list[str] = []
     if margin_status == "FAIL":
         warnings.append(
-            f"Fade margin ({fade_margin_db:.2f} dB) is below minimum ({reg['min_fade_margin_db']:.2f} dB)."
+            f"Fade margin ({_fmt(fade_margin_db, 2)} dB) is below minimum ({_fmt(reg['min_fade_margin_db'], 2)} dB)."
         )
     elif margin_status == "MARGINAL":
         warnings.append(
-            f"Fade margin ({fade_margin_db:.2f} dB) is between minimum ({reg['min_fade_margin_db']:.2f} dB) "
-            f"and target ({reg['target_fade_margin_db']:.2f} dB)."
+            f"Fade margin ({_fmt(fade_margin_db, 2)} dB) is between minimum ({_fmt(reg['min_fade_margin_db'], 2)} dB) "
+            f"and target ({_fmt(reg['target_fade_margin_db'], 2)} dB)."
         )
 
     if fresnel["horizon_status"] == "BEYOND_HORIZON":
@@ -1292,7 +1293,7 @@ def analyze_link(cfg: dict[str, Any]) -> dict[str, Any]:
         )
     if fresnel["clearance_status"] == "BLOCKED":
         warnings.append(
-            f"Line-of-sight is blocked at eval point ({fresnel['clearance_eval_m']:.2f} m clearance)."
+            f"Line-of-sight is blocked at eval point ({_fmt(fresnel['clearance_eval_m'], 2)} m clearance)."
         )
     elif fresnel["clearance_status"] == "MARGINAL":
         warnings.append(
@@ -1317,13 +1318,13 @@ def analyze_link(cfg: dict[str, Any]) -> dict[str, Any]:
 
     if regulatory["exceeds_reference_limit"]:
         warnings.append(
-            f"EIRP ({eirp_dbm:.2f} dBm) exceeds {regulatory['region'].upper()} advisory reference "
-            f"({regulatory['reference_eirp_limit_dbm']:.2f} dBm for {regulatory['ism_band_matched']})."
+            f"EIRP ({_fmt(eirp_dbm, 2)} dBm) exceeds {regulatory['region'].upper()} advisory reference "
+            f"({_fmt(regulatory['reference_eirp_limit_dbm'], 2)} dBm for {regulatory['ism_band_matched']})."
         )
     elif regulatory["tx_plus_gain_exceeds_limit"]:
         warnings.append(
-            f"Upper bound TX+Gain without feed loss ({tx_plus_gain_dbm:.2f} dBm) exceeds "
-            f"{regulatory['reference_eirp_limit_dbm']:.2f} dBm reference; verify actual conducted power & pigtail loss."
+            f"Upper bound TX+Gain without feed loss ({_fmt(tx_plus_gain_dbm, 2)} dBm) exceeds "
+            f"{_fmt(regulatory['reference_eirp_limit_dbm'], 2)} dBm reference; verify actual conducted power & pigtail loss."
         )
     if regulatory["region"] != "none" and regulatory["reference_eirp_limit_dbm"] is None:
         warnings.append(regulatory["band_advisory"])
@@ -1609,21 +1610,21 @@ def analyze_coexistence(
         )
     if p_oob_coupled_dbm >= gnss_oob_blocking_dbm:
         warnings.append(
-            f"Coupled OOB power ({p_oob_coupled_dbm:.2f} dBm) meets/exceeds GNSS OOB blocking threshold "
-            f"({gnss_oob_blocking_dbm:.2f} dBm)."
+            f"Coupled OOB power ({_fmt(p_oob_coupled_dbm, 2)} dBm) meets/exceeds GNSS OOB blocking threshold "
+            f"({_fmt(gnss_oob_blocking_dbm, 2)} dBm)."
         )
     elif oob_blocking_margin_db < 10.0:
         warnings.append(
-            f"OOB blocking margin ({oob_blocking_margin_db:.2f} dB) is below 10 dB target."
+            f"OOB blocking margin ({_fmt(oob_blocking_margin_db, 2)} dB) is below 10 dB target."
         )
     if p_spur_inband_dbm >= gnss_jam_threshold_dbm:
         warnings.append(
-            f"In-band GNSS spurious power ({p_spur_inband_dbm:.2f} dBm) meets/exceeds GNSS desense/jamming "
-            f"threshold ({gnss_jam_threshold_dbm:.2f} dBm)."
+            f"In-band GNSS spurious power ({_fmt(p_spur_inband_dbm, 2)} dBm) meets/exceeds GNSS desense/jamming "
+            f"threshold ({_fmt(gnss_jam_threshold_dbm, 2)} dBm)."
         )
     elif inband_desense_margin_db < 10.0:
         warnings.append(
-            f"In-band GNSS desense margin ({inband_desense_margin_db:.2f} dB) is below 10 dB target."
+            f"In-band GNSS desense margin ({_fmt(inband_desense_margin_db, 2)} dB) is below 10 dB target."
         )
 
     if (

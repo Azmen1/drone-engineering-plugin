@@ -247,7 +247,7 @@ THRESHOLD_CATALOG: dict[str, dict[str, Any]] = {
         "unit": "ratio",
         "formula": "BW_Hz = max(10.0, notch_bw_ratio * INS_HNTCH_FREQ)",
         "provenance": "initial_estimate",
-        "source": "Consistent with existing frame_transform.py notch baseline",
+        "source": "Conservative FFT-driven ArduPilot harmonic notch bandwidth (0.5 * f_notch, min 10 Hz; frame_transform.py uses a narrower 0.25 * f_notch analytical baseline)",
         "override_key": "notch_bw_ratio",
     },
     "dt_jitter_caution_pct": {
@@ -2625,6 +2625,10 @@ def _analyze_battery(
             "cell_r_ohm": _round_clean(compat_cell_dcir / 1000.0, 6) if compat_cell_dcir is not None else None,
             "cells_s_used": cells_s,
             "cells_p_used": cells_p,
+            "dcir_mohm_25c": compat_cell_dcir,
+            "cells_s": cells_s,
+            "parallel_p": cells_p,
+            "model_mode": "dcir_fixed",
         },
     }
 
