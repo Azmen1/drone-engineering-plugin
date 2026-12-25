@@ -1,3 +1,5 @@
+> **Status:** Historical engineering reference record (`v1.3.6 → v2.0.0`, completed and superseded by **`v2.1.0`**). Preserved in Portuguese at its original path and section numbering for parameter provenance citations in `skills/*/scripts/*.py`.
+
 # Análise Técnica das Referências — `drone-engineering`
 
 > **Data da análise:** 2026-12-24  

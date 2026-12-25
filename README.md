@@ -1,4 +1,13 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="Drone Engineering Plugin logo" width="96" />
+</p>
+
 # Drone Engineering — Antigravity Plugin
+
+[![CI](https://github.com/Azmen1/drone-engineering-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/Azmen1/drone-engineering-plugin/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Azmen1/drone-engineering-plugin)](https://github.com/Azmen1/drone-engineering-plugin/releases)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+![Python 3.10+ stdlib](https://img.shields.io/badge/Python-3.10%2B%20stdlib-3776AB?logo=python&logoColor=white)
 
 A multi-agent Google Antigravity plugin for end-to-end UAV / drone development spanning **systems engineering**, **mechanical/structural design**, **electronics/PCB hardware**, **aerodynamics & 6-DOF flight-physics simulation**, and **flight software/autonomy**.
 
@@ -64,6 +73,10 @@ A native Antigravity `PreToolUse` hook (`flight-param-safety-gate` → `scripts/
 - Resolves symlinks and trims trailing whitespace on target paths, parses quoted parameter names, and performs read-only context-aware checks for partial `edit_file` replacements.
 - Triggers `force_ask` when disabling safety checks (`ARMING_CHECK` set to `0`/non-numeric, or `CBRK_*` set to non-zero/non-numeric) across ArduPilot, QGC 5-column (TSV/space), PX4 `param set`/`param set-default`, and scripted/shell mutations targeting parameter files.
 - Evaluates `Edits[]` sequentially over file context (including empty-string deletions, `Append: true` tail checks, and files `> 512 KB` falling back to `force_ask`), strips UTF-8 BOM, handles `ARMING_CHECK <= 0`, guards shell/script mutations (`sed -Ei`/`--in-place`, `gawk -i inplace`, `cp`/`mv`, unquoted redirects), and requires a **dedicated** `# PROPS-OFF` (or `// PROPS-OFF`) comment line inside the same snippet to waive bench-only overrides (prose mentions do not bypass the gate).
+
+### Design & Reference Docs (`docs/`)
+
+- [`docs/analise-referencias.md`](docs/analise-referencias.md) and [`docs/roadmap-melhorias.md`](docs/roadmap-melhorias.md) are preserved in their original Portuguese as **historical engineering records** from the `v1.3.6 → v2.0.0` audit and upgrade cycle (completed and superseded by `v2.1.0`). They remain at their original paths and section numbers because calculator provenance fields cite them directly.
 
 ## Physics Simulator Quick Examples
 

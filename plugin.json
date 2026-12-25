@@ -3,7 +3,7 @@
   "name": "drone-engineering",
   "displayName": "Drone Engineering",
   "version": "2.1.0",
-  "author": "pitter",
+  "author": "Luis Pitter (Azmen1)",
   "logo": "assets/logo.svg",
   "description": "Multi-agent UAV engineering suite for CAD/structures, PCB hardware, aerodynamics/wake simulation, embedded firmware, PX4/ArduPilot, and ROS 2.",
   "suggestedPrompts": [
