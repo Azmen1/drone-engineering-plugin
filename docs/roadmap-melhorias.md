@@ -196,6 +196,7 @@ Fase 2 (Módulo A: uav_export.py SDF/URDF/.parm)[Risco: médio-baixo | Reusa uav
 ---
 
 ### Fase 7 — Auditor Automatizado de KiCad via S-Expression (Módulo E)
+- **Status:** **Concluída** (`skills/pcb-hardware-review/scripts/kicad_audit.py` + testes `check_kicad_audit()` `KA01–KA11` em `scripts/verify_plugin.py`).
 - **Objetivo e melhorias cobertas:** adicionar `kicad_audit.py` em Python *stdlib* puro para parsear arquivos reais `.kicad_sch` e `.kicad_pcb` (KiCad 6+) e auditar automaticamente: pull-ups I²C cumulativos, largura de trilha de potência/vias, desacoplamento `VDDA`/STM32, distância de `MountingHole` em carbono até nets `VBAT+`, e verificações de conectores/RF/CAN. Cobre integralmente o **Módulo E**.
 - **Embasamento técnico:**
   - `Modulo-E-Auditor-KiCad-SExpr.md`: gramática S-expr (`segment`, `via`, `footprint`, `pad`, `zone`, `symbol`, `global_label`), em mm e UTF-8.

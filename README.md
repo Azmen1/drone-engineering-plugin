@@ -35,7 +35,8 @@ Loaded progressively on demand:
   - `references/materials-and-mounts.md`: CFRP/Al/3D-print properties, standard stack/motor bolt patterns, heat-set insert dimensions, and CFRP edge rules.
 - `pcb-hardware-review`
   - `scripts/pcb_trace_calc.py`: IPC-2221/IPC-2152 plane-coupled trace width, stitching vias, HV clearance, I2C pull-up window with cumulative parallel check, battery ADC divider (`BATT_VOLT_MULT`/`BAT1_V_DIV` + power), and current-sense `shunt` calculator (`BATT_AMP_PERVLT`).
-  - `references/drone-bus-specs.md`: Pixhawk/Dronecode JST-GH pinouts, DroneCAN/SPI/I2C routing rules, and power-tree isolation best practices.
+  - `scripts/kicad_audit.py`: Pure-stdlib read-only KiCad 6/7/8/9 S-expression auditor (`.kicad_pcb` & `.kicad_sch`, iterative fail-closed parser, zero external deps) reusing `pcb_trace_calc.py` read-only for power traces/vias & copper-pour metrics, HV/CFRP mounting-hole clearance, cumulative I²C pull-ups (`TI-SLVA689A` + optional `DS-009`/`DS-010` 1.5 kΩ autopilot pull-up), STM32F4-scoped `AN4488` decoupling, RF/GNSS ESD (`PESD0402-140`) & domain-guarded IPC-2141 impedance (`50/90/100 Ω`), DroneCAN direct/split (`60+60 Ω`) termination, and JST-GH polarity checks.
+  - `references/drone-bus-specs.md`: Pixhawk/Dronecode JST-GH pinouts, DroneCAN/SPI/I2C routing rules, power-tree isolation best practices, and Phase 7 verified reference/override provenance.
 - `rf-link-budget`
   - `scripts/rf_link_calc.py`: Pure-stdlib ITU-R P.525 FSPL, EIRP, fade margin, exact max-range inversion (closed-form + dynamic bisection for atmospheric loss), optional thermal noise (`kTB` vs `NF`-adjusted SNR), 60% 1st Fresnel zone clearance, `k = 4/3` Earth radio horizon, ground-grazing check, advisory regional EIRP sub-band checks (`fcc`/`ce`/`anatel`), and onboard RF/GNSS coexistence audit (harmonics 1st–5th, IMD2, IMD3, near-field, OOB/in-band thresholds).
   - `references/rf-profiles-and-emi.md`: SI/dB equations, profile provenance (`verified_reference` vs `initial_estimate_verify_datasheet`), A2G multipath caveats (`arXiv:1707.04621`), regional ISM advisories, and GNSS *desense* checklist (`UBX-18010802`, `arXiv:2405.07611`).
@@ -103,6 +104,11 @@ python3 -B skills/flight-log-analysis/scripts/log_analyzer.py thresholds
 python3 -B skills/flight-log-analysis/scripts/log_analyzer.py analyze --log flight.ulg --cells-s 6 --chemistry lipo --json
 python3 -B skills/flight-log-analysis/scripts/log_analyzer.py analyze --log flight.bin --imu-instance 0 --json
 python3 -B skills/flight-log-analysis/scripts/log_analyzer.py example --csv-template | python3 -B skills/flight-log-analysis/scripts/log_analyzer.py analyze --csv - --json
+
+# Read-only KiCad 6/7/8/9 S-expression audit (.kicad_pcb & .kicad_sch — Phase 7)
+python3 -B skills/pcb-hardware-review/scripts/kicad_audit.py thresholds
+python3 -B skills/pcb-hardware-review/scripts/kicad_audit.py inspect --pcb board.kicad_pcb --sch board.kicad_sch --json
+python3 -B skills/pcb-hardware-review/scripts/kicad_audit.py audit --pcb board.kicad_pcb --sch board.kicad_sch --bus-standard ds009 --json
 ```
 
 ## Installation & Verification

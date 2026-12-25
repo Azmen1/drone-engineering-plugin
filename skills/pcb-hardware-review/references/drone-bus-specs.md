@@ -35,3 +35,15 @@ Quick engineering reference for Pixhawk/Dronecode interoperability and clean UAV
 - Size battery voltage dividers so `V_ADC_max <= 3.0 - 3.15 V` at `S * 4.25 V` (or `4.35 V` LiHV) with a `10-100 nF` filter cap and Schottky/Zener clamp to `3.3V` rail.
 - Always power IMUs and `VDDA` from a dedicated low-noise LDO (`PSRR >= 60 dB` at switching frequencies) fed from an intermediate `5V` buck rail—never directly from raw `VBAT` or the noisy `5V` servo/companion rail.
 - Never let a flight controller's `5V` USB diode backfeed servos/motors or high-power companion computers; isolate `5V_USB`, `5V_FC`, and `5V_SERVO/COMPANION`.
+
+## 3. Verified Reference Specifications & Automated Audit Provenance (`kicad_audit.py`)
+
+Automated static checks in [scripts/kicad_audit.py](../scripts/kicad_audit.py) run read-only over KiCad 6/7/8/9 S-expressions (`.kicad_sch`, `.kicad_pcb`), reusing [scripts/pcb_trace_calc.py](../scripts/pcb_trace_calc.py) without duplicating IPC-2221/IPC-2221B/TI-SLVA689 constants. They complement—and do **not** replace—full `kicad-cli` ERC/DRC.
+
+| Reference Document | Verified Parameter / Equation | Scope & Caveats |
+| --- | --- | --- |
+| **TI SLVA689A** | $R_{P(\min)}=(V_{DD}-V_{OL(\max)})/I_{OL}$, $R_{P(\max)}=t_r/(0.8473\,C_b)$; Fast-mode example (`3.3 V`, `0.4 V`, `3 mA`, `200 pF`): **966.67 Ω – 1770.33 Ω** | Multi-board UAV buses must evaluate cumulative parallel equivalent $R_{\text{eq}} = (\sum 1/R_k)^{-1}$ across all non-DNP pull-ups. |
+| **DS-009 / DS-010** | **1.5 kΩ** embedded I²C pull-up on autopilot/FMUM; controlled impedance targets: **50 Ω SE** (RF), **90 Ω diff** (USB), **100 Ω diff** (Ethernet); JST-GH Pin 1 `+5V` / last pin `GND` (non-DEBUG) | Pass `--bus-standard ds009\|ds010` or `--include-autopilot-i2c-pullup` to include the 1.5 kΩ internal pull-up. *Editorial caveat:* `DS-009` extracted text contains a `"0-50A"` typo on the `VOLTAGE` sense line; do not hardcode voltage scaling from it. |
+| **STM32-AN4488 Rev 7** | `100 nF` per `VDD` pin; **`100 nF + 1 µF`** on `VDDA`/`VREF+` (+ optional ferrite bead); `VCAP1/2` (`1.8–4.7 µF`) and `PA0` supply-tie guard | Pin/regulator checks (`VCAP1/2`, `PA0`) apply **only** to **STM32F4** (`--mcu stm32f4` or auto-detected). Do not apply to **STM32H7** (`DS-012`) or **i.MX RT1176** (`DS-020`), which have distinct power architectures; unverified graphical pinouts from `DS-012`/`DS-020` are intentionally not encoded. |
+| **u-blox ZED-F9P (`UBX-18010802` §8.9)** | Low-capacitance RF ESD protection (`PESD0402-140`, `0.25 pF`) and isolation from switching DC-DC/digital noise | High-capacitance TVS parts (e.g., `SMBJ`/`SMAJ`/`PESD2CAN`/`NUP2105`) on RF lines are flagged `FAIL`. |
+| **IPC-2221 / IPC-2221B Table 6-1** | Trace width & B1/B2/B4 spacing imported directly from `pcb_trace_calc.py` | IPC-2152 plane-coupled width factor, `via_amp_a=1.2 A`, CFRP mounting-hole margins (`1.5 mm`/`3.0 mm`), RF switching spacing (`3.0 mm`/`5.0 mm`), IPC-2141 first-order impedance (`±15%`, domain-guarded to `5.98h/(0.8w+t) > 1` and `0.1 <= w/h <= 2.0`), and diff-pair skews (`1.0`/`0.5`/`5.0 mm`) are labeled `initial_estimate` and overridable via CLI or `--config`. |

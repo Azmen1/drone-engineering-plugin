@@ -144,8 +144,8 @@ def check_components_and_links() -> None:
 
 def check_python_scripts() -> None:
     py_files = sorted([*(ROOT / "scripts").glob("*.py"), *(ROOT / "skills").glob("*/scripts/*.py")])
-    assert len(py_files) == 13, (
-        f"Expected 13 python files (1 verify + 1 safety_hook + 11 calculators/simulators/exporters/optimizers/analyzers/decoders), found {len(py_files)}"
+    assert len(py_files) == 14, (
+        f"Expected 14 python files (1 verify + 1 safety_hook + 12 calculators/simulators/exporters/optimizers/analyzers/decoders/auditors), found {len(py_files)}"
     )
     with tempfile.TemporaryDirectory() as tmpdir:
         for idx, pf in enumerate(py_files):
@@ -2670,6 +2670,641 @@ def check_flight_log_analysis() -> None:
             assert_bad_bin(bargs, hint, stdin_bytes=sbytes)
 
 
+def check_kicad_audit() -> None:
+    """Phase 7: pure-stdlib KiCad 6/7/8/9 S-expression auditor (KA01-KA11)."""
+    py = [sys.executable, "-B"]
+    ka_script = str(ROOT / "skills/pcb-hardware-review/scripts/kicad_audit.py")
+    pt_script = str(ROOT / "skills/pcb-hardware-review/scripts/pcb_trace_calc.py")
+    neg_zero_re = re.compile(r"(?<![0-9A-Za-z_])-0\.0+(?![0-9])")
+
+    def parse_strict(raw: str, label: str) -> Any:
+        assert not neg_zero_re.search(raw), f"{label}: found -0.0 in JSON output"
+
+        def _reject(tok: str) -> Any:
+            raise AssertionError(f"{label}: non-finite JSON token {tok}")
+
+        return json.loads(raw, parse_constant=_reject)
+
+    def run_ka(args: list[str], stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        return run_cmd([*py, ka_script, *args], stdin_text=stdin_text)
+
+    def run_json(args: list[str], label: str, stdin_text: str | None = None) -> dict[str, Any]:
+        proc = run_ka(args, stdin_text=stdin_text)
+        assert proc.returncode == 0, f"{label}: exit {proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        return parse_strict(proc.stdout, label)
+
+    def assert_bad(args: list[str], err_hint: str = "", stdin_text: str | None = None) -> None:
+        proc = run_ka(args, stdin_text=stdin_text)
+        assert proc.returncode == 2, f"Expected exit 2 for {args}, got {proc.returncode}\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+        assert "Error:" in proc.stderr, f"Missing 'Error:' in stderr for {args}: {proc.stderr!r}"
+        assert "Traceback" not in proc.stderr, f"Raw traceback leaked for {args}: {proc.stderr!r}"
+        if err_hint:
+            assert err_hint.lower() in proc.stderr.lower(), f"Expected {err_hint!r} in stderr for {args}: {proc.stderr!r}"
+
+    # KA01: thresholds & example JSON hygiene + provenance metadata
+    th = run_json(["thresholds", "--json"], "KA01_thresholds")
+    for k, spec in th.items():
+        for req in ("default", "unit", "formula", "provenance", "source", "override_key"):
+            assert req in spec, f"KA01: missing {req} in threshold {k}"
+        assert spec["provenance"] in ("verified_reference", "initial_estimate"), (k, spec["provenance"])
+    ex_cfg = run_json(["example"], "KA01_example")
+    assert "thresholds" in ex_cfg and "power_nets" in ex_cfg
+
+    # Synthetic KiCad S-expression builders (generated purely in TemporaryDirectory)
+    def lib_2pin(lib_id: str, pin1_xy: tuple[float, float] = (0.0, 3.81), pin2_xy: tuple[float, float] = (0.0, -3.81)) -> str:
+        return (
+            f'(symbol "{lib_id}" (symbol "{lib_id.split(":")[-1]}_1_1"\n'
+            f'  (pin passive line (at {pin1_xy[0]} {pin1_xy[1]} 270) (length 1.27) (name "1") (number "1"))\n'
+            f'  (pin passive line (at {pin2_xy[0]} {pin2_xy[1]} 90) (length 1.27) (name "2") (number "2"))))\n'
+        )
+
+    def lib_asym_2pin(lib_id: str) -> str:
+        return (
+            f'(symbol "{lib_id}" (symbol "{lib_id.split(":")[-1]}_1_1"\n'
+            f'  (pin passive line (at 2.54 5.08 0) (length 1.27) (name "1") (number "1"))\n'
+            f'  (pin passive line (at -2.54 -5.08 180) (length 1.27) (name "2") (number "2"))))\n'
+        )
+
+    def lib_mcu(lib_id: str, vdd_count: int = 2, include_vcap: bool = True, include_pa0: bool = True) -> str:
+        pins = []
+        num = 1
+        for i in range(vdd_count):
+            pins.append(f'(pin power_in line (at -10 {10 - i * 5} 0) (length 2.54) (name "VDD") (number "{num}"))')
+            num += 1
+        pins.append(f'(pin power_in line (at -10 -10 0) (length 2.54) (name "VDDA") (number "{num}"))')
+        num += 1
+        if include_vcap:
+            pins.append(f'(pin passive line (at 10 10 180) (length 2.54) (name "VCAP1") (number "{num}"))')
+            num += 1
+        if include_pa0:
+            pins.append(f'(pin bidirectional line (at 10 0 180) (length 2.54) (name "PA0") (number "{num}"))')
+            num += 1
+        return f'(symbol "{lib_id}" (symbol "{lib_id.split(":")[-1]}_1_1"\n  ' + "\n  ".join(pins) + "))\n"
+
+    def lib_conn(lib_id: str, npins: int) -> str:
+        pins = [
+            f'(pin passive line (at 0 {i * 2.54:.2f} 0) (length 2.54) (name "Pin_{i + 1}") (number "{i + 1}"))'
+            for i in range(npins)
+        ]
+        return f'(symbol "{lib_id}" (symbol "{lib_id.split(":")[-1]}_1_1"\n  ' + "\n  ".join(pins) + "))\n"
+
+    def sch_sym(
+        lib_id: str,
+        ref: str,
+        val: str,
+        x: float,
+        y: float,
+        rot: float = 0.0,
+        mirror: str | None = None,
+        dnp: bool = False,
+        extra_props: dict[str, str] | None = None,
+    ) -> str:
+        mir = f' (mirror {mirror})' if mirror else ""
+        dnp_s = " (dnp yes)" if dnp else ""
+        props = f'(property "Reference" "{ref}") (property "Value" "{val}")'
+        if extra_props:
+            for pk, pv in extra_props.items():
+                props += f' (property "{pk}" "{pv}")'
+        return f'(symbol (lib_id "{lib_id}") (at {x} {y} {rot}){mir}{dnp_s} {props})\n'
+
+    def sch_lbl(name: str, x: float, y: float, kind: str = "global_label") -> str:
+        return f'({kind} "{name}" (at {x} {y} 0))\n'
+
+    def make_sch(version: int, libs: str, body: str) -> str:
+        return f'(kicad_sch (version {version}) (generator "eeschema")\n(lib_symbols\n{libs})\n{body})\n'
+
+    def make_pcb(
+        version: int,
+        nets: list[tuple[int, str]],
+        body: str,
+        cu_mm: float = 0.035,
+        diel_mm: float | None = 0.20,
+        eps_r: float | None = 4.5,
+    ) -> str:
+        net_str = "\n".join(f'  (net {i} "{n}")' for i, n in nets)
+        stack_layers = f'      (layer "F.Cu" (type "copper") (thickness {cu_mm}))\n'
+        if diel_mm is not None and eps_r is not None:
+            stack_layers += f'      (layer "dielectric 1" (type "prepreg") (thickness {diel_mm}) (epsilon_r {eps_r}))\n'
+        stack_layers += f'      (layer "B.Cu" (type "copper") (thickness {cu_mm}))\n'
+        return (
+            f'(kicad_pcb (version {version}) (generator "pcbnew")\n'
+            f'  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+            f'  (setup (stackup\n{stack_layers}  ))\n'
+            f'{net_str}\n{body})\n'
+        )
+
+    def standard_libs(mcu_lib: str = "MCU:STM32F405", vdd_count: int = 2, include_vcap: bool = True) -> str:
+        return (
+            lib_2pin("Device:R")
+            + lib_2pin("Device:C")
+            + lib_2pin("Device:FerriteBead")
+            + lib_2pin("Device:D_ESD")
+            + lib_asym_2pin("Device:R_ASYM")
+            + lib_mcu(mcu_lib, vdd_count=vdd_count, include_vcap=include_vcap)
+            + lib_conn("Connector:JST_GH_4P", 4)
+        )
+
+    def build_nominal_sch(
+        mcu_val: str = "STM32F405RGT6",
+        mcu_lib: str = "MCU:STM32F405",
+        include_vcap: bool = True,
+        with_vcap_cap: bool = True,
+        with_ferrite: bool = True,
+        vdda_1uf_val: str = "1uF",
+        vdda_1uf_dnp: bool = False,
+        i2c_pullups: list[tuple[str, str, str, bool]] | None = None,
+        esd_val: str | None = "PESD0402-140",
+        can_terms: list[tuple[str, str, str, str, str]] | None = None,
+        jst_reversed: bool = False,
+    ) -> str:
+        # Place MCU at (100, 100):
+        # VDD1 (-10, 10) -> (90, 90); VDD2 (-10, 5) -> (90, 95); VDDA (-10, -10) -> (90, 110)
+        # VCAP1 (10, 10) -> (110, 90); PA0 (10, 0) -> (110, 100)
+        parts = [
+            sch_sym(mcu_lib, "U1", mcu_val, 100, 100),
+            sch_lbl("+3V3", 90, 90),
+            sch_lbl("+3V3", 90, 95),
+            sch_lbl("VDDA", 90, 110),
+        ]
+        if include_vcap:
+            parts.append(sch_lbl("VCAP1", 110, 90))
+            if with_vcap_cap:
+                parts.extend([
+                    sch_sym("Device:C", "C_VCAP1", "2u2", 130, 90),
+                    sch_lbl("VCAP1", 130, 86.19),
+                    sch_lbl("GND", 130, 93.81),
+                ])
+        parts.append(sch_lbl("SIG_PA0", 110, 100))
+
+        # Decoupling caps: include "100 nF" (space before nF) to verify regex does NOT flag as DNP!
+        parts.extend([
+            sch_sym("Device:C", "C1", "100 nF", 20, 20),
+            sch_lbl("+3V3", 20, 16.19),
+            sch_lbl("GND", 20, 23.81),
+            sch_sym("Device:C", "C2", "100nF", 30, 20),
+            sch_lbl("+3V3", 30, 16.19),
+            sch_lbl("GND", 30, 23.81),
+            sch_sym("Device:C", "C_BULK", "10uF", 40, 20),
+            sch_lbl("+3V3", 40, 16.19),
+            sch_lbl("GND", 40, 23.81),
+            sch_sym("Device:C", "C_VDDA1", "100 nF", 50, 20),
+            sch_lbl("VDDA", 50, 16.19),
+            sch_lbl("GND", 50, 23.81),
+            sch_sym("Device:C", "C_VDDA2", vdda_1uf_val, 60, 20, dnp=vdda_1uf_dnp),
+            sch_lbl("VDDA", 60, 16.19),
+            sch_lbl("GND", 60, 23.81),
+        ])
+        if with_ferrite:
+            # Rotated 90 deg ferrite bead: pin1 (-3.81, 0), pin2 (+3.81, 0)
+            parts.extend([
+                sch_sym("Device:FerriteBead", "FB1", "600R@100MHz", 75, 20, rot=90),
+                sch_lbl("+3V3", 71.19, 20),
+                sch_lbl("VDDA", 78.81, 20),
+            ])
+
+        # I2C pull-ups: default single 1.5k on SCL and SDA (within [966.67, 1770.33] ohm @ 200 pF)
+        # Include an asymmetric 2-pin symbol rotated 90 deg + (mirror x) to test exact transform order!
+        if i2c_pullups is None:
+            parts.extend([
+                sch_sym("Device:R_ASYM", "R_I2C_SCL", "1k5", 20, 60, rot=90, mirror="x"),
+                # pin1 (2.54, 5.08) -> rot90 (-5.08, 2.54) -> Y-down (-5.08, -2.54) -> mirror x (-5.08, +2.54) -> (14.92, 62.54)
+                # pin2 (-2.54, -5.08) -> rot90 (5.08, -2.54) -> Y-down (5.08, +2.54) -> mirror x (5.08, -2.54) -> (25.08, 57.46)
+                sch_lbl("+3V3", 14.92, 62.54),
+                sch_lbl("I2C1_SCL", 25.08, 57.46),
+                sch_sym("Device:R_ASYM", "R_I2C_SDA", "1.5k", 40, 60, rot=0, mirror="y"),
+                # pin1 (2.54, 5.08) -> Y-down (2.54, -5.08) -> mirror y (-2.54, -5.08) -> (37.46, 54.92)
+                # pin2 (-2.54, -5.08) -> Y-down (-2.54, 5.08) -> mirror y (+2.54, +5.08) -> (42.54, 65.08)
+                sch_lbl("+3V3", 37.46, 54.92),
+                sch_lbl("I2C1_SDA", 42.54, 65.08),
+            ])
+        else:
+            for idx, (net, val, rail, is_dnp) in enumerate(i2c_pullups):
+                px = 20 + idx * 12
+                parts.extend([
+                    sch_sym("Device:R", f"R_I2C_{idx}", val, px, 60, dnp=is_dnp),
+                    sch_lbl(rail, px, 56.19),
+                    sch_lbl(net, px, 63.81),
+                ])
+
+        # RF / GNSS net + ESD
+        parts.extend([
+            sch_sym("Device:R", "R_RF_TIE", "0R", 20, 120),
+            sch_lbl("GNSS_RF", 20, 116.19),
+            sch_lbl("GNSS_RF", 20, 123.81),
+        ])
+        if esd_val is not None:
+            parts.extend([
+                sch_sym("Device:D_ESD", "D1", esd_val, 32, 120),
+                sch_lbl("GNSS_RF", 32, 116.19),
+                sch_lbl("GND", 32, 123.81),
+            ])
+
+        # DroneCAN termination(s)
+        if can_terms is None:
+            parts.extend([
+                sch_sym("Device:R", "R_CAN1", "120R", 60, 120),
+                sch_lbl("CAN1_H", 60, 116.19),
+                sch_lbl("CAN1_L", 60, 123.81),
+            ])
+        else:
+            for idx, (ref, val, n1, n2, extra) in enumerate(can_terms):
+                px = 60 + idx * 12
+                sym_lib = "Device:C" if ref.startswith("C") else "Device:R"
+                parts.extend([
+                    sch_sym(sym_lib, ref, val, px, 120, dnp=(extra == "dnp")),
+                    sch_lbl(n1, px, 116.19),
+                    sch_lbl(n2, px, 123.81),
+                ])
+
+        # JST-GH 4P I2C connector (Pin 1 = +5V, Pin 4 = GND unless reversed)
+        p1 = "GND" if jst_reversed else "+5V"
+        p4 = "+5V" if jst_reversed else "GND"
+        parts.extend([
+            sch_sym("Connector:JST_GH_4P", "J1", "JST_GH_4P_I2C", 150, 120, extra_props={"Footprint": "Connector_JST:JST_GH_BM04B-GHS-TBT"}),
+            sch_lbl(p1, 150, 120.00),
+            sch_lbl("I2C1_SCL", 150, 117.46),
+            sch_lbl("I2C1_SDA", 150, 114.92),
+            sch_lbl(p4, 150, 112.38),
+        ])
+
+        return make_sch(20231120, standard_libs(mcu_lib=mcu_lib, include_vcap=include_vcap), "".join(parts))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+
+        def write_txt(name: str, content: str) -> str:
+            p = td / name
+            p.write_text(content, encoding="utf-8")
+            return str(p)
+
+        # Compute exact reference width for 5 A, 2 oz, dT=20 C via pcb_trace_calc.py (used in KA03)
+        ref_5a = json.loads(run_cmd([*py, pt_script, "trace", "--current-a", "5", "--temp-rise-c", "20", "--copper-oz", "2", "--v-max", "25.5", "--json"]).stdout)
+        nom_vbat_w = max(float(ref_5a["min_width_mm"]) + 0.5, 2.0)
+
+        nom_nets = [(0, ""), (1, "VBAT"), (2, "GND"), (3, "GNSS_RF"), (4, "BUCK_SW"), (5, "CAN1_H"), (6, "CAN1_L")]
+        nom_vias = "\n".join(
+            f'  (via (at {10 + i * 2} 10) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1))'
+            for i in range(ref_5a["min_stitching_vias"])
+        )
+        nom_pcb_body = (
+            f'  (segment (start 0 10) (end 20 10) (width {nom_vbat_w:.3f}) (layer "F.Cu") (net 1))\n'
+            f'  (zone (net 1) (net_name "VBAT") (layers "F.Cu" "B.Cu") (polygon (pts (xy 0 5) (xy 20 5) (xy 20 15) (xy 0 15))) (filled_polygon (pts (xy 0 5) (xy 20 5) (xy 20 15) (xy 0 15))))\n'
+            f'{nom_vias}\n'
+            f'  (segment (start 0 30) (end 20 30) (width 0.32) (layer "F.Cu") (net 3))\n'
+            f'  (segment (start 0 40) (end 20 40) (width 0.30) (layer "F.Cu") (net 4))\n'
+            f'  (segment (start 0 50) (end 20 50) (width 0.25) (layer "F.Cu") (net 5))\n'
+            f'  (segment (start 0 50.6) (end 20 50.6) (width 0.25) (layer "F.Cu") (net 6))\n'
+            f'  (footprint "MountingHole:MountingHole_3.2mm_M3" (at 80 80 0) (property "Reference" "H1") (property "Value" "M3") (pad "1" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu")))\n'
+        )
+        nom_pcb = write_txt("nom.kicad_pcb", make_pcb(20240108, nom_nets, nom_pcb_body, cu_mm=0.070, diel_mm=0.20, eps_r=4.5))
+        nom_sch = write_txt("nom.kicad_sch", build_nominal_sch())
+
+        # KA02: inspect (KiCad 8/9, 0.070 mm -> 2.0 oz, stm32f4)
+        ins = run_json(["inspect", "--pcb", nom_pcb, "--sch", nom_sch, "--json"], "KA02_inspect")
+        assert ins["pcb"]["version"] == 20240108
+        assert abs(ins["pcb"]["copper_oz_detected"] - 2.0) < 1e-6
+        assert ins["pcb"]["zone_count"] == 1 and ins["pcb"]["filled_polygon_count"] == 1
+        assert ins["pcb"]["mounting_hole_count"] == 1
+        assert ins["sch"]["version"] == 20231120
+        assert ins["sch"]["mcu_detected"] == "stm32f4"
+
+        # KA03: Nominal PASS (rotated + mirrored symbols + "100 nF" NOT DNP)
+        # Note: cu_mm=0.070 gives Z0 on h=0.20, w=0.32 -> check with exact w for 50 ohm at 2 oz:
+        # 5.98*0.20/(0.8*0.29+0.070)=3.96 -> 87/sqrt(5.91)*ln(3.96)=49.3 ohm
+        nom_pcb_50 = write_txt("nom50.kicad_pcb", make_pcb(20240108, nom_nets, nom_pcb_body.replace("(width 0.32)", "(width 0.29)"), cu_mm=0.070, diel_mm=0.20, eps_r=4.5))
+        ka3 = run_json(
+            ["audit", "--pcb", nom_pcb_50, "--sch", nom_sch, "--vbat-current-a", "5", "--temp-rise-c", "20", "--json"],
+            "KA03_nominal",
+        )
+        assert ka3["verdict"] == "PASS", ka3["findings"]
+        assert ka3["summary"]["fail_count"] == 0 and ka3["summary"]["caution_count"] == 0
+        for cstatus in ka3["summary"]["by_category"].values():
+            assert cstatus == "PASS", ka3["summary"]["by_category"]
+        # Confirm zone/filled_polygon recorded in power_traces_vias metrics
+        vb_m = ka3["categories"]["power_traces_vias"]["metrics"]["by_net"]["VBAT"]
+        assert vb_m["uses_copper_pour"] is True
+        assert vb_m["zone_count"] == 1 and vb_m["filled_polygon_count"] == 1
+        assert vb_m["routing_style"] == "pour_and_traces"
+
+        # KA04: I2C cumulative pull-ups, DNP, and equivalence with pcb_trace_calc.py
+        ref_i2c = json.loads(run_cmd([*py, pt_script, "i2c", "--vdd", "3.3", "--bus-cap-pf", "200", "--mode", "fast", "--existing-pullups-ohm", "1500,1500", "--json"]).stdout)
+        assert ref_i2c["existing_parallel_ohm"] == 750.0 and ref_i2c["existing_in_window"] is False
+        sch_i2c_dup = write_txt(
+            "i2c_dup.kicad_sch",
+            build_nominal_sch(i2c_pullups=[
+                ("I2C1_SCL", "1.5k", "+3V3", False),
+                ("I2C1_SCL", "1.5k", "+3V3", False),
+                ("I2C1_SDA", "1.5k", "+3V3", False),
+                ("I2C1_SDA", "1.5k", "+3V3", False),
+            ]),
+        )
+        ka4a = run_json(["audit", "--sch", sch_i2c_dup, "--json"], "KA04a")
+        f4a = [f for f in ka4a["findings"] if f["rule_id"] == "I2C_PULLUP_BELOW_RP_MIN"]
+        assert len(f4a) == 2 and abs(f4a[0]["measured"] - 750.0) < 1e-6 and abs(f4a[0]["limit"] - 966.6667) < 0.01
+
+        sch_i2c_ap = write_txt(
+            "i2c_ap.kicad_sch",
+            build_nominal_sch(i2c_pullups=[
+                ("I2C1_SCL", "1.5k", "+3V3", False),
+                ("I2C1_SDA", "1.5k", "+3V3", False),
+            ]),
+        )
+        ka4b = run_json(["audit", "--sch", sch_i2c_ap, "--bus-standard", "ds009", "--json"], "KA04b")
+        assert any(f["rule_id"] == "I2C_PULLUP_BELOW_RP_MIN" for f in ka4b["findings"])
+
+        sch_i2c_high = write_txt(
+            "i2c_high.kicad_sch",
+            build_nominal_sch(i2c_pullups=[
+                ("I2C1_SCL", "10k", "+3V3", False),
+                ("I2C1_SDA", "10k", "+3V3", False),
+            ]),
+        )
+        ka4c = run_json(["audit", "--sch", sch_i2c_high, "--json"], "KA04c")
+        assert any(f["rule_id"] == "I2C_PULLUP_ABOVE_RP_MAX" for f in ka4c["findings"])
+
+        sch_i2c_5v = write_txt(
+            "i2c_5v.kicad_sch",
+            build_nominal_sch(i2c_pullups=[
+                ("I2C1_SCL", "1.5k", "+5V", False),
+                ("I2C1_SDA", "1.5k", "+3V3", False),
+            ]),
+        )
+        ka4d = run_json(["audit", "--sch", sch_i2c_5v, "--json"], "KA04d")
+        assert any(f["rule_id"] == "I2C_PULLUP_VOLTAGE_DOMAIN_MISMATCH" for f in ka4d["findings"])
+
+        sch_i2c_dnp = write_txt(
+            "i2c_dnp.kicad_sch",
+            build_nominal_sch(i2c_pullups=[
+                ("I2C1_SCL", "1.5k", "+3V3", False),
+                ("I2C1_SCL", "1.5k", "+3V3", True),
+                ("I2C1_SDA", "1.5k", "+3V3", False),
+                ("I2C1_SDA", "1.5k DNP", "+3V3", False),
+            ]),
+        )
+        ka4e = run_json(["audit", "--sch", sch_i2c_dnp, "--json"], "KA04e")
+        assert ka4e["categories"]["i2c_pullups"]["status"] == "PASS"
+        assert len(ka4e["categories"]["i2c_pullups"]["metrics"]["dnp_ignored_references"]) == 2
+
+        # KA05: AN4488 decoupling & STM32F4 scoping (Locked Decision #5)
+        sch_no_1uf = write_txt("no1uf.kicad_sch", build_nominal_sch(vdda_1uf_val="10pF"))
+        ka5a = run_json(["audit", "--sch", sch_no_1uf, "--json"], "KA05a")
+        assert any(f["rule_id"] == "MCU_VDDA_MISSING_DECOUPLING" for f in ka5a["findings"])
+
+        sch_dnp_1uf = write_txt("dnp1uf.kicad_sch", build_nominal_sch(vdda_1uf_val="1uF", vdda_1uf_dnp=True))
+        ka5dnp = run_json(["audit", "--sch", sch_dnp_1uf, "--json"], "KA05_dnp")
+        assert any(f["rule_id"] == "MCU_VDDA_MISSING_DECOUPLING" for f in ka5dnp["findings"])
+
+        sch_no_fb = write_txt("nofb.kicad_sch", build_nominal_sch(with_ferrite=False))
+        ka5b = run_json(["audit", "--sch", sch_no_fb, "--json"], "KA05b")
+        assert any(f["rule_id"] == "MCU_VDDA_NO_FERRITE_BEAD" and f["severity"] == "CAUTION" for f in ka5b["findings"])
+
+        sch_f4_novcap = write_txt("f4_novcap.kicad_sch", build_nominal_sch(include_vcap=False))
+        ka5c = run_json(["audit", "--sch", sch_f4_novcap, "--json"], "KA05c")
+        # Rebuild F4 with VCAP pin declared but no cap attached
+        f4_vcap_unconnected = build_nominal_sch(include_vcap=True, with_vcap_cap=False)
+        ka5c2 = run_json(["audit", "--sch", write_txt("f4_uv.kicad_sch", f4_vcap_unconnected), "--json"], "KA05c2")
+        assert any(f["rule_id"] == "STM32F4_VCAP_MISSING_CAP" for f in ka5c2["findings"])
+
+        h7_uv = build_nominal_sch(mcu_val="STM32H743IIT6", mcu_lib="MCU:STM32H743", include_vcap=True, with_vcap_cap=False)
+        ka5h7 = run_json(["audit", "--sch", write_txt("h7.kicad_sch", h7_uv), "--json"], "KA05_h7")
+        assert not any(f["rule_id"] == "STM32F4_VCAP_MISSING_CAP" for f in ka5h7["findings"])
+
+        rt_uv = build_nominal_sch(mcu_val="MIMXRT1176", mcu_lib="MCU:MIMXRT1176", include_vcap=True, with_vcap_cap=False)
+        ka5rt = run_json(["audit", "--sch", write_txt("rt.kicad_sch", rt_uv), "--json"], "KA05_rt")
+        assert not any(f["rule_id"] == "STM32F4_VCAP_MISSING_CAP" for f in ka5rt["findings"])
+        # Force STM32F4 override
+        ka5ovr = run_json(["audit", "--sch", write_txt("rt2.kicad_sch", rt_uv), "--mcu", "stm32f4", "--json"], "KA05_ovr")
+        assert any(f["rule_id"] == "STM32F4_VCAP_MISSING_CAP" for f in ka5ovr["findings"])
+        assert ka5c["categories"]["mcu_decoupling_an4488"]["status"] == "PASS"
+
+        # KA06: Power traces/vias + exact equivalence with pcb_trace_calc.py
+        ref_30 = json.loads(run_cmd([*py, pt_script, "trace", "--current-a", "30", "--temp-rise-c", "10", "--copper-oz", "1", "--json"]).stdout)
+        mid_w = 0.5 * (float(ref_30["ipc2152_plane_width_mm"]) + float(ref_30["min_width_mm"]))
+        pcb_pwr = write_txt(
+            "pwr.kicad_pcb",
+            make_pcb(
+                20240108,
+                [(0, ""), (1, "VBAT")],
+                f'  (segment (start 0 10) (end 10 10) (width 0.5) (layer "F.Cu") (net 1))\n'
+                f'  (segment (start 10 10) (end 20 10) (width {mid_w:.3f}) (layer "F.Cu") (net 1))\n'
+                f'  (segment (start 0 20) (end 10 20) (width 0.5) (layer "B.Cu") (net 1))\n'
+                f'  (via (at 5 10) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1))\n'
+                f'  (via (at 8 10) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1))\n',
+                cu_mm=0.035,
+            ),
+        )
+        ka6 = run_json(["audit", "--pcb", pcb_pwr, "--json"], "KA06")
+        assert any(f["rule_id"] == "PWR_TRACE_UNDER_IPC2152" and f["location_mm"] == {"x": 5.0, "y": 10.0} for f in ka6["findings"])
+        assert any(f["rule_id"] == "PWR_TRACE_BETWEEN_IPC2152_AND_IPC2221" for f in ka6["findings"])
+        assert any(f["rule_id"] == "PWR_INSUFFICIENT_STITCHING_VIAS" for f in ka6["findings"])
+        m6 = ka6["categories"]["power_traces_vias"]["metrics"]["by_net"]["VBAT"]
+        assert abs(m6["ipc2221_external_width_mm"] - ref_30["min_width_mm"]) < 1e-9
+        assert abs(m6["ipc2152_external_width_mm"] - ref_30["ipc2152_plane_width_mm"]) < 1e-9
+        assert m6["min_stitching_vias"] == ref_30["min_stitching_vias"]
+        assert m6["routing_style"] == "discrete_traces_only"
+
+        # KA07: HV clearance (all 3 levels at 60 V) + rotated footprint pad near MountingHole
+        pcb_hv_015 = write_txt(
+            "hv015.kicad_pcb",
+            make_pcb(
+                20240108,
+                [(0, ""), (1, "VBAT"), (2, "GND")],
+                '  (segment (start 0 10) (end 20 10) (width 1.0) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 0 11.15) (end 20 11.15) (width 1.0) (layer "F.Cu") (net 2))\n',
+            ),
+        )
+        pcb_hv_020 = write_txt(
+            "hv020.kicad_pcb",
+            make_pcb(
+                20240108,
+                [(0, ""), (1, "VBAT"), (2, "GND")],
+                '  (segment (start 0 10) (end 20 10) (width 1.0) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 0 11.20) (end 20 11.20) (width 1.0) (layer "F.Cu") (net 2))\n',
+            ),
+        )
+        ka7_unc = run_json(["audit", "--pcb", pcb_hv_015, "--vbat-current-a", "0.5", "--vbat-max-v", "60", "--json"], "KA07_unc")
+        assert any(f["rule_id"] == "HV_CLEARANCE_VIOLATION" for f in ka7_unc["findings"])
+        ka7_coat_caut = run_json(["audit", "--pcb", pcb_hv_015, "--vbat-current-a", "0.5", "--vbat-max-v", "60", "--coated", "--json"], "KA07_coat_caut")
+        assert any(f["rule_id"] == "HV_CLEARANCE_TIGHT_MARGIN" and f["severity"] == "CAUTION" for f in ka7_coat_caut["findings"])
+        assert not any(f["rule_id"] == "HV_CLEARANCE_VIOLATION" for f in ka7_coat_caut["findings"])
+        ka7_coat_pass = run_json(["audit", "--pcb", pcb_hv_020, "--vbat-current-a", "0.5", "--vbat-max-v", "60", "--coated", "--json"], "KA07_coat_pass")
+        assert ka7_coat_pass["categories"]["hv_clearance_mounting"]["status"] == "PASS", ka7_coat_pass["findings"]
+
+        # Rotated footprint (frot=90) with board-absolute pad angle (prot=0) -> exact 0.80 mm edge gap
+        pcb_mh = write_txt(
+            "mh.kicad_pcb",
+            make_pcb(
+                20240108,
+                [(0, ""), (1, "VBAT")],
+                '  (footprint "MountingHole:MountingHole_3.2mm_M3" (at 50 50 0) (property "Reference" "H1") (property "Value" "M3")\n'
+                '    (pad "1" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu")))\n'
+                '  (footprint "Power:Pad" (at 50 50 90) (property "Reference" "J_BAT") (property "Value" "VBAT_PAD")\n'
+                '    (pad "1" smd rect (at 0 3.0 0) (size 1.2 0.6) (layers "F.Cu") (net 1)))\n',
+            ),
+        )
+        ka7_mh = run_json(["audit", "--pcb", pcb_mh, "--vbat-current-a", "0.5", "--json"], "KA07_mh")
+        f_mh = [f for f in ka7_mh["findings"] if f["rule_id"] == "CARBON_MOUNTING_HOLE_VBAT_CLEARANCE"]
+        assert len(f_mh) == 1 and abs(f_mh[0]["measured"] - 0.8) < 1e-6, f_mh
+        ka7_nocfrp = run_json(["audit", "--pcb", pcb_mh, "--vbat-current-a", "0.5", "--no-carbon-frame", "--json"], "KA07_nocfrp")
+        assert not any(f["rule_id"] == "CARBON_MOUNTING_HOLE_VBAT_CLEARANCE" for f in ka7_nocfrp["findings"])
+
+        # KA08: RF/GNSS ESD, noise separation, IPC-2141 impedance & out-of-domain guard
+        ka8_no_esd = run_json(["audit", "--sch", write_txt("rf_noesd.kicad_sch", build_nominal_sch(esd_val=None)), "--json"], "KA08_noesd")
+        assert any(f["rule_id"] == "RF_GNSS_MISSING_ESD_PROTECTION" for f in ka8_no_esd["findings"])
+        ka8_bad_tvs = run_json(["audit", "--sch", write_txt("rf_tvs.kicad_sch", build_nominal_sch(esd_val="SMBJ28A")), "--json"], "KA08_tvs")
+        assert any(f["rule_id"] == "RF_GNSS_HIGH_CAP_ESD_PART" for f in ka8_bad_tvs["findings"])
+
+        pcb_rf = write_txt(
+            "rf.kicad_pcb",
+            make_pcb(
+                20240108,
+                [(0, ""), (1, "GNSS_RF"), (2, "BUCK_SW")],
+                '  (segment (start 0 10) (end 20 10) (width 0.10) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 0 11.2) (end 20 11.2) (width 0.30) (layer "F.Cu") (net 2))\n',
+                cu_mm=0.035,
+                diel_mm=0.5,
+                eps_r=4.5,
+            ),
+        )
+        ka8_pcb = run_json(["audit", "--pcb", pcb_rf, "--json"], "KA08_pcb")
+        assert any(f["rule_id"] == "RF_TOO_CLOSE_TO_SWITCHING_NOISE" for f in ka8_pcb["findings"])
+        assert any(f["rule_id"] == "IMPEDANCE_OUT_OF_TOLERANCE" for f in ka8_pcb["findings"])
+
+        pcb_rf_ood = write_txt(
+            "rf_ood.kicad_pcb",
+            make_pcb(
+                20240108,
+                [(0, ""), (1, "GNSS_RF")],
+                '  (segment (start 0 10) (end 20 10) (width 2.0) (layer "F.Cu") (net 1))\n',
+                cu_mm=0.035,
+                diel_mm=0.2,
+                eps_r=4.5,
+            ),
+        )
+        ka8_ood = run_json(["audit", "--pcb", pcb_rf_ood, "--json"], "KA08_ood")
+        assert any(f["rule_id"] == "IMPEDANCE_OUT_OF_MODEL_DOMAIN" for f in ka8_ood["findings"])
+        assert ka8_ood["categories"]["rf_gnss_esd_impedance"]["metrics"]["impedance"]["GNSS_RF"]["out_of_validity_domain"] is True
+
+        # KA09: DroneCAN direct / split / combined double termination & JST-GH polarity
+        sch_can_split = write_txt(
+            "can_split.kicad_sch",
+            build_nominal_sch(can_terms=[
+                ("R_CS1", "60R", "CAN1_H", "CAN1_MID", ""),
+                ("R_CS2", "60R", "CAN1_MID", "CAN1_L", ""),
+                ("C_CS", "4.7nF", "CAN1_MID", "GND", ""),
+            ]),
+        )
+        ka9_sp = run_json(["audit", "--sch", sch_can_split, "--json"], "KA09_split")
+        assert ka9_sp["categories"]["can_connectors_buses"]["status"] == "PASS"
+        assert ka9_sp["categories"]["can_connectors_buses"]["metrics"]["can_buses"]["CAN1"]["termination_count"] == 1
+
+        sch_can_combo = write_txt(
+            "can_combo.kicad_sch",
+            build_nominal_sch(can_terms=[
+                ("R_CD", "120R", "CAN1_H", "CAN1_L", ""),
+                ("R_CS1", "60R", "CAN1_H", "CAN1_MID", ""),
+                ("R_CS2", "60R", "CAN1_MID", "CAN1_L", ""),
+                ("C_CS", "4.7nF", "CAN1_MID", "GND", ""),
+            ]),
+        )
+        ka9_cb = run_json(["audit", "--sch", sch_can_combo, "--json"], "KA09_combo")
+        f9_cb = [f for f in ka9_cb["findings"] if f["rule_id"] == "CAN_DOUBLE_TERMINATION"]
+        assert len(f9_cb) == 1 and abs(f9_cb[0]["measured"] - 60.0) < 1e-6
+
+        sch_can_dbl = write_txt(
+            "can_dbl.kicad_sch",
+            build_nominal_sch(can_terms=[
+                ("R_C1", "120R", "CAN1_H", "CAN1_L", ""),
+                ("R_C2", "120R", "CAN1_H", "CAN1_L", ""),
+            ]),
+        )
+        ka9_db = run_json(["audit", "--sch", sch_can_dbl, "--json"], "KA09_dbl")
+        assert any(f["rule_id"] == "CAN_DOUBLE_TERMINATION" for f in ka9_db["findings"])
+
+        sch_jst_bad = write_txt("jst_bad.kicad_sch", build_nominal_sch(jst_reversed=True))
+        ka9_jst = run_json(["audit", "--sch", sch_jst_bad, "--json"], "KA09_jst")
+        assert any(f["rule_id"] == "JST_GH_PIN1_POLARITY_SWAP" for f in ka9_jst["findings"])
+
+        # KA10: KiCad 6 fp_text, European R/C values (10m vs 1M), --config overrides, stdin, text report hygiene
+        k6_pcb = write_txt(
+            "k6.kicad_pcb",
+            make_pcb(
+                20211014,
+                [(0, ""), (1, "VBAT")],
+                '  (footprint "MountingHole:MountingHole_3.2mm_M3" (at 50 50 0)\n'
+                '    (fp_text reference "H1") (fp_text value "M3")\n'
+                '    (pad "1" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu")))\n',
+            ),
+        )
+        cfg_file = write_txt("ovr.json", json.dumps({"thresholds": {"vbat_current_a": 12.0}}))
+        ka10_cfg = run_json(["audit", "--pcb", k6_pcb, "--config", cfg_file, "--json"], "KA10_cfg")
+        assert ka10_cfg["thresholds_used"]["vbat_current_a"]["overridden"] is True
+        assert ka10_cfg["inputs"]["pcb_version"] == 20211014
+        ka10_stdin = run_json(["audit", "--pcb", "-", "--json"], "KA10_stdin", stdin_text=Path(k6_pcb).read_text(encoding="utf-8"))
+        assert ka10_stdin["inputs"]["pcb_version"] == 20211014
+        txt_proc = run_ka(["audit", "--pcb", nom_pcb_50, "--sch", nom_sch, "--vbat-current-a", "5", "--temp-rise-c", "20"])
+        assert txt_proc.returncode == 0
+        assert "None" not in txt_proc.stdout and not neg_zero_re.search(txt_proc.stdout)
+        assert not re.search(r"\b(?:nan|inf|infinity)\b", txt_proc.stdout, flags=re.IGNORECASE)
+
+        # Positive stress test: escaped quotes & multiline strings in S-expr
+        esc_pcb = write_txt(
+            "esc.kicad_pcb",
+            make_pcb(
+                20240108,
+                [(0, ""), (1, "GND")],
+                '  (footprint "Test:FP" (at 10 10 0) (property "Reference" "R\\"1\\nline2\\\\end") (property "Value" "10m"))\n',
+            ),
+        )
+        ka10_esc = run_json(["inspect", "--pcb", esc_pcb, "--json"], "KA10_esc")
+        assert ka10_esc["pcb"]["footprint_count"] == 1
+
+        # Case-sensitive R parser check (10m = 0.01 ohm vs 1M = 1e6 ohm) via module import
+        sys.path.insert(0, str(ROOT / "skills/pcb-hardware-review/scripts"))
+        import kicad_audit as ka_mod  # noqa: E402
+        assert abs(ka_mod.parse_resistance_ohm("10m") - 0.01) < 1e-12
+        assert abs(ka_mod.parse_resistance_ohm("1M") - 1e6) < 1e-6
+        assert abs(ka_mod.parse_resistance_ohm("4k7") - 4700.0) < 1e-9
+        assert abs(ka_mod.parse_resistance_ohm("0R01") - 0.01) < 1e-12
+        assert abs(ka_mod.parse_capacitance_f("2u2") - 2.2e-6) < 1e-12
+        assert abs(ka_mod.parse_capacitance_f("100 nF") - 100e-9) < 1e-15
+        assert ka_mod._is_value_dnp("100 nF") is False
+        assert ka_mod._is_value_dnp("100nF") is False
+        assert ka_mod._is_value_dnp("10k NF") is True
+
+        # KA11: Fail-closed rejection matrix
+        deep_sexpr = "(" * 500 + "a" + ")" * 500
+        bad_cases: list[tuple[list[str], str, str | None]] = [
+            (["audit", "--pcb", write_txt("b_open.kicad_pcb", "(kicad_pcb (version 20240108)")], "Unclosed", None),
+            (["audit", "--pcb", write_txt("b_extra.kicad_pcb", "(kicad_pcb (version 20240108)))")], "Unmatched", None),
+            (["audit", "--pcb", write_txt("b_str.kicad_pcb", '(kicad_pcb (version 20240108) (note "unterminated))')], "Unterminated", None),
+            (["audit", "--pcb", write_txt("b_trail.kicad_pcb", "(kicad_pcb (version 20240108)) (extra)")], "trailing", None),
+            (["audit", "--pcb", write_txt("b_empty.kicad_pcb", "   \n  ")], "Empty", None),
+            (["audit", "--pcb", write_txt("b_depth.kicad_pcb", deep_sexpr), "--max-depth", "4"], "depth", None),
+            (["audit", "--pcb", write_txt("b_deep500.kicad_pcb", deep_sexpr)], "depth", None),
+            (["audit", "--pcb", nom_pcb, "--max-file-mb", "0.0001"], "max-file-mb", None),
+            (["audit", "--pcb", str(td / "b_nul.kicad_pcb")], "NUL", None),
+            (["audit", "--pcb", str(td / "b_utf8.kicad_pcb")], "UTF-8", None),
+            (["audit", "--pcb", nom_sch], "kicad_pcb", None),
+            (["audit", "--pcb", write_txt("b_old.kicad_pcb", "(kicad_pcb (version 20200101))")], "legacy", None),
+            (["audit", "--sch", write_txt("b_old.kicad_sch", "(kicad_sch (version 20200101))")], "legacy", None),
+            (["audit", "--pcb", "-", "--sch", "-"], "simultaneously", ""),
+            (["audit", "--pcb", write_txt("b_nan.kicad_pcb", '(kicad_pcb (version 20240108) (segment (start nan 0) (end 1 0) (width 1) (layer "F.Cu") (net 0)))')], "Non-finite", None),
+            (["audit", "--pcb", nom_pcb, "--max-depth", "1"], "max-depth", None),
+            (["audit", "--pcb", nom_pcb, "--max-file-mb", "0"], "max-file-mb", None),
+            (["audit", "--pcb", nom_pcb, "--copper-oz", "0"], "copper-oz", None),
+            (["audit", "--pcb", nom_pcb, "--temp-rise-c", "0"], "temp-rise-c", None),
+            (["audit", "--pcb", nom_pcb, "--vbat-current-a", "nan"], "finite", None),
+            (["audit", "--pcb", nom_pcb, "--config", write_txt("b_cfg.json", "{bad")], "Invalid JSON", None),
+            (["audit", "--pcb", nom_pcb, "--config", write_txt("b_cfgk.json", '{"unknown_key": 1}')], "Unknown config key", None),
+            (["audit"], "at least one", None),
+        ]
+        (td / "b_nul.kicad_pcb").write_bytes(b"(kicad_pcb\x00(version 20240108))")
+        (td / "b_utf8.kicad_pcb").write_bytes(b"\xff\xfe(kicad_pcb)")
+        for bargs, hint, stxt in bad_cases:
+            assert_bad(bargs, hint, stdin_text=stxt)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Automated verification suite for drone-engineering plugin.")
     parser.add_argument("--skip-cli", action="store_true", help="Skip agy CLI strict validator (for CI runners without agy).")
@@ -2689,6 +3324,7 @@ def main() -> int:
         ("Fixed-wing & QuadPlane calculator (Phase 4)", check_fixed_wing_vtol),
         ("RF link budget, Fresnel & EMI coexistence (Phase 5)", check_rf_link_budget),
         ("Flight log analyzer (Phase 6a + 6b)", check_flight_log_analysis),
+        ("KiCad S-expression auditor (Phase 7)", check_kicad_audit),
     ])
     for label, fn in checks:
         fn()
