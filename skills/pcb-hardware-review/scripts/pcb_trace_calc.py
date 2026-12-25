@@ -66,6 +66,8 @@ def calc_trace(
     min_stitching_vias = max(1, int(math.ceil(current_a / via_amp_a)))
 
     area_m2 = area_mils2 * (0.0254e-3) ** 2
+    if not (math.isfinite(area_m2) and area_m2 > 0.0):
+        raise ValueError("Trace cross-section area underflowed/overflowed.")
     temp_c = ambient_c + temp_rise_c
     rho = 1.724e-8 * (1.0 + 0.00393 * (temp_c - 20.0))
     resistance_ohm = rho * (length_mm / 1000.0) / area_m2
@@ -134,6 +136,8 @@ def calc_i2c(
     if iol_a <= 0.0:
         raise ValueError("iol_ma must be > 0.")
     c_bus_f = bus_cap_pf * 1e-12
+    if not (math.isfinite(iol_a) and iol_a > 0.0 and math.isfinite(c_bus_f) and c_bus_f > 0.0):
+        raise ValueError("I2C parameters underflowed denominator to zero.")
 
     rp_min = (vdd - vol_max) / iol_a
     rp_max = tr_s / (0.8473 * c_bus_f)
@@ -183,6 +187,8 @@ def calc_divider(
 ) -> dict[str, Any]:
     if r_top_ohm <= 0 or r_bot_ohm <= 0 or adc_max_v <= 0 or adc_bits <= 0:
         raise ValueError("Resistances, adc_max_v, and adc_bits must be > 0")
+    if adc_bits > 32:
+        raise ValueError("adc_bits must be in [1, 32]")
 
     if v_max is not None and cells_s is not None:
         raise ValueError("Provide either --v-max or --cells-s, not both.")
@@ -243,7 +249,10 @@ def calc_shunt(
     p_loss_max_w = (current_max_a**2) * r_ohm
     rec_rating_w = max(0.25, 2.0 * p_loss_max_w)
     v_adc_max_v = v_shunt_max_v * amp_gain
-    amp_per_volt = 1.0 / (r_ohm * amp_gain)
+    denom_amp = r_ohm * amp_gain
+    if not (math.isfinite(denom_amp) and denom_amp > 0.0):
+        raise ValueError("Shunt parameters underflowed/overflowed amplifier scaling denominator.")
+    amp_per_volt = 1.0 / denom_amp
 
     warnings: list[str] = []
     if v_adc_max_v > adc_max_v:
@@ -322,6 +331,17 @@ def format_pcb_report(cmd: str, res: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _ensure_finite_json(obj: Any, path: str = "result") -> None:
+    if isinstance(obj, float) and not math.isfinite(obj):
+        raise ValueError(f"{path} contains non-finite value ({obj}).")
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            _ensure_finite_json(v, f"{path}.{k}")
+    elif isinstance(obj, list):
+        for idx, v in enumerate(obj):
+            _ensure_finite_json(v, f"{path}[{idx}]")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="PCB trace width, I2C pull-up, ADC divider, and current shunt calculator.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -382,14 +402,25 @@ def main() -> int:
             )
         else:
             res = calc_shunt(args.current_max_a, args.shunt_mohm, args.amp_gain, args.adc_max_v)
-    except (ValueError, OverflowError, KeyError, TypeError) as exc:
+        _ensure_finite_json(res, "result")
+        if args.json:
+            print(json.dumps(res, indent=2, allow_nan=False))
+        else:
+            print(format_pcb_report(args.cmd, res))
+    except (
+        ValueError,
+        OverflowError,
+        ZeroDivisionError,
+        AttributeError,
+        IndexError,
+        KeyError,
+        TypeError,
+        OSError,
+        UnicodeDecodeError,
+        RecursionError,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-
-    if args.json:
-        print(json.dumps(res, indent=2, allow_nan=False))
-    else:
-        print(format_pcb_report(args.cmd, res))
     return 0
 
 

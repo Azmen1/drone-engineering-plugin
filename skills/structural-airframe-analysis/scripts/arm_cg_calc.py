@@ -21,15 +21,25 @@ EXAMPLE_COMPONENTS = [
 ]
 
 
+def _as_num(val: Any, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{label} must be a finite number (not bool/str), got {val!r}.")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{label} must be finite, got {val!r}.")
+    return fval
+
+
 def _self_inertia_kg_m2(comp: dict[str, Any], m_kg: float) -> tuple[float, float, float, bool]:
     """Compute local self-inertia (Ixx, Iyy, Izz) using optional dims_mm or radius_mm/height_mm."""
+    cname = comp.get("name", "?")
     if "dims_mm" in comp and comp["dims_mm"] is not None:
         dims = comp["dims_mm"]
         if not isinstance(dims, (list, tuple)) or len(dims) != 3:
-            raise ValueError(f"Component '{comp.get('name', '?')}' dims_mm must have exactly 3 values [lx, ly, lz].")
-        lx, ly, lz = (float(v) / 1000.0 for v in dims)
+            raise ValueError(f"Component '{cname}' dims_mm must have exactly 3 values [lx, ly, lz].")
+        lx, ly, lz = (_as_num(v, f"Component '{cname}' dims_mm") / 1000.0 for v in dims)
         if lx < 0.0 or ly < 0.0 or lz < 0.0:
-            raise ValueError(f"Component '{comp.get('name', '?')}' dims_mm values must be >= 0.")
+            raise ValueError(f"Component '{cname}' dims_mm values must be >= 0.")
         return (
             m_kg * (ly * ly + lz * lz) / 12.0,
             m_kg * (lx * lx + lz * lz) / 12.0,
@@ -37,10 +47,10 @@ def _self_inertia_kg_m2(comp: dict[str, Any], m_kg: float) -> tuple[float, float
             True,
         )
     if "radius_mm" in comp and comp["radius_mm"] is not None:
-        r = float(comp["radius_mm"]) / 1000.0
-        h = float(comp.get("height_mm", 0.0)) / 1000.0
+        r = _as_num(comp["radius_mm"], f"Component '{cname}' radius_mm") / 1000.0
+        h = _as_num(comp.get("height_mm", 0.0), f"Component '{cname}' height_mm") / 1000.0
         if r < 0.0 or h < 0.0:
-            raise ValueError(f"Component '{comp.get('name', '?')}' radius_mm/height_mm must be >= 0.")
+            raise ValueError(f"Component '{cname}' radius_mm/height_mm must be >= 0.")
         ixy = m_kg * (3.0 * r * r + h * h) / 12.0
         iz = 0.5 * m_kg * r * r
         return (ixy, ixy, iz, True)
@@ -52,29 +62,34 @@ def compute_cg(components: list[dict[str, Any]], wheelbase_mm: float | None = No
         raise ValueError("Component list must be a non-empty JSON array.")
     if wheelbase_mm is not None and wheelbase_mm <= 0.0:
         raise ValueError("wheelbase_mm must be > 0")
+    parsed: list[tuple[dict[str, Any], float, float, float, float]] = []
     for c in components:
         if not isinstance(c, dict):
             raise ValueError("Every component entry must be a JSON object.")
-        if float(c["mass_g"]) < 0.0:
-            raise ValueError(f"Component '{c.get('name', '?')}' mass_g must be >= 0")
+        cname = c.get("name", "?")
+        m_g = _as_num(c["mass_g"], f"Component '{cname}' mass_g")
+        if m_g < 0.0:
+            raise ValueError(f"Component '{cname}' mass_g must be >= 0")
+        x_mm = _as_num(c["x_mm"], f"Component '{cname}' x_mm")
+        y_mm = _as_num(c["y_mm"], f"Component '{cname}' y_mm")
+        z_mm = _as_num(c["z_mm"], f"Component '{cname}' z_mm")
+        parsed.append((c, m_g, x_mm, y_mm, z_mm))
 
-    total_mass_g = sum(float(c["mass_g"]) for c in components)
+    total_mass_g = sum(m_g for _, m_g, _, _, _ in parsed)
     if total_mass_g <= 0:
         raise ValueError("Total mass must be > 0")
 
-    cg_x = sum(float(c["mass_g"]) * float(c["x_mm"]) for c in components) / total_mass_g
-    cg_y = sum(float(c["mass_g"]) * float(c["y_mm"]) for c in components) / total_mass_g
-    cg_z = sum(float(c["mass_g"]) * float(c["z_mm"]) for c in components) / total_mass_g
+    cg_x = sum(m_g * x_mm for _, m_g, x_mm, _, _ in parsed) / total_mass_g
+    cg_y = sum(m_g * y_mm for _, m_g, _, y_mm, _ in parsed) / total_mass_g
+    cg_z = sum(m_g * z_mm for _, m_g, _, _, z_mm in parsed) / total_mass_g
 
     ixx = iyy = izz = 0.0
     central_point_mass_g = 0.0
-    for c in components:
-        m_g = float(c["mass_g"])
+    for c, m_g, x_mm, y_mm, z_mm in parsed:
         m_kg = m_g / 1000.0
-        x_mm, y_mm = float(c["x_mm"]), float(c["y_mm"])
         dx = (x_mm - cg_x) / 1000.0
         dy = (y_mm - cg_y) / 1000.0
-        dz = (float(c["z_mm"]) - cg_z) / 1000.0
+        dz = (z_mm - cg_z) / 1000.0
         sx, sy, sz, has_self = _self_inertia_kg_m2(c, m_kg)
         ixx += sx + m_kg * (dy * dy + dz * dz)
         iyy += sy + m_kg * (dx * dx + dz * dz)
@@ -154,6 +169,8 @@ def compute_arm(
         area_m2 = math.pi * (r_o**2 - r_i**2)
         inertia_m4 = (math.pi / 4.0) * (r_o**4 - r_i**4)
         j_polar_m4 = 2.0 * inertia_m4
+        if not (math.isfinite(inertia_m4) and inertia_m4 > 0.0 and math.isfinite(j_polar_m4) and j_polar_m4 > 0.0):
+            raise ValueError("Tube section geometry underflowed/overflowed second moment of area.")
         c_m = r_o
         tau_mpa = ((torque_val * r_o / j_polar_m4) / 1e6) if torque_val > 0.0 else 0.0
     elif section == "rect":
@@ -163,13 +180,18 @@ def compute_arm(
         h_m = height_mm / 1000.0
         area_m2 = b_m * h_m
         inertia_m4 = (b_m * (h_m**3)) / 12.0
+        if not (math.isfinite(inertia_m4) and inertia_m4 > 0.0):
+            raise ValueError("Rectangular section geometry underflowed/overflowed second moment of area.")
         c_m = h_m / 2.0
         a_long, b_short = max(b_m, h_m), min(b_m, h_m)
         # Saint-Venant max torsional shear stress for solid rectangular section
         if torque_val > 0.0:
             ratio = b_short / a_long
             c1 = 1.0 / (3.0 + 1.8 * ratio)
-            tau_mpa = (torque_val / (c1 * a_long * (b_short**2))) / 1e6
+            denom_t = c1 * a_long * (b_short**2)
+            if not (math.isfinite(denom_t) and denom_t > 0.0):
+                raise ValueError("Rectangular section geometry underflowed/overflowed torsional modulus.")
+            tau_mpa = (torque_val / denom_t) / 1e6
         else:
             tau_mpa = 0.0
     else:
@@ -179,16 +201,22 @@ def compute_arm(
     f_design_n = f_1x_n * load_factor
     moment_nm = f_design_n * l_m
     stress_mpa = (moment_nm * c_m / inertia_m4) / 1e6
+    if not (math.isfinite(stress_mpa) and stress_mpa > 0.0):
+        raise ValueError("Computed bending stress is non-positive or non-finite.")
     safety_factor = strength_mpa / stress_mpa
     static_1x_deflection_mm = ((f_1x_n * (l_m**3)) / (3.0 * e_pa * inertia_m4)) * 1000.0
     tip_deflection_mm = ((f_design_n * (l_m**3)) / (3.0 * e_pa * inertia_m4)) * 1000.0
 
     von_mises_mpa = math.sqrt((stress_mpa**2) + 3.0 * (tau_mpa**2))
+    if not (math.isfinite(von_mises_mpa) and von_mises_mpa > 0.0):
+        raise ValueError("Computed von Mises stress is non-positive or non-finite.")
     safety_factor_vm = strength_mpa / von_mises_mpa
 
     # Rayleigh-Ritz 1st bending frequency of cantilever beam with tip mass
     m_beam_kg = area_m2 * l_m * (density_gcc * 1000.0)
     m_eff_kg = (tip_mass_g / 1000.0) + 0.2357 * m_beam_kg
+    if not (math.isfinite(m_eff_kg) and m_eff_kg > 0.0):
+        raise ValueError("Effective beam mass underflowed/overflowed.")
     k_beam = (3.0 * e_pa * inertia_m4) / (l_m**3)
     fn_hz = (1.0 / (2.0 * math.pi)) * math.sqrt(k_beam / m_eff_kg)
 
@@ -331,20 +359,33 @@ def main() -> int:
                     comps = json.load(f)
             _ensure_finite_json(comps)
             res = compute_cg(comps, args.wheelbase_mm)
-        except (ValueError, OverflowError, OSError, KeyError, TypeError) as exc:
+            _ensure_finite_json(res, "result")
+            if args.json:
+                print(json.dumps(res, indent=2, allow_nan=False))
+            else:
+                print(f"Total Mass : {res['total_mass_g']} g ({res['component_count']} items)")
+                print(f"3D CG (mm) : X={res['cg_mm']['x']}, Y={res['cg_mm']['y']}, Z={res['cg_mm']['z']} (XY offset={res['xy_offset_mm']} mm)")
+                if res["xy_offset_pct_wheelbase"] is not None:
+                    print(f"Offset/WB  : {res['xy_offset_pct_wheelbase']}%")
+                moi = res["inertia_kg_m2"]
+                print(f"MoI (kg·m2): Ixx={moi['Ixx']}, Iyy={moi['Iyy']}, Izz={moi['Izz']}")
+                for w in res["warnings"]:
+                    print(f"WARNING: {w}")
+        except (
+            ValueError,
+            OverflowError,
+            ZeroDivisionError,
+            AttributeError,
+            IndexError,
+            OSError,
+            UnicodeDecodeError,
+            RecursionError,
+            KeyError,
+            TypeError,
+            json.JSONDecodeError,
+        ) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
-        if args.json:
-            print(json.dumps(res, indent=2, allow_nan=False))
-        else:
-            print(f"Total Mass : {res['total_mass_g']} g ({res['component_count']} items)")
-            print(f"3D CG (mm) : X={res['cg_mm']['x']}, Y={res['cg_mm']['y']}, Z={res['cg_mm']['z']} (XY offset={res['xy_offset_mm']} mm)")
-            if res["xy_offset_pct_wheelbase"] is not None:
-                print(f"Offset/WB  : {res['xy_offset_pct_wheelbase']}%")
-            moi = res["inertia_kg_m2"]
-            print(f"MoI (kg·m2): Ixx={moi['Ixx']}, Iyy={moi['Iyy']}, Izz={moi['Izz']}")
-            for w in res["warnings"]:
-                print(f"WARNING: {w}")
         return 0
 
     try:
@@ -367,25 +408,38 @@ def main() -> int:
             hover_rpm=args.hover_rpm,
             motor_torque_nm=args.motor_torque_nm,
         )
-    except (ValueError, OverflowError, OSError, KeyError, TypeError) as exc:
+        _ensure_finite_json(res, "result")
+        if args.json:
+            print(json.dumps(res, indent=2, allow_nan=False))
+        else:
+            print(f"Arm ({res['section']}, {res['length_mm']} mm, {res['arm_mass_g']} g)")
+            if "wall_thickness_mm" in res:
+                print(f"Tube Wall   : t={res['wall_thickness_mm']} mm | D/t={res['d_over_t']}")
+            print(f"Design Load : {res['design_load_n']} N | Moment: {res['bending_moment_nm']} N·m")
+            print(f"Peak Stress : {res['peak_stress_mpa']} MPa | Safety Factor: {res['safety_factor']}")
+            if "von_mises_mpa" in res:
+                print(f"Torsion/VM  : Tau={res['torsional_shear_mpa']} MPa | VM={res['von_mises_mpa']} MPa | SF_vm={res['safety_factor_vm']}")
+            print(f"Deflection  : {res['tip_deflection_mm']} mm (1x={res['static_1x_deflection_mm']} mm) | 1st Natural Freq: {res['natural_freq_hz']} Hz")
+            if res["excitation"]:
+                parts = [f"{k}={v} Hz" for k, v in res["excitation"].items()]
+                print("Excitation  : " + " | ".join(parts))
+            for w in res["warnings"]:
+                print(f"WARNING: {w}")
+    except (
+        ValueError,
+        OverflowError,
+        ZeroDivisionError,
+        AttributeError,
+        IndexError,
+        OSError,
+        UnicodeDecodeError,
+        RecursionError,
+        KeyError,
+        TypeError,
+        json.JSONDecodeError,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    if args.json:
-        print(json.dumps(res, indent=2, allow_nan=False))
-    else:
-        print(f"Arm ({res['section']}, {res['length_mm']} mm, {res['arm_mass_g']} g)")
-        if "wall_thickness_mm" in res:
-            print(f"Tube Wall   : t={res['wall_thickness_mm']} mm | D/t={res['d_over_t']}")
-        print(f"Design Load : {res['design_load_n']} N | Moment: {res['bending_moment_nm']} N·m")
-        print(f"Peak Stress : {res['peak_stress_mpa']} MPa | Safety Factor: {res['safety_factor']}")
-        if "von_mises_mpa" in res:
-            print(f"Torsion/VM  : Tau={res['torsional_shear_mpa']} MPa | VM={res['von_mises_mpa']} MPa | SF_vm={res['safety_factor_vm']}")
-        print(f"Deflection  : {res['tip_deflection_mm']} mm (1x={res['static_1x_deflection_mm']} mm) | 1st Natural Freq: {res['natural_freq_hz']} Hz")
-        if res["excitation"]:
-            parts = [f"{k}={v} Hz" for k, v in res["excitation"].items()]
-            print("Excitation  : " + " | ".join(parts))
-        for w in res["warnings"]:
-            print(f"WARNING: {w}")
     return 0
 
 

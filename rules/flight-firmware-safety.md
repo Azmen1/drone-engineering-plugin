@@ -1,6 +1,6 @@
 ---
 trigger: glob
-globs: "**/*.parm, **/*.params, **/*.px4params, **/px4*.cmake, **/uorb/**/*.msg, **/mavlink/**/*.xml, **/*.urdf, **/*.xacro, **/*.sdf, **/*.world"
+globs: "**/*.parm, **/*.param, **/*.params, **/*.px4params, **/px4*.cmake, **/uorb/**/*.msg, **/mavlink/**/*.xml, **/*.urdf, **/*.xacro, **/*.sdf, **/*.world"
 description: Coordinate-frame, SITL, and pre-arm safety guardrails for UAV firmware and simulation files.
 ---
 

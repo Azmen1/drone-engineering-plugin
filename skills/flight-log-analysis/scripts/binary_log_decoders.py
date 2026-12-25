@@ -318,11 +318,24 @@ def _parse_ulog_format_def(payload: bytes, source_label: str, offset: int) -> tu
     return msg_name, parsed_fields
 
 
+_STRUCT_CACHE: dict[str, struct.Struct] = {}
+
+
+def _get_struct(fmt: str) -> struct.Struct:
+    st = _STRUCT_CACHE.get(fmt)
+    if st is None:
+        st = struct.Struct(fmt)
+        _STRUCT_CACHE[fmt] = st
+    return st
+
+
 def _resolve_ulog_formats(
     raw_formats: dict[str, list[tuple[str, int | None, str]]],
+    existing_resolved: dict[str, _ULogFormat] | None = None,
 ) -> dict[str, _ULogFormat]:
-    """Flatten all ULog 'F' definitions with cycle, depth, field-count, and size checks."""
-    resolved: dict[str, _ULogFormat] = {}
+    """Flatten all ULog 'F' definitions with cycle, depth, field-count, memoization, and size checks."""
+    resolved: dict[str, _ULogFormat] = dict(existing_resolved) if existing_resolved else {}
+    flat_memo: dict[str, tuple[list[tuple[str, int, str, bool, bool]], int, int]] = {}
 
     def _flatten_one(
         msg_name: str,
@@ -339,6 +352,9 @@ def _resolve_ulog_formats(
             raise BinaryDecodeError(
                 f"Cyclic ULog format definition detected involving '{msg_name}'."
             )
+        cached = flat_memo.get(msg_name)
+        if cached is not None:
+            return cached
         raw_fields = raw_formats.get(msg_name)
         if raw_fields is None:
             raise BinaryDecodeError(f"Undefined nested ULog format type '{msg_name}'.")
@@ -383,7 +399,7 @@ def _resolve_ulog_formats(
                                 )
                         cur_off += arr_len * nested_size
                     else:
-                        prefix = f"{f_name}."
+                        prefix = f_name + "."
                         for nf_name, nf_off, nf_fmt, nf_flt, _ in nested_entries:
                             entries.append((prefix + nf_name, cur_off + nf_off, nf_fmt, nf_flt, is_pad))
                         cur_off += nested_size
@@ -408,9 +424,13 @@ def _resolve_ulog_formats(
                 stripped = top_field_spans[-1][1] if top_field_spans else 0
             else:
                 break
-        return entries, cur_off, stripped
+        result = (entries, cur_off, stripped)
+        flat_memo[msg_name] = result
+        return result
 
     for name in raw_formats:
+        if name in resolved:
+            continue
         entries, full_sz, strip_sz = _flatten_one(name, set(), 0)
         field_map: dict[str, _ULogFieldSpec] = {}
         for f_name, f_off, f_fmt, f_flt, _ in entries:
@@ -421,7 +441,7 @@ def _resolve_ulog_formats(
                 offset=f_off,
                 struct_fmt=full_fmt,
                 is_float=f_flt,
-                unpacker=struct.Struct(full_fmt),
+                unpacker=_get_struct(full_fmt),
             )
         resolved[name] = _ULogFormat(
             name=name,
@@ -614,6 +634,7 @@ def decode_ulog_stream(
     pos = 16
     raw_formats: dict[str, list[tuple[str, int | None, str]]] = {}
     resolved_formats: dict[str, _ULogFormat] = {}
+    format_defs_seen = 0
     formats_dirty = False
     active_subs: dict[int, _ULogSub] = {}
 
@@ -654,7 +675,7 @@ def decode_ulog_stream(
     def _ensure_formats_resolved() -> None:
         nonlocal resolved_formats, formats_dirty
         if formats_dirty:
-            resolved_formats = _resolve_ulog_formats(raw_formats)
+            resolved_formats = _resolve_ulog_formats(raw_formats, resolved_formats)
             formats_dirty = False
 
     while True:
@@ -725,11 +746,16 @@ def decode_ulog_stream(
                     prev_off = app_off
 
         elif msg_type == "F":
-            if len(raw_formats) >= MAX_ULOG_FORMATS:
+            format_defs_seen += 1
+            if format_defs_seen > MAX_ULOG_FORMATS:
                 raise BinaryDecodeError(
                     f"ULog format definition count exceeds limit ({MAX_ULOG_FORMATS})."
                 )
             name, fields_list = _parse_ulog_format_def(payload, source_label, hdr_off)
+            if name in raw_formats:
+                raise BinaryDecodeError(
+                    f"Duplicate/redefined ULog 'F' format '{name}' at offset {hdr_off}."
+                )
             raw_formats[name] = fields_list
             formats_dirty = True
 

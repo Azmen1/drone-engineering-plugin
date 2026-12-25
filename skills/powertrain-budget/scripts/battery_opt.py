@@ -776,7 +776,10 @@ def _validate_base_config(cfg: Any) -> dict[str, Any]:
     elif mode == "momentum_disk":
         rotors = _as_pos_int(pp.get("rotors"), "propulsion_power.rotors")
         prop_d_in = _as_float(pp.get("prop_diameter_in"), "propulsion_power.prop_diameter_in")
-        coaxial = bool(pp.get("coaxial", False))
+        coaxial_raw = pp.get("coaxial", False)
+        if not isinstance(coaxial_raw, bool):
+            raise ValueError(f"propulsion_power.coaxial must be a boolean, got {coaxial_raw!r}.")
+        coaxial = coaxial_raw
         eta = _as_float(pp.get("prop_efficiency", 0.65), "propulsion_power.prop_efficiency")
         if prop_d_in <= 0.0:
             raise ValueError("propulsion_power.prop_diameter_in must be > 0.")
@@ -828,6 +831,10 @@ def _validate_base_config(cfg: Any) -> dict[str, Any]:
         raise ValueError("pack.p_values must be a non-empty list of positive integers.")
     s_values = sorted({_as_pos_int(v, f"pack.s_values[{i}]") for i, v in enumerate(s_raw)})
     p_values = sorted({_as_pos_int(v, f"pack.p_values[{i}]") for i, v in enumerate(p_raw)})
+    if s_values[-1] > MAX_PACK_CELLS or p_values[-1] > MAX_PACK_CELLS:
+        raise ValueError(f"Pack S/P cell counts must be <= {MAX_PACK_CELLS}.")
+    if len(s_values) * len(p_values) > MAX_SP_COMBINATIONS:
+        raise ValueError(f"S x P sweep exceeds limit ({MAX_SP_COMBINATIONS} combinations).")
 
     bm = cfg.get("battery_model", {})
     if not isinstance(bm, dict):
@@ -876,13 +883,27 @@ def _validate_base_config(cfg: Any) -> dict[str, Any]:
     }
 
 
+MAX_PACK_CELLS = 64
+MAX_SP_COMBINATIONS = 2048
+MAX_TRADEOFF_STEPS = 10_000
+
+
 def _compute_prop_hover_power_w(auw_g: float, rho: float, pp: dict[str, Any]) -> float:
     if pp["mode"] == "reference_hover":
-        return pp["hover_power_prop_ref_w"] * ((auw_g / pp["ref_auw_g"]) ** 1.5) * math.sqrt(pp["ref_rho_kg_m3"] / rho)
+        p_out = pp["hover_power_prop_ref_w"] * ((auw_g / pp["ref_auw_g"]) ** 1.5) * math.sqrt(pp["ref_rho_kg_m3"] / rho)
+        if not (math.isfinite(p_out) and p_out > 0.0):
+            raise ValueError("Computed hover power underflowed/overflowed.")
+        return p_out
     swept_disks = (pp["rotors"] / 2.0) if (pp["coaxial"] and pp["rotors"] >= 2) else float(pp["rotors"])
     a_disk_m2 = swept_disks * math.pi * ((pp["prop_diameter_in"] * 0.0254) / 2.0) ** 2
+    denom = pp["prop_efficiency"] * math.sqrt(2.0 * rho * a_disk_m2)
+    if not (math.isfinite(a_disk_m2) and a_disk_m2 > 0.0 and math.isfinite(denom) and denom > 0.0):
+        raise ValueError("Propeller disk area underflowed/overflowed denominator.")
     auw_kg = auw_g / 1000.0
-    return ((auw_kg * G_ACCEL) ** 1.5) / (pp["prop_efficiency"] * math.sqrt(2.0 * rho * a_disk_m2))
+    p_out = ((auw_kg * G_ACCEL) ** 1.5) / denom
+    if not (math.isfinite(p_out) and p_out > 0.0):
+        raise ValueError("Computed hover power underflowed/overflowed.")
+    return p_out
 
 
 def _solve_bus_load(v_oc: float, r_pack: float, p_load: float) -> dict[str, Any]:
@@ -1106,6 +1127,8 @@ def evaluate_candidate(
             warnings.append(
                 f"Low thermal headroom: estimated hover cell temp {est_cell_temp_c:.1f} C (limit {cell['max_temp_c']:.1f} C)."
             )
+        if not (math.isfinite(p_hover_load_w) and p_hover_load_w > 0.0):
+            raise ValueError("Hover load power underflowed/overflowed.")
         if p_loss_hover_w / p_hover_load_w > 0.10:
             warnings.append(
                 f"High internal I^2*R hover loss ({(p_loss_hover_w / p_hover_load_w) * 100.0:.1f}% of hover load)."
@@ -1194,6 +1217,8 @@ def evaluate_candidate(
     feasible = len(rejection_reasons) == 0
     verdict = "INFEASIBLE" if not feasible else ("CAUTION" if warnings else "PASS")
 
+    if not (math.isfinite(cap_cell_ah) and cap_cell_ah > 0.0):
+        raise ValueError("Cell capacity_mah underflowed cap_cell_ah to zero.")
     c_rating_cont = cell["i_cont_max_a"] / cap_cell_ah
     c_rating_burst = (
         (float(cell["i_burst_max_a"]) / cap_cell_ah)
@@ -1451,8 +1476,8 @@ def run_mass_tradeoff(
         raise ValueError(
             f"chi range must satisfy 0 < chi_min ({chi_min}) < chi_max ({chi_max}) < 1 - alpha ({max_chi:.4f})."
         )
-    if not _is_int(steps) or steps < 3:
-        raise ValueError("--steps must be an integer >= 3.")
+    if not _is_int(steps) or steps < 3 or steps > MAX_TRADEOFF_STEPS:
+        raise ValueError(f"--steps must be an integer in [3, {MAX_TRADEOFF_STEPS}].")
 
     m_empty_g = af["dry_mass_no_battery_g"] * (1.0 + af["dry_contingency_pct"] / 100.0) + af["payload_mass_g"]
     if m_empty_g <= 0.0:
@@ -1853,20 +1878,23 @@ def main() -> int:
             if (args.s_min is not None) ^ (args.s_max is not None):
                 raise ValueError("Provide both --s-min and --s-max together.")
             if args.s_min is not None and args.s_max is not None:
-                if args.s_min <= 0 or args.s_max < args.s_min:
-                    raise ValueError(f"Invalid S range: s_min={args.s_min}, s_max={args.s_max}.")
+                if args.s_min <= 0 or args.s_max < args.s_min or args.s_max > MAX_PACK_CELLS:
+                    raise ValueError(f"Invalid S range: s_min={args.s_min}, s_max={args.s_max} (max {MAX_PACK_CELLS}).")
                 cfg["pack"]["s_values"] = list(range(args.s_min, args.s_max + 1))
 
             if (args.p_min is not None) ^ (args.p_max is not None):
                 raise ValueError("Provide both --p-min and --p-max together.")
             if args.p_min is not None and args.p_max is not None:
-                if args.p_min <= 0 or args.p_max < args.p_min:
-                    raise ValueError(f"Invalid P range: p_min={args.p_min}, p_max={args.p_max}.")
+                if args.p_min <= 0 or args.p_max < args.p_min or args.p_max > MAX_PACK_CELLS:
+                    raise ValueError(f"Invalid P range: p_min={args.p_min}, p_max={args.p_max} (max {MAX_PACK_CELLS}).")
                 cfg["pack"]["p_values"] = list(range(args.p_min, args.p_max + 1))
+            if len(cfg["pack"]["s_values"]) * len(cfg["pack"]["p_values"]) > MAX_SP_COMBINATIONS:
+                raise ValueError(f"S x P sweep exceeds limit ({MAX_SP_COMBINATIONS} combinations).")
 
             gb_ov = _gray_box_from_cli(args)
             cells = _resolve_cells(args.cell, args.cell_json, cfg["pack"])
             res = run_sweep(cfg, cells, objective=args.objective, gb_override=gb_ov, imported_meta=imported_meta)
+            _ensure_finite_json(res, "result")
             print(_dump_json(res) if args.json else _format_sweep_text(res))
             return 0
 
@@ -1881,6 +1909,7 @@ def main() -> int:
             if len(cells) != 1:
                 raise ValueError("evaluate requires exactly one cell.")
             res = run_evaluate(cfg, cells[0], s_val, p_val, gb_override=gb_ov, imported_meta=imported_meta)
+            _ensure_finite_json(res, "result")
             print(_dump_json(res) if args.json else _format_evaluate_text(res))
             return 0
 
@@ -1901,11 +1930,24 @@ def main() -> int:
                 steps=args.steps,
                 ideal_no_sag=args.ideal_no_sag,
             )
+            _ensure_finite_json(res, "result")
             print(_dump_json(res) if args.json else _format_tradeoff_text(res))
             return 0
 
         raise ValueError(f"Unknown command: {args.command}")
-    except (ValueError, OverflowError, OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+    except (
+        ValueError,
+        OverflowError,
+        ZeroDivisionError,
+        AttributeError,
+        IndexError,
+        OSError,
+        UnicodeDecodeError,
+        RecursionError,
+        KeyError,
+        TypeError,
+        json.JSONDecodeError,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

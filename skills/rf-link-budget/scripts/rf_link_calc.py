@@ -392,23 +392,25 @@ def _validate_json_finite(obj: Any, path: str = "$") -> None:
 
 
 def _load_json_config(source: str) -> dict[str, Any]:
-    if source == "-":
-        raw = sys.stdin.read()
-    else:
-        p = Path(source)
-        if not p.is_file():
-            raise InputError(f"Config file not found: {source}")
-        try:
+    try:
+        if source == "-":
+            raw = sys.stdin.read()
+        else:
+            p = Path(source)
+            if not p.is_file():
+                raise InputError(f"Config file not found: {source}")
             raw = p.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise InputError(f"Unable to read config file {source}: {exc}") from exc
+    except InputError:
+        raise
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InputError(f"Unable to read config input '{source}': {exc}") from exc
 
     def _reject_const(tok: str) -> Any:
         raise InputError(f"Non-finite JSON constant rejected: {tok}")
 
     try:
         data = json.loads(raw, parse_constant=_reject_const)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise InputError(f"Invalid JSON input: {exc}") from exc
     if not isinstance(data, dict):
         raise InputError(f"Config JSON root must be an object, got {type(data).__name__}.")
@@ -726,7 +728,12 @@ def compute_fspl_db(distance_km: float, freq_mhz: float) -> float:
     """Exact Friis / ITU-R P.525 Free-Space Path Loss in dB."""
     _validate_freq_mhz(freq_mhz, "freq_mhz")
     wavelength_m = C_LIGHT / (freq_mhz * 1.0e6)
-    return 20.0 * math.log10(4.0 * math.pi * (distance_km * 1000.0) / wavelength_m)
+    arg = 4.0 * math.pi * (distance_km * 1000.0) / wavelength_m
+    if not math.isfinite(arg) or arg <= 0.0:
+        raise InputError(
+            f"FSPL input out of IEEE-754 range (distance_km={distance_km!r}, freq_mhz={freq_mhz!r})."
+        )
+    return 20.0 * math.log10(arg)
 
 
 def compute_polarization_loss_db(mode: str, angle_deg: float, custom_db: float | None) -> float:
@@ -838,8 +845,19 @@ def compute_fresnel(
     earth_bulge_eval_m = (d1_m * d2_m) / (2.0 * r_eff_m)
     los_height_eval_m = tx_height_m + (rx_height_m - tx_height_m) * (d1_m / d_total_m)
     clearance_eval_m = los_height_eval_m - obstacle_height_m - earth_bulge_eval_m
+    if not all(
+        math.isfinite(v)
+        for v in (d_total_m, f1_mid_m, f1_eval_m, earth_bulge_eval_m, los_height_eval_m, clearance_eval_m)
+    ) or f1_eval_m <= 0.0:
+        raise InputError(
+            f"Fresnel geometry out of finite range (distance_km={distance_km!r}, freq_mhz={freq_mhz!r})."
+        )
     clearance_eval_fraction = clearance_eval_m / f1_eval_m
     min_required_los_height_eval_m = obstacle_height_m + earth_bulge_eval_m + fresnel_req_eval_m
+    if not (math.isfinite(clearance_eval_fraction) and math.isfinite(min_required_los_height_eval_m)):
+        raise InputError(
+            f"Fresnel clearance out of finite range (distance_km={distance_km!r}, freq_mhz={freq_mhz!r})."
+        )
 
     if clearance_eval_m <= 0.0:
         clearance_status = "BLOCKED"
@@ -851,6 +869,8 @@ def compute_fresnel(
     radio_horizon_km = (
         math.sqrt(2.0 * r_eff_m * tx_height_m) + math.sqrt(2.0 * r_eff_m * rx_height_m)
     ) / 1000.0
+    if not math.isfinite(radio_horizon_km):
+        raise InputError("Radio horizon calculation overflowed to non-finite value.")
     horizon_status = "BEYOND_HORIZON" if distance_km > radio_horizon_km else "OK"
 
     # Ground grazing check over flat earth (obstacle_height_m = 0)
@@ -881,7 +901,11 @@ def compute_fresnel(
         bulge_g_m = (d1_g_m * d2_g_m) / (2.0 * r_eff_m)
         los_g_m = tx_height_m + (rx_height_m - tx_height_m) * u_star
         clear_g_m = los_g_m - bulge_g_m
+        if not all(math.isfinite(v) for v in (f1_g_m, bulge_g_m, los_g_m, clear_g_m)) or f1_g_m <= 0.0:
+            raise InputError("Ground-grazing Fresnel check out of finite range.")
         frac_g = clear_g_m / f1_g_m
+        if not math.isfinite(frac_g):
+            raise InputError("Ground-grazing Fresnel clearance fraction is non-finite.")
         grazing_warn = frac_g < clearance_fraction
         ground_grazing_check = {
             "worst_d1_km": d1_g_m / 1000.0,
@@ -1141,6 +1165,8 @@ def analyze_link(cfg: dict[str, Any]) -> dict[str, Any]:
     rx_feed_loss_db = ant["rx_cable_loss_db"] + ant["rx_connector_loss_db"]
     tx_plus_gain_dbm = radio["tx_power_dbm"] + ant["tx_gain_dbi"]
     eirp_dbm = radio["tx_power_dbm"] - tx_feed_loss_db + ant["tx_gain_dbi"]
+    if not math.isfinite(eirp_dbm) or abs(eirp_dbm) > 3000.0:
+        raise InputError(f"Computed EIRP ({eirp_dbm!r} dBm) is out of finite range [-3000, 3000] dBm.")
     eirp_mw = 10.0 ** (eirp_dbm / 10.0)
     eirp_w = eirp_mw / 1000.0
 
@@ -1201,9 +1227,13 @@ def analyze_link(cfg: dict[str, Any]) -> dict[str, Any]:
 
     thermal_noise: dict[str, Any] | None = None
     if radio["bandwidth_hz"] is not None:
-        ktb_dbm = 10.0 * math.log10(
-            K_BOLTZMANN * radio["noise_temp_k"] * radio["bandwidth_hz"] * 1000.0
-        )
+        ktb_arg = K_BOLTZMANN * radio["noise_temp_k"] * radio["bandwidth_hz"] * 1000.0
+        if not math.isfinite(ktb_arg) or ktb_arg <= 0.0:
+            raise InputError(
+                f"Thermal noise kTB argument out of finite range (bandwidth_hz={radio['bandwidth_hz']!r}, "
+                f"noise_temp_k={radio['noise_temp_k']!r})."
+            )
+        ktb_dbm = 10.0 * math.log10(ktb_arg)
         nf_db = radio["rx_noise_figure_db"]
         if nf_db is not None:
             eff_nf_floor_dbm: float | None = ktb_dbm + nf_db
@@ -1966,18 +1996,20 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "analyze":
             cfg = _load_effective_config(args)
-            res = analyze_link(cfg)
+            res = _normalize_zero(analyze_link(cfg))
             print(_dump_json(res) if args.json else _format_analyze_text(res))
             return 0
 
         if args.command == "range-sweep":
             cfg = _load_effective_config(args)
-            res = run_range_sweep(
-                cfg,
-                d_min_km=args.d_min_km,
-                d_max_km=args.d_max_km,
-                steps=args.steps,
-                step_km=args.step_km,
+            res = _normalize_zero(
+                run_range_sweep(
+                    cfg,
+                    d_min_km=args.d_min_km,
+                    d_max_km=args.d_max_km,
+                    steps=args.steps,
+                    step_km=args.step_km,
+                )
             )
             print(_dump_json(res) if args.json else _format_range_sweep_text(res))
             return 0
@@ -1993,15 +2025,17 @@ def main(argv: list[str] | None = None) -> int:
                 raise InputError("clearance_fraction must satisfy 0 < frac <= 1.")
             if args.earth_k_factor <= 0.0:
                 raise InputError("earth_k_factor must be > 0.")
-            fr = compute_fresnel(
-                freq_mhz=args.freq_mhz,
-                distance_km=args.distance_km,
-                d1_km=args.d1_km,
-                tx_height_m=args.tx_height_m,
-                rx_height_m=args.rx_height_m,
-                obstacle_height_m=args.obstacle_height_m,
-                clearance_fraction=args.clearance_fraction,
-                earth_k_factor=args.earth_k_factor,
+            fr = _normalize_zero(
+                compute_fresnel(
+                    freq_mhz=args.freq_mhz,
+                    distance_km=args.distance_km,
+                    d1_km=args.d1_km,
+                    tx_height_m=args.tx_height_m,
+                    rx_height_m=args.rx_height_m,
+                    obstacle_height_m=args.obstacle_height_m,
+                    clearance_fraction=args.clearance_fraction,
+                    earth_k_factor=args.earth_k_factor,
+                )
             )
             print(_dump_json(fr) if args.json else _format_fresnel_text(fr))
             return 0
@@ -2020,29 +2054,43 @@ def main(argv: list[str] | None = None) -> int:
                 base_tx = 30.0
             tx_freq = base_freq if args.tx_freq_mhz is None else args.tx_freq_mhz
             tx_pwr = base_tx if args.tx_power_dbm is None else args.tx_power_dbm
-            res = analyze_coexistence(
-                tx_freq_mhz=tx_freq,
-                tx_power_dbm=tx_pwr,
-                tx2_freq_mhz=args.tx2_freq_mhz,
-                separation_m=args.separation_m,
-                tx_side_gain_dbi=args.tx_side_gain_dbi,
-                victim_oob_gain_dbi=args.victim_oob_gain_dbi,
-                tx_spur_gain_dbi=args.tx_spur_gain_dbi,
-                gnss_inband_gain_dbi=args.gnss_inband_gain_dbi,
-                filter_rejection_db=args.filter_rejection_db,
-                spurious_rejection_db=args.spurious_rejection_db,
-                harmonic_guard_mhz=args.harmonic_guard_mhz,
-                gnss_signal_dbm=args.gnss_signal_dbm,
-                gnss_jam_threshold_dbm=args.gnss_jam_threshold_dbm,
-                gnss_oob_blocking_dbm=args.gnss_oob_blocking_dbm,
-                max_ant_dim_m=args.max_ant_dim_m,
-                profile_id=pid,
+            res = _normalize_zero(
+                analyze_coexistence(
+                    tx_freq_mhz=tx_freq,
+                    tx_power_dbm=tx_pwr,
+                    tx2_freq_mhz=args.tx2_freq_mhz,
+                    separation_m=args.separation_m,
+                    tx_side_gain_dbi=args.tx_side_gain_dbi,
+                    victim_oob_gain_dbi=args.victim_oob_gain_dbi,
+                    tx_spur_gain_dbi=args.tx_spur_gain_dbi,
+                    gnss_inband_gain_dbi=args.gnss_inband_gain_dbi,
+                    filter_rejection_db=args.filter_rejection_db,
+                    spurious_rejection_db=args.spurious_rejection_db,
+                    harmonic_guard_mhz=args.harmonic_guard_mhz,
+                    gnss_signal_dbm=args.gnss_signal_dbm,
+                    gnss_jam_threshold_dbm=args.gnss_jam_threshold_dbm,
+                    gnss_oob_blocking_dbm=args.gnss_oob_blocking_dbm,
+                    max_ant_dim_m=args.max_ant_dim_m,
+                    profile_id=pid,
+                )
             )
             print(_dump_json(res) if args.json else _format_coexistence_text(res))
             return 0
 
         raise InputError(f"Unknown command: {args.command}")
-    except (InputError, ZeroDivisionError) as exc:
+    except (
+        InputError,
+        ZeroDivisionError,
+        OverflowError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        IndexError,
+        OSError,
+        UnicodeDecodeError,
+        RecursionError,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

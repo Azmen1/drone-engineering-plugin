@@ -490,13 +490,20 @@ def _build_polar_point(
     delta_ld: float,
 ) -> dict[str, Any]:
     q_dyn = 0.5 * rho * v_air_ms * v_air_ms
-    cl = weight_n / (q_dyn * wing_area_m2)
+    q_s = q_dyn * wing_area_m2
+    if not (math.isfinite(q_s) and q_s > 0.0):
+        raise ValueError("Dynamic pressure * wing area underflowed/overflowed.")
+    cl = weight_n / q_s
     cd = cd0_eff + induced_k * cl * cl
+    if not (math.isfinite(cl) and math.isfinite(cd) and cd > 0.0):
+        raise ValueError("Polar CL/CD out of finite positive range.")
     ld = cl / cd
-    drag_n = q_dyn * wing_area_m2 * cd
+    drag_n = q_s * cd
     p_aero_w = drag_n * v_air_ms
     p_prop_elec_w = p_aero_w / eta_cruise_total
     p_elec_total_w = p_prop_elec_w + avionics_power_w
+    if not (math.isfinite(v_stall_ms) and v_stall_ms > 0.0):
+        raise ValueError("v_stall_ms must be finite and > 0.")
     stall_margin_ratio = v_air_ms / v_stall_ms
     groundspeed_ms = max(0.0, v_air_ms - headwind_ms)
     reynolds = rho * v_air_ms * mac_m / mu_pa_s
@@ -740,10 +747,20 @@ def _validate_and_analyze(cfg: dict[str, Any]) -> dict[str, Any]:
                 empennage_status = "OPTIMAL"
 
     # Parabolic drag polar (unrestricted analytical optima preserved for FW1)
-    induced_k = 1.0 / (math.pi * oswald_e * aspect_ratio)
+    k_denom = math.pi * oswald_e * aspect_ratio
+    if not (math.isfinite(k_denom) and k_denom > 0.0):
+        raise ValueError("oswald_e * aspect_ratio underflowed/overflowed.")
+    induced_k = 1.0 / k_denom
+    if not (math.isfinite(induced_k) and induced_k > 0.0):
+        raise ValueError("Computed induced drag factor k underflowed/overflowed.")
     cd0_eff = cd0_clean + delta_cd0_boom + delta_cd0_lift_rotors
 
-    v_stall_ms = math.sqrt((2.0 * weight_n) / (rho * wing_area_m2 * cl_max))
+    stall_denom = rho * wing_area_m2 * cl_max
+    if not (math.isfinite(stall_denom) and stall_denom > 0.0):
+        raise ValueError("Stall speed denominator underflowed/overflowed.")
+    v_stall_ms = math.sqrt((2.0 * weight_n) / stall_denom)
+    if not (math.isfinite(v_stall_ms) and v_stall_ms > 0.0):
+        raise ValueError("Computed v_stall_ms is non-positive or non-finite.")
 
     cl_range = math.sqrt(cd0_eff / induced_k)
     cd_range = 2.0 * cd0_eff
@@ -790,10 +807,15 @@ def _validate_and_analyze(cfg: dict[str, Any]) -> dict[str, Any]:
         v_cruise = v_carson_ms
 
     q_cruise = 0.5 * rho * v_cruise * v_cruise
-    cl_cruise = weight_n / (q_cruise * wing_area_m2)
+    q_s_cruise = q_cruise * wing_area_m2
+    if not (math.isfinite(q_s_cruise) and q_s_cruise > 0.0):
+        raise ValueError("Cruise dynamic pressure * wing area underflowed/overflowed.")
+    cl_cruise = weight_n / q_s_cruise
     cd_cruise = cd0_eff + induced_k * cl_cruise * cl_cruise
+    if not (math.isfinite(cl_cruise) and math.isfinite(cd_cruise) and cd_cruise > 0.0):
+        raise ValueError("Cruise CL/CD out of finite positive range.")
     ld_cruise = cl_cruise / cd_cruise
-    drag_cruise_n = q_cruise * wing_area_m2 * cd_cruise
+    drag_cruise_n = q_s_cruise * cd_cruise
     p_aero_cruise_w = drag_cruise_n * v_cruise
     p_prop_elec_cruise_w = p_aero_cruise_w / eta_cruise_total
     p_elec_total_cruise_w = p_prop_elec_cruise_w + avionics_power_w
@@ -859,6 +881,8 @@ def _validate_and_analyze(cfg: dict[str, Any]) -> dict[str, Any]:
 
     if is_qp and qp_cfg is not None:
         total_disk_area_m2 = lift_rotors * math.pi * ((lift_prop_diameter_m / 2.0) ** 2)
+        if not (math.isfinite(total_disk_area_m2) and total_disk_area_m2 > 0.0):
+            raise ValueError("QuadPlane lift_prop_diameter_m underflowed/overflowed total disk area.")
         disk_loading_g_dm2 = (mass_kg * 1000.0) / (total_disk_area_m2 * 100.0)
         twr_hover = (lift_rotors * max_thrust_per_lift_motor_n * (rho / RHO_SL)) / weight_n
         p_ideal_hover_w = (weight_n ** 1.5) / math.sqrt(2.0 * rho * total_disk_area_m2)
@@ -1675,22 +1699,34 @@ def main() -> int:
         _apply_common_overrides(cfg, args, is_compare=(args.command == "compare"))
 
         if args.command == "analyze":
-            res = _validate_and_analyze(cfg)
+            res = _normalize_numbers(_validate_and_analyze(cfg))
             print(_dump_json(res) if args.json else _format_analyze_text(res))
             return 0
 
         if args.command == "speed-sweep":
-            res = run_speed_sweep(cfg, args.v_min_ms, args.v_max_ms, args.step_ms)
+            res = _normalize_numbers(run_speed_sweep(cfg, args.v_min_ms, args.v_max_ms, args.step_ms))
             print(_dump_json(res) if args.json else _format_sweep_text(res))
             return 0
 
         if args.command == "compare":
-            res = run_compare(cfg)
+            res = _normalize_numbers(run_compare(cfg))
             print(_dump_json(res) if args.json else _format_compare_text(res))
             return 0
 
         raise ValueError(f"Unknown command: {args.command}")
-    except (ValueError, OverflowError, OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+    except (
+        ValueError,
+        OverflowError,
+        ZeroDivisionError,
+        AttributeError,
+        IndexError,
+        OSError,
+        UnicodeDecodeError,
+        RecursionError,
+        KeyError,
+        TypeError,
+        json.JSONDecodeError,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

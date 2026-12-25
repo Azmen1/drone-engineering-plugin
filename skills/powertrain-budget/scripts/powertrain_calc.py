@@ -102,6 +102,27 @@ def recommend_connector(cont_a: float, burst_a: float) -> str:
     return "AS150 or parallel XT90"
 
 
+def _require_dict(val: Any, label: str) -> dict[str, Any]:
+    if not isinstance(val, dict):
+        raise ValueError(f"{label} must be a JSON object.")
+    return val
+
+
+def _as_num(val: Any, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{label} must be a finite number (not bool/str), got {val!r}.")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{label} must be finite, got {val!r}.")
+    return fval
+
+
+def _as_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{label} must be an integer (not bool/float/str), got {val!r}.")
+    return val
+
+
 def _ensure_finite_json(obj: Any, path: str = "config") -> None:
     if isinstance(obj, float) and not math.isfinite(obj):
         raise ValueError(f"{path} contains non-finite value ({obj}).")
@@ -117,17 +138,20 @@ def evaluate_powertrain(cfg: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(cfg, dict):
         raise ValueError("Config root must be a JSON object.")
     _ensure_finite_json(cfg)
-    rotors = int(cfg["rotors"])
+    rotors = _as_int(cfg["rotors"], "rotors")
     if rotors <= 0:
         raise ValueError("rotors must be > 0")
 
-    coaxial = bool(cfg.get("coaxial", False))
+    coaxial_raw = cfg.get("coaxial", False)
+    if not isinstance(coaxial_raw, bool):
+        raise ValueError("coaxial must be a boolean.")
+    coaxial = coaxial_raw
     coax_factor = 0.85 if coaxial else 1.0
 
-    dry_base = float(cfg["dry_mass_no_battery_g"])
-    contingency_pct = float(cfg.get("dry_contingency_pct", 8.0))
-    payload_g = float(cfg.get("payload_mass_g", 0.0))
-    battery_g = float(cfg["battery_mass_g"])
+    dry_base = _as_num(cfg["dry_mass_no_battery_g"], "dry_mass_no_battery_g")
+    contingency_pct = _as_num(cfg.get("dry_contingency_pct", 8.0), "dry_contingency_pct")
+    payload_g = _as_num(cfg.get("payload_mass_g", 0.0), "payload_mass_g")
+    battery_g = _as_num(cfg["battery_mass_g"], "battery_mass_g")
     if dry_base < 0.0 or contingency_pct < 0.0 or payload_g < 0.0 or battery_g <= 0.0:
         raise ValueError("Masses/contingency must be non-negative and battery_mass_g must be > 0.")
     dry_with_margin = dry_base * (1.0 + contingency_pct / 100.0)
@@ -136,22 +160,22 @@ def evaluate_powertrain(cfg: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("AUW must be > 0")
     auw_kg = auw_g / 1000.0
 
-    env = cfg.get("environment", {})
-    alt_m = float(env.get("altitude_m", 0.0))
-    temp_c = float(env.get("temp_c", 20.0))
+    env = _require_dict(cfg.get("environment", {}), "environment")
+    alt_m = _as_num(env.get("altitude_m", 0.0), "environment.altitude_m")
+    temp_c = _as_num(env.get("temp_c", 20.0), "environment.temp_c")
     rho, a_sound = isa_atmosphere(alt_m, temp_c)
     rho_ratio = rho / RHO_SL
 
-    bat = cfg["battery"]
+    bat = _require_dict(cfg["battery"], "battery")
     chem = str(bat.get("chemistry", "lipo")).lower()
     if chem not in CELL_NOMINAL_V:
         raise ValueError(f"Unsupported battery chemistry '{chem}'. Use lipo, lihv, or liion.")
-    cells_s = int(bat["cells_s"])
-    cap_mah = float(bat["capacity_mah"])
-    c_cont = float(bat["c_rating_cont"])
-    c_burst = float(bat.get("c_rating_burst", c_cont * 1.5))
-    dod = float(bat.get("dod", 0.80))
-    pack_ir_ohm = float(bat["pack_ir_ohm"]) if bat.get("pack_ir_ohm") is not None else None
+    cells_s = _as_int(bat["cells_s"], "battery.cells_s")
+    cap_mah = _as_num(bat["capacity_mah"], "battery.capacity_mah")
+    c_cont = _as_num(bat["c_rating_cont"], "battery.c_rating_cont")
+    c_burst = _as_num(bat.get("c_rating_burst", c_cont * 1.5), "battery.c_rating_burst")
+    dod = _as_num(bat.get("dod", 0.80), "battery.dod")
+    pack_ir_ohm = _as_num(bat["pack_ir_ohm"], "battery.pack_ir_ohm") if bat.get("pack_ir_ohm") is not None else None
     if cells_s <= 0 or cap_mah <= 0.0 or c_cont <= 0.0 or c_burst <= 0.0:
         raise ValueError("battery cells_s, capacity_mah, c_rating_cont, and c_rating_burst must be > 0.")
     if c_burst < c_cont:
@@ -165,10 +189,10 @@ def evaluate_powertrain(cfg: dict[str, Any]) -> dict[str, Any]:
     v_max = cells_s * CELL_MAX_V[chem]
     usable_wh = v_nom * (cap_mah / 1000.0) * dod
 
-    motor = cfg["motor"]
-    kv = float(motor["kv"])
-    raw_t_max_g = float(motor["max_thrust_g"])
-    i_max_motor_a = float(motor["max_current_a"])
+    motor = _require_dict(cfg["motor"], "motor")
+    kv = _as_num(motor["kv"], "motor.kv")
+    raw_t_max_g = _as_num(motor["max_thrust_g"], "motor.max_thrust_g")
+    i_max_motor_a = _as_num(motor["max_current_a"], "motor.max_current_a")
     if kv <= 0.0 or raw_t_max_g <= 0.0 or i_max_motor_a <= 0.0:
         raise ValueError("motor kv, max_thrust_g, and max_current_a must be > 0.")
     t_max_motor_g = raw_t_max_g * rho_ratio
@@ -182,16 +206,16 @@ def evaluate_powertrain(cfg: dict[str, Any]) -> dict[str, Any]:
 
     estimated_hover_power = False
     if "hover_power_w" in motor and motor["hover_power_w"] is not None:
-        p_motor_hover_w = float(motor["hover_power_w"]) / math.sqrt(rho_ratio)
+        p_motor_hover_w = _as_num(motor["hover_power_w"], "motor.hover_power_w") / math.sqrt(rho_ratio)
     elif "hover_current_a" in motor and motor["hover_current_a"] is not None:
-        p_motor_hover_w = (float(motor["hover_current_a"]) * v_nom) / math.sqrt(rho_ratio)
+        p_motor_hover_w = (_as_num(motor["hover_current_a"], "motor.hover_current_a") * v_nom) / math.sqrt(rho_ratio)
     else:
         p_motor_hover_w = (v_nom * i_max_motor_a * rho_ratio) * (hover_load_ratio ** 1.5)
         estimated_hover_power = True
     if p_motor_hover_w < 0.0:
         raise ValueError("Hover motor power must be >= 0.")
 
-    p_avionics_w = float(cfg.get("avionics_power_w", 10.0))
+    p_avionics_w = _as_num(cfg.get("avionics_power_w", 10.0), "avionics_power_w")
     if p_avionics_w < 0.0:
         raise ValueError("avionics_power_w must be >= 0.")
     p_hover_total_w = (rotors * p_motor_hover_w) + p_avionics_w
@@ -199,13 +223,15 @@ def evaluate_powertrain(cfg: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Total hover power must be > 0.")
     i_hover_total_a = p_hover_total_w / v_nom
 
-    mission_factor = float(cfg.get("mission_factor", 0.85))
+    mission_factor = _as_num(cfg.get("mission_factor", 0.85), "mission_factor")
     if not (0.0 < mission_factor <= 1.0):
         raise ValueError("mission_factor must be in (0, 1].")
     t_hover_min = (usable_wh / p_hover_total_w) * 60.0
     t_mission_min = t_hover_min * mission_factor
 
-    i_avionics_peak_a = float(cfg.get("avionics_peak_a", p_avionics_w / v_nom))
+    i_avionics_peak_a = _as_num(cfg.get("avionics_peak_a", p_avionics_w / v_nom), "avionics_peak_a")
+    if i_avionics_peak_a < 0.0:
+        raise ValueError("avionics_peak_a must be >= 0.")
     i_peak_total_a = (rotors * i_max_motor_a) + i_avionics_peak_a
 
     cap_ah = cap_mah / 1000.0
@@ -219,7 +245,8 @@ def evaluate_powertrain(cfg: dict[str, Any]) -> dict[str, Any]:
 
     wire_sizing_a = max(i_hover_total_a * 1.25, i_peak_total_a * 0.65)
     rec_wire = recommend_awg(wire_sizing_a)
-    lead_len_m = float(cfg.get("wiring", {}).get("main_lead_length_m", 0.25))
+    wiring = _require_dict(cfg.get("wiring", {}), "wiring")
+    lead_len_m = _as_num(wiring.get("main_lead_length_m", 0.25), "wiring.main_lead_length_m")
     if lead_len_m < 0.0:
         raise ValueError("wiring.main_lead_length_m must be >= 0.")
     wire_r_ohm = (wire_resistance_mohm_per_m(wire_sizing_a) / 1000.0) * (2.0 * lead_len_m)
@@ -229,24 +256,24 @@ def evaluate_powertrain(cfg: dict[str, Any]) -> dict[str, Any]:
     wire_loss_hover_w = (i_hover_total_a**2) * wire_r_ohm
     wire_loss_peak_w = (i_peak_total_a**2) * wire_r_ohm
 
-    esc = cfg["esc"]
-    esc_cont_a = float(esc["continuous_a"])
-    esc_burst_a = float(esc.get("burst_a", esc_cont_a * 1.25))
+    esc = _require_dict(cfg["esc"], "esc")
+    esc_cont_a = _as_num(esc["continuous_a"], "esc.continuous_a")
+    esc_burst_a = _as_num(esc.get("burst_a", esc_cont_a * 1.25), "esc.burst_a")
     if esc_cont_a <= 0.0 or esc_burst_a <= 0.0:
         raise ValueError("esc continuous_a and burst_a must be > 0.")
     if esc_burst_a < esc_cont_a:
         raise ValueError("esc.burst_a must be >= continuous_a.")
     esc_margin_pct = ((esc_cont_a - i_max_motor_a) / i_max_motor_a) * 100.0
 
-    prop = cfg["propeller"]
-    d_in = float(prop["diameter_in"])
+    prop = _require_dict(cfg["propeller"], "propeller")
+    d_in = _as_num(prop["diameter_in"], "propeller.diameter_in")
     if d_in <= 0.0:
         raise ValueError("propeller.diameter_in must be > 0.")
     d_m = d_in * 0.0254
     d_dm = d_in * 0.254
     swept_disks = (rotors / 2.0) if (coaxial and rotors >= 2) else float(rotors)
     disk_loading_g_dm2 = auw_g / (swept_disks * math.pi * ((d_dm / 2.0) ** 2))
-    max_rpm = float(prop.get("max_rpm", v_nom * kv * 0.80))
+    max_rpm = _as_num(prop.get("max_rpm", v_nom * kv * 0.80), "propeller.max_rpm")
     if max_rpm <= 0.0:
         raise ValueError("propeller.max_rpm must be > 0.")
     tip_speed_ms = math.pi * d_m * (max_rpm / 60.0)
@@ -431,13 +458,26 @@ def main() -> int:
                 cfg = json.load(f)
         _ensure_finite_json(cfg)
         res = evaluate_powertrain(cfg)
-    except (ValueError, OverflowError, OSError, KeyError, TypeError) as exc:
+        _ensure_finite_json(res, "result")
+        if args.json:
+            print(json.dumps(res, indent=2, allow_nan=False))
+        else:
+            print(format_report(res))
+    except (
+        ValueError,
+        OverflowError,
+        ZeroDivisionError,
+        AttributeError,
+        IndexError,
+        OSError,
+        UnicodeDecodeError,
+        RecursionError,
+        KeyError,
+        TypeError,
+        json.JSONDecodeError,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    if args.json:
-        print(json.dumps(res, indent=2, allow_nan=False))
-    else:
-        print(format_report(res))
     return 0
 
 

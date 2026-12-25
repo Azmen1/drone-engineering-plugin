@@ -1062,10 +1062,37 @@ def _slice_time_window(
     return log, alignment
 
 
+def _strict_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise LogError(f"Option '{name}' must be an integer (not bool/float/str), got {val!r}.")
+    return val
+
+
+def _strict_float(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise LogError(f"Option '{name}' must be a finite number (not bool/str), got {val!r}.")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise LogError(f"Option '{name}' must be finite, got {val!r}.")
+    return fval
+
+
+def _strict_bool(val: Any, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise LogError(f"Option '{name}' must be a boolean, got {val!r}.")
+    return val
+
+
+def _strict_str(val: Any, name: str) -> str:
+    if not isinstance(val, str):
+        raise LogError(f"Option '{name}' must be a string, got {val!r}.")
+    return val
+
+
 def _parse_instance_opt(val: Any, name: str) -> int | None:
     if val is None:
         return None
-    iv = int(val)
+    iv = _strict_int(val, f"{name}_instance")
     if iv < 0:
         raise LogError(f"--{name}-instance must be >= 0, got {iv}.")
     return iv
@@ -1279,19 +1306,19 @@ def _load_flight_log(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[Par
             "Provide an input via --log <path|->, --csv <path|->, --csv-dir <dir>, or per-topic --*-csv flags."
         )
 
-    delimiter = str(_resolve_opt(getattr(args, "delimiter", None), cfg, "delimiter", ","))
+    delimiter = _strict_str(_resolve_opt(getattr(args, "delimiter", None), cfg, "delimiter", ","), "delimiter")
     if delimiter == "\\t":
         delimiter = "\t"
     if len(delimiter) != 1:
         raise LogError(f"Delimiter must be a single character, got {delimiter!r}.")
-    time_unit = str(_resolve_opt(getattr(args, "time_unit", None), cfg, "time_unit", "auto"))
+    time_unit = _strict_str(_resolve_opt(getattr(args, "time_unit", None), cfg, "time_unit", "auto"), "time_unit")
     if time_unit not in ("auto", "s", "ms", "us"):
         raise LogError(f"Invalid time unit: {time_unit!r}")
-    gyro_unit = str(_resolve_opt(getattr(args, "gyro_unit", None), cfg, "gyro_unit", "rad_s"))
+    gyro_unit = _strict_str(_resolve_opt(getattr(args, "gyro_unit", None), cfg, "gyro_unit", "rad_s"), "gyro_unit")
     if gyro_unit not in ("rad_s", "deg_s"):
         raise LogError(f"Invalid gyro unit: {gyro_unit!r}")
-    max_file_mb = float(_resolve_opt(getattr(args, "max_file_mb", None), cfg, "max_file_mb", 50.0))
-    max_rows = int(_resolve_opt(getattr(args, "max_rows", None), cfg, "max_rows", 250_000))
+    max_file_mb = _strict_float(_resolve_opt(getattr(args, "max_file_mb", None), cfg, "max_file_mb", 50.0), "max_file_mb")
+    max_rows = _strict_int(_resolve_opt(getattr(args, "max_rows", None), cfg, "max_rows", 250_000), "max_rows")
     if not math.isfinite(max_file_mb) or max_file_mb <= 0.0:
         raise LogError("--max-file-mb must be a finite value > 0.")
     if max_rows <= 0:
@@ -2631,56 +2658,61 @@ def _build_thresholds_used(opts: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def _build_and_validate_opts(args: argparse.Namespace, cfg: dict[str, Any]) -> dict[str, Any]:
+    raw_esc_tel = _resolve_opt(getattr(args, "has_esc_telemetry", None), cfg, "has_esc_telemetry", False)
+    if getattr(args, "has_esc_telemetry", False):
+        has_esc_tel = True
+    else:
+        has_esc_tel = _strict_bool(cfg.get("has_esc_telemetry", False), "has_esc_telemetry") if "has_esc_telemetry" in cfg else _strict_bool(raw_esc_tel, "has_esc_telemetry")
     opts: dict[str, Any] = {
-        "fft_size": int(_resolve_opt(getattr(args, "fft_size", None), cfg, "fft_size", 1024)),
-        "max_fft_windows": int(_resolve_opt(getattr(args, "max_fft_windows", None), cfg, "max_fft_windows", 64)),
-        "fft_min_freq_hz": float(_resolve_opt(getattr(args, "fft_min_freq_hz", None), cfg, "fft_min_freq_hz", 10.0)),
-        "fft_min_snr_db": float(_resolve_opt(getattr(args, "fft_min_snr_db", None), cfg, "fft_min_snr_db", 10.0)),
-        "fft_caution_snr_db": float(_resolve_opt(getattr(args, "fft_caution_snr_db", None), cfg, "fft_caution_snr_db", 15.0)),
-        "fft_fail_snr_db": float(_resolve_opt(getattr(args, "fft_fail_snr_db", None), cfg, "fft_fail_snr_db", 25.0)),
-        "fft_caution_amp_rads": float(_resolve_opt(getattr(args, "fft_caution_amp_rads", None), cfg, "fft_caution_amp_rads", 0.25)),
-        "fft_fail_amp_rads": float(_resolve_opt(getattr(args, "fft_fail_amp_rads", None), cfg, "fft_fail_amp_rads", 0.60)),
-        "harmonic_tol_pct": float(_resolve_opt(getattr(args, "harmonic_tol_pct", None), cfg, "harmonic_tol_pct", 5.0)),
-        "notch_bw_ratio": float(_resolve_opt(getattr(args, "notch_bw_ratio", None), cfg, "notch_bw_ratio", 0.5)),
-        "dt_jitter_caution_pct": float(_resolve_opt(getattr(args, "dt_jitter_caution_pct", None), cfg, "dt_jitter_caution_pct", 5.0)),
+        "fft_size": _strict_int(_resolve_opt(getattr(args, "fft_size", None), cfg, "fft_size", 1024), "fft_size"),
+        "max_fft_windows": _strict_int(_resolve_opt(getattr(args, "max_fft_windows", None), cfg, "max_fft_windows", 64), "max_fft_windows"),
+        "fft_min_freq_hz": _strict_float(_resolve_opt(getattr(args, "fft_min_freq_hz", None), cfg, "fft_min_freq_hz", 10.0), "fft_min_freq_hz"),
+        "fft_min_snr_db": _strict_float(_resolve_opt(getattr(args, "fft_min_snr_db", None), cfg, "fft_min_snr_db", 10.0), "fft_min_snr_db"),
+        "fft_caution_snr_db": _strict_float(_resolve_opt(getattr(args, "fft_caution_snr_db", None), cfg, "fft_caution_snr_db", 15.0), "fft_caution_snr_db"),
+        "fft_fail_snr_db": _strict_float(_resolve_opt(getattr(args, "fft_fail_snr_db", None), cfg, "fft_fail_snr_db", 25.0), "fft_fail_snr_db"),
+        "fft_caution_amp_rads": _strict_float(_resolve_opt(getattr(args, "fft_caution_amp_rads", None), cfg, "fft_caution_amp_rads", 0.25), "fft_caution_amp_rads"),
+        "fft_fail_amp_rads": _strict_float(_resolve_opt(getattr(args, "fft_fail_amp_rads", None), cfg, "fft_fail_amp_rads", 0.60), "fft_fail_amp_rads"),
+        "harmonic_tol_pct": _strict_float(_resolve_opt(getattr(args, "harmonic_tol_pct", None), cfg, "harmonic_tol_pct", 5.0), "harmonic_tol_pct"),
+        "notch_bw_ratio": _strict_float(_resolve_opt(getattr(args, "notch_bw_ratio", None), cfg, "notch_bw_ratio", 0.5), "notch_bw_ratio"),
+        "dt_jitter_caution_pct": _strict_float(_resolve_opt(getattr(args, "dt_jitter_caution_pct", None), cfg, "dt_jitter_caution_pct", 5.0), "dt_jitter_caution_pct"),
         "hover_rpm": _resolve_opt(getattr(args, "hover_rpm", None), cfg, "hover_rpm", None),
-        "blades": int(_resolve_opt(getattr(args, "blades", None), cfg, "blades", 2)),
+        "blades": _strict_int(_resolve_opt(getattr(args, "blades", None), cfg, "blades", 2), "blades"),
         "hover_throttle": _resolve_opt(getattr(args, "hover_throttle", None), cfg, "hover_throttle", None),
-        "has_esc_telemetry": bool(getattr(args, "has_esc_telemetry", False) or cfg.get("has_esc_telemetry", False)),
-        "vibe_caution_ms2": float(_resolve_opt(getattr(args, "vibe_caution_ms2", None), cfg, "vibe_caution_ms2", 15.0)),
-        "vibe_fail_ms2": float(_resolve_opt(getattr(args, "vibe_fail_ms2", None), cfg, "vibe_fail_ms2", 30.0)),
-        "accel_clip_g": float(_resolve_opt(getattr(args, "accel_clip_g", None), cfg, "accel_clip_g", 16.0)),
+        "has_esc_telemetry": has_esc_tel,
+        "vibe_caution_ms2": _strict_float(_resolve_opt(getattr(args, "vibe_caution_ms2", None), cfg, "vibe_caution_ms2", 15.0), "vibe_caution_ms2"),
+        "vibe_fail_ms2": _strict_float(_resolve_opt(getattr(args, "vibe_fail_ms2", None), cfg, "vibe_fail_ms2", 30.0), "vibe_fail_ms2"),
+        "accel_clip_g": _strict_float(_resolve_opt(getattr(args, "accel_clip_g", None), cfg, "accel_clip_g", 16.0), "accel_clip_g"),
         "cells_s": _resolve_opt(getattr(args, "cells_s", None), cfg, "cells_s", None),
-        "cells_p": int(_resolve_opt(getattr(args, "cells_p", None), cfg, "cells_p", 1)),
-        "chemistry": str(_resolve_opt(getattr(args, "chemistry", None), cfg, "chemistry", "lipo")),
+        "cells_p": _strict_int(_resolve_opt(getattr(args, "cells_p", None), cfg, "cells_p", 1), "cells_p"),
+        "chemistry": _strict_str(_resolve_opt(getattr(args, "chemistry", None), cfg, "chemistry", "lipo"), "chemistry"),
         "expected_pack_ir_ohm": _resolve_opt(getattr(args, "expected_pack_ir_ohm", None), cfg, "expected_pack_ir_ohm", None),
-        "min_active_curr_a": float(_resolve_opt(getattr(args, "min_active_curr_a", None), cfg, "min_active_curr_a", 1.0)),
-        "min_current_std_a": float(_resolve_opt(getattr(args, "min_current_std_a", None), cfg, "min_current_std_a", 0.5)),
-        "sag_caution_pct": float(_resolve_opt(getattr(args, "sag_caution_pct", None), cfg, "sag_caution_pct", 15.0)),
-        "sag_fail_pct": float(_resolve_opt(getattr(args, "sag_fail_pct", None), cfg, "sag_fail_pct", 25.0)),
+        "min_active_curr_a": _strict_float(_resolve_opt(getattr(args, "min_active_curr_a", None), cfg, "min_active_curr_a", 1.0), "min_active_curr_a"),
+        "min_current_std_a": _strict_float(_resolve_opt(getattr(args, "min_current_std_a", None), cfg, "min_current_std_a", 0.5), "min_current_std_a"),
+        "sag_caution_pct": _strict_float(_resolve_opt(getattr(args, "sag_caution_pct", None), cfg, "sag_caution_pct", 15.0), "sag_caution_pct"),
+        "sag_fail_pct": _strict_float(_resolve_opt(getattr(args, "sag_fail_pct", None), cfg, "sag_fail_pct", 25.0), "sag_fail_pct"),
         "v_cell_caution_v": _resolve_opt(getattr(args, "v_cell_caution_v", None), cfg, "v_cell_caution_v", None),
         "v_cell_fail_v": _resolve_opt(getattr(args, "v_cell_fail_v", None), cfg, "v_cell_fail_v", None),
-        "ekf_caution_ratio": float(_resolve_opt(getattr(args, "ekf_caution_ratio", None), cfg, "ekf_caution_ratio", 0.5)),
-        "ekf_fail_ratio": float(_resolve_opt(getattr(args, "ekf_fail_ratio", None), cfg, "ekf_fail_ratio", 1.0)),
-        "motor_scale": str(_resolve_opt(getattr(args, "motor_scale", None), cfg, "motor_scale", "auto")),
-        "motor_pwm_min": float(_resolve_opt(getattr(args, "motor_pwm_min", None), cfg, "motor_pwm_min", 1000.0)),
-        "motor_pwm_max": float(_resolve_opt(getattr(args, "motor_pwm_max", None), cfg, "motor_pwm_max", 2000.0)),
-        "mot_sat_threshold": float(_resolve_opt(getattr(args, "mot_sat_threshold", None), cfg, "mot_sat_threshold", 0.95)),
-        "mot_sat_caution_pct": float(_resolve_opt(getattr(args, "mot_sat_caution_pct", None), cfg, "mot_sat_caution_pct", 2.0)),
-        "mot_sat_fail_pct": float(_resolve_opt(getattr(args, "mot_sat_fail_pct", None), cfg, "mot_sat_fail_pct", 10.0)),
-        "mot_spread_caution": float(_resolve_opt(getattr(args, "mot_spread_caution", None), cfg, "mot_spread_caution", 0.12)),
-        "mot_spread_fail": float(_resolve_opt(getattr(args, "mot_spread_fail", None), cfg, "mot_spread_fail", 0.25)),
-        "gnss_hdop_p95_caution": float(_resolve_opt(getattr(args, "gnss_hdop_p95_caution", None), cfg, "gnss_hdop_p95_caution", 2.0)),
-        "gnss_hdop_p95_fail": float(_resolve_opt(getattr(args, "gnss_hdop_p95_fail", None), cfg, "gnss_hdop_p95_fail", 3.0)),
-        "gnss_hdop_max_fail": float(_resolve_opt(getattr(args, "gnss_hdop_max_fail", None), cfg, "gnss_hdop_max_fail", 5.0)),
-        "gnss_sats_caution": int(_resolve_opt(getattr(args, "gnss_sats_caution", None), cfg, "gnss_sats_caution", 8)),
-        "gnss_sats_fail": int(_resolve_opt(getattr(args, "gnss_sats_fail", None), cfg, "gnss_sats_fail", 6)),
-        "rc_rssi_mode": str(_resolve_opt(getattr(args, "rc_rssi_mode", None), cfg, "rc_rssi_mode", "auto")),
-        "rc_rssi_pct_caution": float(_resolve_opt(getattr(args, "rc_rssi_pct_caution", None), cfg, "rc_rssi_pct_caution", 40.0)),
-        "rc_rssi_pct_fail": float(_resolve_opt(getattr(args, "rc_rssi_pct_fail", None), cfg, "rc_rssi_pct_fail", 20.0)),
-        "rc_rssi_dbm_caution": float(_resolve_opt(getattr(args, "rc_rssi_dbm_caution", None), cfg, "rc_rssi_dbm_caution", -95.0)),
-        "rc_rssi_dbm_fail": float(_resolve_opt(getattr(args, "rc_rssi_dbm_fail", None), cfg, "rc_rssi_dbm_fail", -105.0)),
-        "max_rows": int(_resolve_opt(getattr(args, "max_rows", None), cfg, "max_rows", 250_000)),
+        "ekf_caution_ratio": _strict_float(_resolve_opt(getattr(args, "ekf_caution_ratio", None), cfg, "ekf_caution_ratio", 0.5), "ekf_caution_ratio"),
+        "ekf_fail_ratio": _strict_float(_resolve_opt(getattr(args, "ekf_fail_ratio", None), cfg, "ekf_fail_ratio", 1.0), "ekf_fail_ratio"),
+        "motor_scale": _strict_str(_resolve_opt(getattr(args, "motor_scale", None), cfg, "motor_scale", "auto"), "motor_scale"),
+        "motor_pwm_min": _strict_float(_resolve_opt(getattr(args, "motor_pwm_min", None), cfg, "motor_pwm_min", 1000.0), "motor_pwm_min"),
+        "motor_pwm_max": _strict_float(_resolve_opt(getattr(args, "motor_pwm_max", None), cfg, "motor_pwm_max", 2000.0), "motor_pwm_max"),
+        "mot_sat_threshold": _strict_float(_resolve_opt(getattr(args, "mot_sat_threshold", None), cfg, "mot_sat_threshold", 0.95), "mot_sat_threshold"),
+        "mot_sat_caution_pct": _strict_float(_resolve_opt(getattr(args, "mot_sat_caution_pct", None), cfg, "mot_sat_caution_pct", 2.0), "mot_sat_caution_pct"),
+        "mot_sat_fail_pct": _strict_float(_resolve_opt(getattr(args, "mot_sat_fail_pct", None), cfg, "mot_sat_fail_pct", 10.0), "mot_sat_fail_pct"),
+        "mot_spread_caution": _strict_float(_resolve_opt(getattr(args, "mot_spread_caution", None), cfg, "mot_spread_caution", 0.12), "mot_spread_caution"),
+        "mot_spread_fail": _strict_float(_resolve_opt(getattr(args, "mot_spread_fail", None), cfg, "mot_spread_fail", 0.25), "mot_spread_fail"),
+        "gnss_hdop_p95_caution": _strict_float(_resolve_opt(getattr(args, "gnss_hdop_p95_caution", None), cfg, "gnss_hdop_p95_caution", 2.0), "gnss_hdop_p95_caution"),
+        "gnss_hdop_p95_fail": _strict_float(_resolve_opt(getattr(args, "gnss_hdop_p95_fail", None), cfg, "gnss_hdop_p95_fail", 3.0), "gnss_hdop_p95_fail"),
+        "gnss_hdop_max_fail": _strict_float(_resolve_opt(getattr(args, "gnss_hdop_max_fail", None), cfg, "gnss_hdop_max_fail", 5.0), "gnss_hdop_max_fail"),
+        "gnss_sats_caution": _strict_int(_resolve_opt(getattr(args, "gnss_sats_caution", None), cfg, "gnss_sats_caution", 8), "gnss_sats_caution"),
+        "gnss_sats_fail": _strict_int(_resolve_opt(getattr(args, "gnss_sats_fail", None), cfg, "gnss_sats_fail", 6), "gnss_sats_fail"),
+        "rc_rssi_mode": _strict_str(_resolve_opt(getattr(args, "rc_rssi_mode", None), cfg, "rc_rssi_mode", "auto"), "rc_rssi_mode"),
+        "rc_rssi_pct_caution": _strict_float(_resolve_opt(getattr(args, "rc_rssi_pct_caution", None), cfg, "rc_rssi_pct_caution", 40.0), "rc_rssi_pct_caution"),
+        "rc_rssi_pct_fail": _strict_float(_resolve_opt(getattr(args, "rc_rssi_pct_fail", None), cfg, "rc_rssi_pct_fail", 20.0), "rc_rssi_pct_fail"),
+        "rc_rssi_dbm_caution": _strict_float(_resolve_opt(getattr(args, "rc_rssi_dbm_caution", None), cfg, "rc_rssi_dbm_caution", -95.0), "rc_rssi_dbm_caution"),
+        "rc_rssi_dbm_fail": _strict_float(_resolve_opt(getattr(args, "rc_rssi_dbm_fail", None), cfg, "rc_rssi_dbm_fail", -105.0), "rc_rssi_dbm_fail"),
+        "max_rows": _strict_int(_resolve_opt(getattr(args, "max_rows", None), cfg, "max_rows", 250_000), "max_rows"),
     }
 
     # Check finiteness on all floats
@@ -2699,23 +2731,27 @@ def _build_and_validate_opts(args: argparse.Namespace, cfg: dict[str, Any]) -> d
     if opts["chemistry"] not in CHEM_CELL_DEFAULTS:
         raise LogError(f"Invalid chemistry: {opts['chemistry']!r}")
     if opts["cells_s"] is not None:
-        opts["cells_s"] = int(opts["cells_s"])
+        opts["cells_s"] = _strict_int(opts["cells_s"], "cells_s")
         if opts["cells_s"] <= 0:
             raise LogError("--cells-s must be > 0.")
     if opts["cells_p"] <= 0:
         raise LogError("--cells-p must be > 0.")
     if opts["hover_rpm"] is not None:
-        opts["hover_rpm"] = float(opts["hover_rpm"])
-        if not math.isfinite(opts["hover_rpm"]) or opts["hover_rpm"] <= 0.0:
+        opts["hover_rpm"] = _strict_float(opts["hover_rpm"], "hover_rpm")
+        if opts["hover_rpm"] <= 0.0:
             raise LogError("--hover-rpm must be finite and > 0.")
     if opts["hover_throttle"] is not None:
-        opts["hover_throttle"] = float(opts["hover_throttle"])
-        if not math.isfinite(opts["hover_throttle"]) or not (0.0 < opts["hover_throttle"] <= 1.0):
+        opts["hover_throttle"] = _strict_float(opts["hover_throttle"], "hover_throttle")
+        if not (0.0 < opts["hover_throttle"] <= 1.0):
             raise LogError("--hover-throttle must be in (0, 1].")
     if opts["expected_pack_ir_ohm"] is not None:
-        opts["expected_pack_ir_ohm"] = float(opts["expected_pack_ir_ohm"])
-        if not math.isfinite(opts["expected_pack_ir_ohm"]) or opts["expected_pack_ir_ohm"] <= 0.0:
+        opts["expected_pack_ir_ohm"] = _strict_float(opts["expected_pack_ir_ohm"], "expected_pack_ir_ohm")
+        if opts["expected_pack_ir_ohm"] <= 0.0:
             raise LogError("--expected-pack-ir-ohm must be finite and > 0.")
+    if opts["v_cell_caution_v"] is not None:
+        opts["v_cell_caution_v"] = _strict_float(opts["v_cell_caution_v"], "v_cell_caution_v")
+    if opts["v_cell_fail_v"] is not None:
+        opts["v_cell_fail_v"] = _strict_float(opts["v_cell_fail_v"], "v_cell_fail_v")
     if opts["motor_scale"] not in ("auto", "norm", "pwm"):
         raise LogError(f"Invalid motor scale: {opts['motor_scale']!r}")
     if opts["motor_pwm_min"] >= opts["motor_pwm_max"]:
@@ -3260,7 +3296,21 @@ def main() -> int:
         else:
             print(_format_analyze_text(res))
         return 0
-    except (BinaryDecodeError, LogError, ValueError, OverflowError, KeyError, TypeError, OSError, UnicodeDecodeError, csv.Error) as exc:
+    except (
+        BinaryDecodeError,
+        LogError,
+        ValueError,
+        OverflowError,
+        ZeroDivisionError,
+        AttributeError,
+        IndexError,
+        RecursionError,
+        KeyError,
+        TypeError,
+        OSError,
+        UnicodeDecodeError,
+        csv.Error,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

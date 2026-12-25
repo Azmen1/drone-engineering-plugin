@@ -290,6 +290,8 @@ class Symbol(str):
 
 
 def _parse_finite_float(val: Any, label: str = "value") -> float:
+    if isinstance(val, bool):
+        raise AuditError(f"Invalid numeric {label}: {val!r}")
     try:
         num = float(val)
     except (TypeError, ValueError) as exc:
@@ -1128,6 +1130,8 @@ def parse_pcb(tree: list[Any]) -> PcbBoard:
         ln = _first_child(sn, "layer")
         if stn is None or enn is None or wn is None or ln is None:
             raise AuditError("Malformed PCB (segment) missing start/end/width/layer")
+        if len(wn) < 2 or len(ln) < 2:
+            raise AuditError("Malformed PCB (segment) empty width or layer")
         sx, sy = _parse_xy(stn, "segment.start")
         ex, ey = _parse_xy(enn, "segment.end")
         width = _parse_finite_float(wn[1], "segment.width")
@@ -1143,6 +1147,8 @@ def parse_pcb(tree: list[Any]) -> PcbBoard:
         ln = _first_child(an, "layer")
         if stn is None or mdn is None or enn is None or wn is None or ln is None:
             raise AuditError("Malformed PCB (arc) missing start/mid/end/width/layer")
+        if len(wn) < 2 or len(ln) < 2:
+            raise AuditError("Malformed PCB (arc) empty width or layer")
         sx, sy = _parse_xy(stn, "arc.start")
         mx, my = _parse_xy(mdn, "arc.mid")
         ex, ey = _parse_xy(enn, "arc.end")
@@ -1809,6 +1815,10 @@ def _aabb_min_dist(b1: tuple[float, float, float, float], b2: tuple[float, float
     return math.hypot(dx, dy)
 
 
+MAX_GRID_CELLS_PER_ITEM = 4096
+MAX_GRID_QUERY_CELLS = 16384
+
+
 class _SpatialGrid:
     """Pure-stdlib 2D uniform spatial grid for exact radius/lower-bound queries."""
 
@@ -1817,25 +1827,40 @@ class _SpatialGrid:
         self.cell_size = max(1.0, float(cell_size))
         inv = 1.0 / self.cell_size
         self.cells: dict[tuple[int, int], list[int]] = {}
+        self.oversized: list[int] = []
         for idx, b in enumerate(boxes):
+            if not all(math.isfinite(c) for c in b):
+                self.oversized.append(idx)
+                continue
             ix0 = math.floor(b[0] * inv)
             ix1 = math.floor(b[2] * inv)
             iy0 = math.floor(b[1] * inv)
             iy1 = math.floor(b[3] * inv)
+            nx = ix1 - ix0 + 1
+            ny = iy1 - iy0 + 1
+            if nx > MAX_GRID_CELLS_PER_ITEM or ny > MAX_GRID_CELLS_PER_ITEM or nx * ny > MAX_GRID_CELLS_PER_ITEM:
+                self.oversized.append(idx)
+                continue
             for ix in range(ix0, ix1 + 1):
                 for iy in range(iy0, iy1 + 1):
                     self.cells.setdefault((ix, iy), []).append(idx)
 
     def query_radius(self, box: tuple[float, float, float, float], radius: float) -> list[int]:
+        lim = radius + 1e-9
+        boxes = self.boxes
+        if not (math.isfinite(radius) and all(math.isfinite(c) for c in box)):
+            return [idx for idx, b in enumerate(boxes) if _aabb_min_dist(box, b) <= lim]
         inv = 1.0 / self.cell_size
         ix0 = math.floor((box[0] - radius) * inv)
         ix1 = math.floor((box[2] + radius) * inv)
         iy0 = math.floor((box[1] - radius) * inv)
         iy1 = math.floor((box[3] + radius) * inv)
+        qnx = ix1 - ix0 + 1
+        qny = iy1 - iy0 + 1
+        if qnx > MAX_GRID_QUERY_CELLS or qny > MAX_GRID_QUERY_CELLS or qnx * qny > MAX_GRID_QUERY_CELLS:
+            return [idx for idx, b in enumerate(boxes) if _aabb_min_dist(box, b) <= lim]
         seen: set[int] = set()
         out: list[int] = []
-        lim = radius + 1e-9
-        boxes = self.boxes
         cells = self.cells
         for ix in range(ix0, ix1 + 1):
             for iy in range(iy0, iy1 + 1):
@@ -1848,6 +1873,12 @@ class _SpatialGrid:
                     seen.add(idx)
                     if _aabb_min_dist(box, boxes[idx]) <= lim:
                         out.append(idx)
+        for idx in self.oversized:
+            if idx in seen:
+                continue
+            seen.add(idx)
+            if _aabb_min_dist(box, boxes[idx]) <= lim:
+                out.append(idx)
         return out
 
 
@@ -1881,8 +1912,14 @@ def _is_power_net_name(name: str, extra_power_nets: dict[str, Any]) -> bool:
 
 def _exact_i2c_window(vdd: float, bus_cap_pf: float, mode: str, vol_max: float, iol_ma: float) -> tuple[float, float]:
     tr_s, _ = I2C_MODE_SPECS[mode]
-    rp_min = (vdd - vol_max) / (iol_ma * 1e-3)
-    rp_max = tr_s / (0.8473 * (bus_cap_pf * 1e-12))
+    denom_min = iol_ma * 1e-3
+    denom_max = 0.8473 * (bus_cap_pf * 1e-12)
+    if denom_min <= 0.0 or denom_max <= 0.0:
+        raise AuditError("I2C parameters underflow denominator to zero.")
+    rp_min = (vdd - vol_max) / denom_min
+    rp_max = tr_s / denom_max
+    if not (math.isfinite(rp_min) and math.isfinite(rp_max)):
+        raise AuditError("I2C pull-up window overflowed to non-finite value.")
     return (rp_min, rp_max)
 
 
@@ -3591,6 +3628,10 @@ def _load_config(config_path: str | None) -> dict[str, Any]:
         raise AuditError(f"Invalid config 'mcu': {data['mcu']!r}")
     if "bus_standard" in data and data["bus_standard"] not in VALID_BUS_STANDARDS:
         raise AuditError(f"Invalid config 'bus_standard': {data['bus_standard']!r}")
+    if "coated" in data and not isinstance(data["coated"], bool):
+        raise AuditError("Config 'coated' must be a boolean")
+    if "carbon_frame" in data and not isinstance(data["carbon_frame"], bool):
+        raise AuditError("Config 'carbon_frame' must be a boolean")
     return data
 
 
@@ -4029,7 +4070,20 @@ def main() -> int:
         else:
             print(format_audit_report(res))
         return 0
-    except (AuditError, ValueError, OverflowError, KeyError, TypeError, OSError) as exc:
+    except (
+        AuditError,
+        ValueError,
+        OverflowError,
+        ZeroDivisionError,
+        KeyError,
+        IndexError,
+        AttributeError,
+        TypeError,
+        OSError,
+        UnicodeDecodeError,
+        RecursionError,
+        json.JSONDecodeError,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

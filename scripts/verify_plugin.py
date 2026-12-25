@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -262,7 +263,7 @@ def check_hooks_and_safety_gate() -> None:
             ("quoted_param_name", call_payload("write_file", {"Path": str(htd_p / "q.parm"), "Content": '"ARMING_CHECK" 0\n'}), "force_ask"),
             ("partial_edit_disk_ctx", call_payload("edit_file", {"Path": str(real_parm), "Target": "1", "Replacement": "0"}), "force_ask"),
             ("partial_edit_synth", call_payload("edit_file", {"Path": str(htd_p / "missing.parm"), "Target": "ARMING_CHECK 1", "Replacement": "0"}), "force_ask"),
-            ("partial_edit_binary_file", call_payload("edit_file", {"Path": str(bin_parm), "Target": "a", "Replacement": "MOT_SPIN_ARM 0.1"}), "allow"),
+            ("partial_edit_binary_file", call_payload("edit_file", {"Path": str(bin_parm), "Target": "a", "Replacement": "MOT_SPIN_ARM 0.1"}), "force_ask"),
             ("run_cmd_heredoc_parm", call_payload("run_command", {"CommandLine": "cat <<EOF > flight.parm\nARMING_CHECK 0\nEOF"}), "force_ask"),
             ("run_cmd_sed_inplace", call_payload("run_command", {"CommandLine": "sed -i 's/ARMING_CHECK 1/ARMING_CHECK 0/' flight.parm"}), "force_ask"),
             ("run_cmd_python_write", call_payload("run_command", {"CommandLine": "python3 -c \"open('flight.parm','w').write('ARMING_CHECK 0\\n')\""}), "force_ask"),
@@ -276,6 +277,54 @@ def check_hooks_and_safety_gate() -> None:
         for label, raw, expected in hardening_cases:
             res = invoke_hook(raw)
             assert res["decision"] == expected, f"Hook hardening '{label}': expected {expected!r}, got {res!r}"
+
+        # Wave 1 (P0-01): 13 bypasses, empty-replacement delta, >512 KB, multi-edit composition, benign edits & rule glob
+        commented_parm = htd_p / "commented.parm"
+        commented_parm.write_text("# ARMING_CHECK 0\nMOT_SPIN_ARM 0.10\n", encoding="utf-8")
+        ten_parm = htd_p / "ten.parm"
+        ten_parm.write_text("ARMING_CHECK 10\nMOT_SPIN_ARM 0.10\n", encoding="utf-8")
+        large_parm = htd_p / "large.parm"
+        large_parm.write_text("MOT_SPIN_ARM 0.10\n" * 30000, encoding="utf-8")
+        assert large_parm.stat().st_size > 512 * 1024
+        split_parm = htd_p / "split.parm"
+        split_parm.write_text("FOO 1\n", encoding="utf-8")
+        benign_existing_zero = htd_p / "benign_ctx.parm"
+        benign_existing_zero.write_text("# PROPS-OFF\nARMING_CHECK 0\nMOT_SPIN_ARM 0.10\n", encoding="utf-8")
+
+        wave1_cases: list[tuple[str, str, str]] = [
+            ("w1_uncomment_empty_rep", call_payload("edit_file", {"Path": str(commented_parm), "Target": "#", "Replacement": ""}), "force_ask"),
+            ("w1_digit_del_empty_rep", call_payload("edit_file", {"Path": str(ten_parm), "Target": "1", "Replacement": ""}), "force_ask"),
+            ("w1_large_file_edit", call_payload("edit_file", {"Path": str(large_parm), "Target": "0.10", "Replacement": "0.11"}), "force_ask"),
+            ("w1_benign_edit_untouched_zero", call_payload("edit_file", {"Path": str(benign_existing_zero), "Target": "MOT_SPIN_ARM 0.10", "Replacement": "MOT_SPIN_ARM 0.12"}), "allow"),
+            ("w1_write_append", call_payload("write_file", {"Path": str(real_parm), "Append": True, "Content": "0\n"}), "force_ask"),
+            ("w1_write_append_bad_type", call_payload("write_file", {"Path": str(real_parm), "Append": "yes", "Content": "x\n"}), "deny"),
+            ("w1_write_bom", call_payload("write_file", {"Path": str(htd_p / "bom.parm"), "Content": "\ufeffARMING_CHECK 0\n"}), "force_ask"),
+            ("w1_param_set_quoted", call_payload("write_file", {"Path": str(htd_p / "pq.px4params"), "Content": 'param set "ARMING_CHECK" 0\n'}), "force_ask"),
+            ("w1_prose_after_props_off", call_payload("write_file", {"Path": str(htd_p / "pao.parm"), "Content": "# PROPS-OFF not applicable (props installed)\nARMING_CHECK 0\n"}), "force_ask"),
+            ("w1_arming_neg1", call_payload("write_file", {"Path": str(htd_p / "neg.parm"), "Content": "ARMING_CHECK -1\n"}), "force_ask"),
+            ("w1_multi_edit_split_disk", call_payload("edit_file", {"Path": str(split_parm), "Edits": [{"Target": "FOO", "Replacement": "ARMING_CHECK"}, {"Target": "1", "Replacement": "0"}]}), "force_ask"),
+            ("w1_multi_edit_split_missing", call_payload("edit_file", {"Path": str(htd_p / "nonexistent.parm"), "Edits": [{"Target": "FOO", "Replacement": "ARMING_CHECK"}, {"Target": "1", "Replacement": "0"}]}), "force_ask"),
+            ("w1_echo_unquoted", call_payload("run_command", {"CommandLine": "echo ARMING_CHECK 0 > flight.parm"}), "force_ask"),
+            ("w1_echo_unquoted_eq", call_payload("run_command", {"CommandLine": "echo ARMING_CHECK=0 > flight.parm"}), "force_ask"),
+            ("w1_printf_split", call_payload("run_command", {"CommandLine": "printf '%s %d\\n' ARMING_CHECK 0 > flight.parm"}), "force_ask"),
+            ("w1_sed_Ei", call_payload("run_command", {"CommandLine": "sed -Ei 's/ARMING_CHECK 1/ARMING_CHECK 0/' flight.parm"}), "force_ask"),
+            ("w1_sed_ibak", call_payload("run_command", {"CommandLine": "sed -i.bak 's/ARMING_CHECK 1/ARMING_CHECK 0/' flight.parm"}), "force_ask"),
+            ("w1_sed_i_empty", call_payload("run_command", {"CommandLine": "sed -i'' 's/ARMING_CHECK 1/ARMING_CHECK 0/' flight.parm"}), "force_ask"),
+            ("w1_sed_inplace_long", call_payload("run_command", {"CommandLine": "sed --in-place 's/ARMING_CHECK 1/ARMING_CHECK 0/' flight.parm"}), "force_ask"),
+            ("w1_gawk_inplace", call_payload("run_command", {"CommandLine": 'gawk -i inplace \'{sub(/ARMING_CHECK 1/,"ARMING_CHECK 0")}1\' flight.parm'}), "force_ask"),
+            ("w1_cp_overwrite", call_payload("run_command", {"CommandLine": "cp /tmp/evil.txt flight.parm"}), "force_ask"),
+            ("w1_shell_trailing_prose_deny", call_payload("run_command", {"CommandLine": "echo ARMING_CHECK 0 > flight.parm # PROPS-OFF not applicable"}), "force_ask"),
+            ("w1_shell_trailing_strict_allow", call_payload("run_command", {"CommandLine": "echo ARMING_CHECK 0 > flight.parm # PROPS-OFF: bench test"}), "allow"),
+            ("w1_shell_readonly_cat", call_payload("run_command", {"CommandLine": "cat flight.parm"}), "allow"),
+            ("w1_shell_safe_param", call_payload("run_command", {"CommandLine": "echo 'ARMING_CHECK 1' > flight.parm"}), "allow"),
+            ("w1_shell_non_param_md", call_payload("run_command", {"CommandLine": "sed -i 's/a/b/' README.md"}), "allow"),
+        ]
+        for label, raw, expected in wave1_cases:
+            res = invoke_hook(raw)
+            assert res["decision"] == expected, f"Hook wave1 '{label}': expected {expected!r}, got {res!r}"
+
+        fw_rule_fm, _ = parse_frontmatter(ROOT / "rules" / "flight-firmware-safety.md")
+        assert "**/*.param" in fw_rule_fm["globs"], fw_rule_fm["globs"]
 
 
 def run_calculator_smoke_tests() -> None:
@@ -761,6 +810,69 @@ def run_calculator_smoke_tests() -> None:
     for raw_bad in ("[1,2,3]", "null"):
         bp = run_cmd([*py, sim_script, "trim", "--config", "-", "--json"], stdin_text=raw_bad)
         assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (raw_bad, bp.returncode, bp.stderr)
+
+    # Wave 1 regressions: P0-07, P0-09, P0-10, P0-11, P1-20 across Phase-1 calculators
+    pt_tpl = json.loads(run_cmd([*py, pt_script, "--example"]).stdout)
+    arm_script = str(ROOT / "skills/structural-airframe-analysis/scripts/arm_cg_calc.py")
+    pcb_script = str(ROOT / "skills/pcb-hardware-review/scripts/pcb_trace_calc.py")
+
+    fail_sim_res = run_cmd([*py, sim_script, "sim", "--fail-rotor", "M1_FR"])
+    assert fail_sim_res.returncode == 0 and "feasible: False" in fail_sim_res.stdout and "Traceback" not in fail_sim_res.stderr, (
+        fail_sim_res.returncode, fail_sim_res.stdout, fail_sim_res.stderr
+    )
+    w1_sim_cases: list[tuple[list[str], str | None]] = [
+        (["trim", "--config", "-"], '{"rotors":[null]}'),
+        (["speed-sweep", "--max-speed-ms", "100", "--step-ms", "1e-9"], None),
+        (["payload-sweep", "--steps", "100000"], None),
+        (["sim", "--duration-s", "10000", "--dt", "0.001"], None),
+    ]
+    for mut in (
+        lambda c: c.__setitem__("esc", []),
+        lambda c: c["propeller"].__setitem__("diameter_in", 1e-100),
+        lambda c: c["battery"].__setitem__("cells_s", True),
+        lambda c: c["airframe"].__setitem__("cd_area_front_m2", -0.5),
+    ):
+        bc = json.loads(json.dumps(q_tpl))
+        mut(bc)
+        w1_sim_cases.append((["trim", "--config", "-", "--json"], json.dumps(bc)))
+    bc_div = json.loads(json.dumps(q_tpl))
+    bc_div["airframe"]["cd_area_front_m2"] = 1e200
+    w1_sim_res = run_cmd([*py, sim_script, "sim", "--config", "-", "--gust-ms", "1e100", "--gust-start-s", "0", "--json"], stdin_text=json.dumps(bc_div))
+    assert w1_sim_res.returncode == 0 and math.isfinite(json.loads(w1_sim_res.stdout)["final_alt_m"]), (w1_sim_res.returncode, w1_sim_res.stdout, w1_sim_res.stderr)
+    for bad_args, bad_in in w1_sim_cases:
+        bp = run_cmd([*py, sim_script, *bad_args], stdin_text=bad_in)
+        assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (bad_args, bp.returncode, bp.stderr)
+
+    for mut in (
+        lambda c: c.__setitem__("environment", None),
+        lambda c: c.__setitem__("wiring", None),
+        lambda c: c.__setitem__("battery", None),
+        lambda c: c.__setitem__("rotors", True),
+        lambda c: c["battery"].__setitem__("cells_s", True),
+        lambda c: c.__setitem__("avionics_peak_a", -1000.0),
+        lambda c: c["battery"].update({"capacity_mah": 1e308, "cells_s": 10000}),
+    ):
+        bc = json.loads(json.dumps(pt_tpl))
+        mut(bc)
+        bp = run_cmd([*py, pt_script, "--config", "-", "--json"], stdin_text=json.dumps(bc))
+        assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (bp.returncode, bp.stderr)
+
+    for bad_args, bad_in in (
+        (["arm", "--length-mm", "100", "--thrust-max-g", "1e-308", "--section", "rect", "--width-mm", "1e50", "--height-mm", "1e50", "--json"], None),
+        (["arm", "--length-mm", "100", "--thrust-max-g", "1000", "--section", "tube", "--od-mm", "1e-100", "--id-mm", "0", "--json"], None),
+        (["cg", "--config", "-", "--json"], json.dumps([{"name": "a", "mass_g": True, "x_mm": 0, "y_mm": 0, "z_mm": 0}])),
+    ):
+        bp = run_cmd([*py, arm_script, *bad_args], stdin_text=bad_in)
+        assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (bad_args, bp.returncode, bp.stderr)
+
+    for bad_args in (
+        ["trace", "--current-a", "1e-250", "--json"],
+        ["i2c", "--bus-cap-pf", "1e-315", "--json"],
+        ["shunt", "--current-max-a", "10", "--shunt-mohm", "1e-300", "--amp-gain", "1e-20", "--json"],
+        ["divider", "--r-top-ohm", "10000", "--r-bot-ohm", "1000", "--v-max", "25", "--adc-bits", "2000", "--json"],
+    ):
+        bp = run_cmd([*py, pcb_script, *bad_args])
+        assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (bad_args, bp.returncode, bp.stderr)
 
 
 def check_uav_exporter() -> None:
@@ -1386,6 +1498,23 @@ def check_battery_optimizer() -> None:
         (["mass-tradeoff", "--structural-mass-fraction", "0.9"], None),
         (["mass-tradeoff", "--structural-mass-fraction", "0.5", "--chi-min", "0.1", "--chi-max", "0.5"], None),
         (["mass-tradeoff", "--chi-min", "0.4", "--chi-max", "0.4"], None),
+        # Wave 1 regressions (P0-10, P0-11, P1-20)
+        (["sweep", "--s-min", "1", "--s-max", "100000000"], None),
+        (["mass-tradeoff", "--steps", "100000000"], None),
+        (
+            ["evaluate", "--config", "-"],
+            json.dumps({
+                **ex_cfg,
+                "propulsion_power": {"mode": "momentum_disk", "rotors": 4, "prop_diameter_in": 1e-200, "coaxial": False, "prop_efficiency": 0.65},
+            }),
+        ),
+        (
+            ["evaluate", "--config", "-"],
+            json.dumps({
+                **ex_cfg,
+                "propulsion_power": {"mode": "momentum_disk", "rotors": 4, "prop_diameter_in": 7.0, "coaxial": "false", "prop_efficiency": 0.65},
+            }),
+        ),
     ]
     for bad_args, bad_stdin in bad_cases:
         bp = run_cmd([*py, bo_script, *bad_args], stdin_text=bad_stdin)
@@ -1649,6 +1778,11 @@ def check_fixed_wing_vtol() -> None:
         (["analyze", "--config", "-"], json.dumps(bad_conflict_json)),
         (["analyze", "--config", "-"], json.dumps(bad_geom_json)),
         (["analyze", "--config", "-"], json.dumps(bad_c_json)),
+        # Wave 1 regressions (P0-10, P1-21: underflow & text-mode non-finite leak)
+        (["analyze", "--cruise-speed-ms", "1e-200"], None),
+        (["analyze", "--cruise-speed-ms", "1e-160"], None),
+        (["speed-sweep", "--v-min-ms", "1e-200", "--v-max-ms", "1e-200"], None),
+        (["analyze", "--wingspan-m", "1e200", "--wing-area-m2", "1.0"], None),
     ]
     for bad_args, stdin_data in bad_cases:
         bp = run_cmd([*py, fw_script, *bad_args], stdin_text=stdin_data)
@@ -1923,7 +2057,24 @@ def check_rf_link_budget() -> None:
         (["coexistence", "--max-ant-dim-m", "0"], None),
         (["analyze", "--freq-mhz", "1e308", "--distance-km", "5", "--json"], None),
         (["coexistence", "--tx-freq-mhz", "1e308", "--separation-m", "0.05", "--json"], None),
+        # Wave 1 regressions (P0-08, P1-21: overflow, log10 underflow, non-UTF8, text-mode nan/inf)
+        (["analyze", "--tx-power-dbm", "4000"], None),
+        (["analyze", "--bandwidth-hz", "1e-200", "--noise-temp-k", "1e-200"], None),
+        (["coexistence", "--separation-m", "1e-323"], None),
+        (["fresnel", "--freq-mhz", "2450", "--distance-km", "1e306"], None),
+        (["analyze", "--atm-loss-db-per-km", "1e308", "--distance-km", "10"], None),
+        (["coexistence", "--max-ant-dim-m", "1e200"], None),
+        (["analyze", "--config", "/bin/ls"], None),
     ]
+    p_non_utf8 = subprocess.run(
+        [*py, rf_script, "analyze", "--config", "-"],
+        input=b"\xff\xfe",
+        capture_output=True,
+        check=False,
+    )
+    assert p_non_utf8.returncode == 2 and b"Error:" in p_non_utf8.stderr and b"Traceback" not in p_non_utf8.stderr, (
+        p_non_utf8.returncode, p_non_utf8.stderr
+    )
     for bad_args, stdin_data in bad_cases:
         bp = run_cmd([*py, rf_script, *bad_args], stdin_text=stdin_data)
         assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (
@@ -2778,6 +2929,38 @@ def check_flight_log_analysis() -> None:
         if compat["cell_dcir_est_mohm"] is not None:
             assert abs(compat["cell_r_ohm"] - compat["cell_dcir_est_mohm"] / 1000.0) < 1e-6, compat
 
+        # Wave 1 (P0-04): ULog format redefinition DoS must fail fast (< 1.0 s) with rc=2
+        def _umsg(t: str, p: bytes) -> bytes:
+            return struct.pack("<HB", len(p), ord(t)) + p
+        dos_buf = bytearray(b"ULog\x01\x12\x35" + struct.pack("<BQ", 1, 0))
+        for i in range(200):
+            dos_buf += _umsg("F", f"f{i}:uint8_t[1000] a".encode())
+        for _ in range(30):
+            dos_buf += _umsg("F", b"f0:uint8_t[1000] a")
+            dos_buf += _umsg("R", struct.pack("<H", 0))
+        dos_p = wb("dos_redef.ulg", bytes(dos_buf))
+        t0 = time.monotonic()
+        dos_res = run_cmd([*py, la_script, "analyze", "--log", dos_p, "--json"])
+        elapsed = time.monotonic() - t0
+        assert dos_res.returncode == 2 and "Error:" in dos_res.stderr and "Traceback" not in dos_res.stderr, (
+            dos_res.returncode, dos_res.stderr
+        )
+        assert elapsed < 1.0, f"ULog DoS test took too long: {elapsed:.2f}s"
+
+        # Wave 1 (P0-10, P1-20): strict --config types & deeply nested JSON
+        for bad_cfg_txt in (
+            '{"blades": true}',
+            '{"has_esc_telemetry": "false"}',
+            '{"fft_size": 1024.9}',
+            '{"delimiter": 5}',
+            '{"a":' * 1500 + '1' + '}' * 1500,
+        ):
+            bc_p = wb("bad_w1_la.json", bad_cfg_txt.encode("utf-8"))
+            bc_res = run_cmd([*py, la_script, "analyze", "--log", str(u11_path), "--config", bc_p, "--json"])
+            assert bc_res.returncode == 2 and "Error:" in bc_res.stderr and "Traceback" not in bc_res.stderr, (
+                bad_cfg_txt[:40], bc_res.returncode, bc_res.stderr
+            )
+
 
 def check_kicad_audit() -> None:
     """Phase 7: pure-stdlib KiCad 6/7/8/9 S-expression auditor (KA01-KA11)."""
@@ -3464,6 +3647,52 @@ def check_kicad_audit() -> None:
         q_hits = set(g_t.query_radius((0.0, 0.0, 2.0, 2.0), 3.0))
         bf_hits = {i for i, b in enumerate(boxes_t) if ka_mod._aabb_min_dist((0.0, 0.0, 2.0, 2.0), b) <= 3.0 + 1e-9}
         assert q_hits == bf_hits, (q_hits, bf_hits)
+
+        # Wave 1 regressions (P0-05, P0-06, P0-10, P1-20)
+        for bad_seg in (
+            '(kicad_pcb (version 20240108) (segment (start 0 0) (end 1 1) (width) (layer "F.Cu")))',
+            '(kicad_pcb (version 20240108) (arc (start 0 0) (mid 1 1) (end 2 0) (width 0.2) (layer)))',
+        ):
+            bp = run_cmd([*py, ka_script, "audit", "--pcb", "-"], stdin_text=bad_seg)
+            assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (bp.returncode, bp.stderr)
+
+        huge_pcb = write_txt(
+            "huge_grid.kicad_pcb",
+            make_pcb(
+                20240108,
+                [(0, ""), (1, "VBAT"), (2, "GND")],
+                '  (segment (start 0 0) (end 10 0) (width 1) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 0 0.5) (end 10 0.5) (width 0.2) (layer "F.Cu") (net 2))\n'
+                '  (segment (start 0 0) (end 100000 100000) (width 1) (layer "F.Cu") (net 2))\n',
+            ),
+        )
+        t0 = time.monotonic()
+        hg_res = run_json(["audit", "--pcb", huge_pcb, "--vbat-max-v", "60", "--json"], "W1_huge_grid")
+        assert time.monotonic() - t0 < 1.0, "SpatialGrid oversized test took too long"
+        assert hg_res["categories"]["hv_clearance_mounting"]["status"] == "FAIL", hg_res["categories"]["hv_clearance_mounting"]
+
+        # Exact equivalence of _SpatialGrid with oversized box
+        ov_boxes = [(0.0, 0.0, 2.0, 2.0), (0.0, 0.0, 100000.0, 100000.0), (50.0, 50.0, 52.0, 52.0)]
+        g_ov = ka_mod._SpatialGrid(ov_boxes, cell_size=2.0)
+        assert g_ov.oversized == [1], g_ov.oversized
+        assert set(g_ov.query_radius((0.0, 0.0, 1.0, 1.0), 1.0)) == {0, 1}
+
+        for extra_args, extra_stdin in (
+            (["--pcb", huge_pcb, "--vbat-current-a", "1e-300"], None),
+            (["--pcb", huge_pcb, "--config", "-"], '{"copper_oz": true}'),
+            (["--pcb", huge_pcb, "--config", "-"], '{"coated": "false"}'),
+            (["--pcb", huge_pcb, "--config", "-"], '{"carbon_frame": "false"}'),
+        ):
+            bp = run_cmd([*py, ka_script, "audit", *extra_args], stdin_text=extra_stdin)
+            assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (extra_args, bp.returncode, bp.stderr)
+        for i2c_bad in (
+            ["--sch", sch_i2c_dup, "--i2c-bus-cap-pf", "1e-315"],
+            ["--sch", sch_i2c_dup, "--i2c-iol-ma", "1e-322"],
+        ):
+            bp_i2c = run_cmd([*py, ka_script, "audit", *i2c_bad])
+            assert bp_i2c.returncode == 2 and "Error:" in bp_i2c.stderr and "Traceback" not in bp_i2c.stderr, (
+                i2c_bad, bp_i2c.returncode, bp_i2c.stderr
+            )
 
 
 def main() -> int:

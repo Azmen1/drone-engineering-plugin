@@ -424,7 +424,12 @@ def rotor_aero_and_motor(
 
     t_max_sl_n = (float(prop["max_thrust_g"]) / 1000.0) * G_ACCEL
     omega_max = float(prop["max_rpm"]) * (2.0 * math.pi / 60.0)
-    k_t = t_max_sl_n / (RHO_SL * (omega_max**2) * (diam_m**4))
+    kt_denom = RHO_SL * (omega_max**2) * (diam_m**4)
+    if not (math.isfinite(kt_denom) and kt_denom > 0.0 and math.isfinite(area) and area > 0.0):
+        raise ValueError("Propeller diameter_in or max_rpm underflowed/overflowed thrust coefficient denominator.")
+    k_t = t_max_sl_n / kt_denom
+    if not (math.isfinite(k_t) and k_t > 0.0):
+        raise ValueError("Computed thrust coefficient k_t is non-positive or non-finite.")
 
     thrust_n = max(0.0, thrust_n)
     omega = math.sqrt(thrust_n / (k_t * rho * (diam_m**4))) if thrust_n > 0.0 else 0.0
@@ -553,6 +558,31 @@ def _ensure_finite_json(obj: Any, path: str = "config") -> None:
             _ensure_finite_json(v, f"{path}[{idx}]")
 
 
+MAX_SWEEP_STEPS = 10_000
+MAX_SIM_STEPS = 200_000
+
+
+def _require_dict(val: Any, label: str) -> dict[str, Any]:
+    if not isinstance(val, dict):
+        raise ValueError(f"{label} must be a JSON object.")
+    return val
+
+
+def _as_num(val: Any, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{label} must be a finite number (not bool/str), got {val!r}.")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{label} must be finite, got {val!r}.")
+    return fval
+
+
+def _as_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{label} must be an integer (not bool/float/str), got {val!r}.")
+    return val
+
+
 def validate_cfg(cfg: dict[str, Any]) -> None:
     """Validate propulsion, electrical, rotor topology, and airframe parameters."""
     if not isinstance(cfg, dict):
@@ -564,75 +594,112 @@ def validate_cfg(cfg: dict[str, Any]) -> None:
         raise ValueError("rotors must be a non-empty list.")
     seen_ids: set[str] = set()
     for idx, r in enumerate(rotors):
+        if not isinstance(r, dict):
+            raise ValueError(f"rotors[{idx}] must be a JSON object.")
         rid = str(r.get("id", "")).strip()
         if not rid:
             raise ValueError(f"rotors[{idx}].id must be a non-empty string.")
         if rid in seen_ids:
             raise ValueError(f"Duplicate rotor id '{rid}'.")
         seen_ids.add(rid)
+        _as_num(r["x_mm"], f"rotors[{idx}].x_mm")
+        _as_num(r["y_mm"], f"rotors[{idx}].y_mm")
+        _as_num(r["z_mm"], f"rotors[{idx}].z_mm")
+        if "enabled" in r and not isinstance(r["enabled"], bool):
+            raise ValueError(f"rotors[{idx}].enabled must be a boolean.")
         spin = r.get("spin")
         if spin not in (-1, 1) or isinstance(spin, bool):
             raise ValueError(f"rotors[{idx}] ('{rid}') spin must be -1 or 1.")
 
-    prop = cfg["propeller"]
-    if float(prop["diameter_in"]) <= 0.0:
+    if "components" in cfg and cfg["components"] is not None:
+        if not isinstance(cfg["components"], list):
+            raise ValueError("components must be a list.")
+        for idx, c in enumerate(cfg["components"]):
+            if not isinstance(c, dict):
+                raise ValueError(f"components[{idx}] must be a JSON object.")
+            _as_num(c["mass_g"], f"components[{idx}].mass_g")
+            _as_num(c["x_mm"], f"components[{idx}].x_mm")
+            _as_num(c["y_mm"], f"components[{idx}].y_mm")
+            _as_num(c["z_mm"], f"components[{idx}].z_mm")
+
+    if "environment" in cfg and cfg["environment"] is not None:
+        env = _require_dict(cfg["environment"], "environment")
+        if "altitude_m" in env:
+            _as_num(env["altitude_m"], "environment.altitude_m")
+        if "temp_c" in env:
+            _as_num(env["temp_c"], "environment.temp_c")
+
+    if "payload" in cfg and cfg["payload"] is not None:
+        pl = _require_dict(cfg["payload"], "payload")
+        if pl.get("mass_g") is not None and _as_num(pl["mass_g"], "payload.mass_g") < 0.0:
+            raise ValueError("payload.mass_g must be >= 0.")
+        if pl.get("cd_area_front_m2") is not None and _as_num(pl["cd_area_front_m2"], "payload.cd_area_front_m2") < 0.0:
+            raise ValueError("payload.cd_area_front_m2 must be >= 0.")
+        if pl.get("cd_area_top_m2") is not None and _as_num(pl["cd_area_top_m2"], "payload.cd_area_top_m2") < 0.0:
+            raise ValueError("payload.cd_area_top_m2 must be >= 0.")
+
+    prop = _require_dict(cfg["propeller"], "propeller")
+    if _as_num(prop["diameter_in"], "propeller.diameter_in") <= 0.0:
         raise ValueError("propeller.diameter_in must be > 0.")
-    if float(prop["max_thrust_g"]) <= 0.0:
+    if _as_num(prop["max_thrust_g"], "propeller.max_thrust_g") <= 0.0:
         raise ValueError("propeller.max_thrust_g must be > 0.")
-    if float(prop["max_rpm"]) <= 0.0:
+    if _as_num(prop["max_rpm"], "propeller.max_rpm") <= 0.0:
         raise ValueError("propeller.max_rpm must be > 0.")
-    if float(prop.get("solidity", 0.085)) <= 0.0:
+    if _as_num(prop.get("solidity", 0.085), "propeller.solidity") <= 0.0:
         raise ValueError("propeller.solidity must be > 0.")
-    if float(prop.get("cd0", 0.015)) < 0.0:
+    if _as_num(prop.get("cd0", 0.015), "propeller.cd0") < 0.0:
         raise ValueError("propeller.cd0 must be >= 0.")
-    if float(prop.get("kappa_ind", 1.15)) < 1.0:
+    if _as_num(prop.get("kappa_ind", 1.15), "propeller.kappa_ind") < 1.0:
         raise ValueError("propeller.kappa_ind must be >= 1.0.")
 
-    mot = cfg["motor"]
-    if float(mot["kv"]) <= 0.0:
+    mot = _require_dict(cfg["motor"], "motor")
+    if _as_num(mot["kv"], "motor.kv") <= 0.0:
         raise ValueError("motor.kv must be > 0.")
-    if float(mot["r_ohm"]) < 0.0:
+    if _as_num(mot["r_ohm"], "motor.r_ohm") < 0.0:
         raise ValueError("motor.r_ohm must be >= 0.")
-    if float(mot["i0_a"]) < 0.0:
+    if _as_num(mot["i0_a"], "motor.i0_a") < 0.0:
         raise ValueError("motor.i0_a must be >= 0.")
-    if float(mot["max_current_a"]) <= 0.0:
+    if _as_num(mot["max_current_a"], "motor.max_current_a") <= 0.0:
         raise ValueError("motor.max_current_a must be > 0.")
-    if mot.get("max_torque_nm") is not None and float(mot["max_torque_nm"]) <= 0.0:
+    if mot.get("max_torque_nm") is not None and _as_num(mot["max_torque_nm"], "motor.max_torque_nm") <= 0.0:
         raise ValueError("motor.max_torque_nm must be > 0.")
-    if mot.get("tau_s") is not None and float(mot["tau_s"]) <= 0.0:
+    if mot.get("tau_s") is not None and _as_num(mot["tau_s"], "motor.tau_s") <= 0.0:
         raise ValueError("motor.tau_s must be > 0.")
 
-    esc = cfg["esc"]
-    esc_eff = float(esc.get("efficiency", 0.94))
+    esc = _require_dict(cfg["esc"], "esc")
+    esc_eff = _as_num(esc.get("efficiency", 0.94), "esc.efficiency")
     if not (0.0 < esc_eff <= 1.0):
         raise ValueError("esc.efficiency must be in (0, 1].")
-    if float(esc["continuous_a"]) <= 0.0:
+    if _as_num(esc["continuous_a"], "esc.continuous_a") <= 0.0:
         raise ValueError("esc.continuous_a must be > 0.")
-    max_duty = float(esc.get("max_duty", 0.95))
+    max_duty = _as_num(esc.get("max_duty", 0.95), "esc.max_duty")
     if not (0.0 < max_duty <= 1.0):
         raise ValueError("esc.max_duty must be in (0, 1].")
 
-    bat = cfg["battery"]
-    if int(bat["cells_s"]) <= 0:
+    bat = _require_dict(cfg["battery"], "battery")
+    if _as_int(bat["cells_s"], "battery.cells_s") <= 0:
         raise ValueError("battery.cells_s must be > 0.")
-    if float(bat["capacity_mah"]) <= 0.0:
+    if _as_num(bat["capacity_mah"], "battery.capacity_mah") <= 0.0:
         raise ValueError("battery.capacity_mah must be > 0.")
-    if float(bat.get("pack_ir_ohm", 0.02)) < 0.0:
+    if _as_num(bat.get("pack_ir_ohm", 0.02), "battery.pack_ir_ohm") < 0.0:
         raise ValueError("battery.pack_ir_ohm must be >= 0.")
-    dod = float(bat.get("dod", 0.80))
+    dod = _as_num(bat.get("dod", 0.80), "battery.dod")
     if not (0.0 < dod <= 1.0):
         raise ValueError("battery.dod must be in (0, 1].")
-    if bat.get("c_rating_cont") is not None and float(bat["c_rating_cont"]) <= 0.0:
+    if bat.get("c_rating_cont") is not None and _as_num(bat["c_rating_cont"], "battery.c_rating_cont") <= 0.0:
         raise ValueError("battery.c_rating_cont must be > 0.")
-    if bat.get("c_rating_burst") is not None and float(bat["c_rating_burst"]) <= 0.0:
+    if bat.get("c_rating_burst") is not None and _as_num(bat["c_rating_burst"], "battery.c_rating_burst") <= 0.0:
         raise ValueError("battery.c_rating_burst must be > 0.")
 
-    af = cfg.get("airframe", {})
-    if af.get("wheelbase_mm") is not None and float(af["wheelbase_mm"]) <= 0.0:
+    af = _require_dict(cfg.get("airframe", {}), "airframe")
+    if af.get("wheelbase_mm") is not None and _as_num(af["wheelbase_mm"], "airframe.wheelbase_mm") <= 0.0:
         raise ValueError("airframe.wheelbase_mm must be > 0.")
-    if float(af.get("arm_blockage_factor", 0.03)) < 0.0:
+    if _as_num(af.get("arm_blockage_factor", 0.03), "airframe.arm_blockage_factor") < 0.0:
         raise ValueError("airframe.arm_blockage_factor must be >= 0.")
-    if float(cfg.get("avionics_power_w", 12.0)) < 0.0:
+    for cd_key in ("cd_area_front_m2", "cd_area_side_m2", "cd_area_top_m2"):
+        if af.get(cd_key) is not None and _as_num(af[cd_key], f"airframe.{cd_key}") < 0.0:
+            raise ValueError(f"airframe.{cd_key} must be >= 0.")
+    if _as_num(cfg.get("avionics_power_w", 12.0), "avionics_power_w") < 0.0:
         raise ValueError("avionics_power_w must be >= 0.")
 
 
@@ -950,8 +1017,8 @@ def run_payload_sweep(
     payload_y_mm: float | None,
     altitude_m: float | None,
 ) -> dict[str, Any]:
-    if steps < 1:
-        raise ValueError("steps must be >= 1.")
+    if steps < 1 or steps > MAX_SWEEP_STEPS:
+        raise ValueError(f"steps must be in [1, {MAX_SWEEP_STEPS}].")
     if max_payload_g < 0.0:
         raise ValueError("max_payload_g must be >= 0.")
     rows = []
@@ -1010,15 +1077,21 @@ def run_speed_sweep(
         raise ValueError("step_ms must be > 0.")
     if max_speed_ms < 0.0:
         raise ValueError("max_speed_ms must be >= 0.")
+    n_steps_f = max_speed_ms / step_ms
+    if not math.isfinite(n_steps_f) or n_steps_f > MAX_SWEEP_STEPS:
+        raise ValueError(
+            f"Speed sweep requires too many steps (>{MAX_SWEEP_STEPS}); increase --step-ms or reduce --max-speed-ms."
+        )
+    n_steps = int(math.floor(n_steps_f + 1e-9))
     rows = []
-    v_gnd = 0.0
     best_endurance = -1.0
     v_be = 0.0
     max_range_km = 0.0
     v_br = 0.0
     v_max_feasible = 0.0
 
-    while v_gnd <= max_speed_ms + 1e-9:
+    for i in range(n_steps + 1):
+        v_gnd = i * step_ms
         res = solve_static_trim(
             cfg,
             groundspeed_ms=v_gnd,
@@ -1067,7 +1140,6 @@ def run_speed_sweep(
                 "range_km": 0.0,
                 "verdict": "INFEASIBLE",
             })
-        v_gnd += step_ms
 
     return {
         "name": cfg.get("name", "UAV"),
@@ -1144,7 +1216,17 @@ def run_6dof_sim(
         fail_rotor=fail_rotor,
     )
     if not trim0["feasible"]:
-        return {"feasible": False, "stable": False, "reason": trim0.get("reason", "Initial trim infeasible")}
+        return {
+            "name": cfg.get("name", "UAV"),
+            "feasible": False,
+            "stable": False,
+            "reason": trim0.get("reason", "Initial trim infeasible"),
+        }
+    if duration_s <= 0.0 or dt <= 0.0:
+        raise ValueError("duration_s and dt must be > 0.")
+    steps_f = duration_s / dt
+    if not math.isfinite(steps_f) or steps_f > MAX_SIM_STEPS:
+        raise ValueError(f"Simulation exceeds max steps ({MAX_SIM_STEPS}); increase --dt or reduce --duration-s.")
 
     env = cfg.get("environment", {})
     alt = float(altitude_m if altitude_m is not None else env.get("altitude_m", 0.0))
@@ -1271,6 +1353,7 @@ def run_6dof_sim(
     trace_rows: list[list[Any]] = []
 
     steps = max(1, int(round(duration_s / dt)))
+    last_finite_z = z_ref
     for step in range(steps + 1):
         t = step * dt
         dropped = payload_drop_s is not None and t >= payload_drop_s
@@ -1292,9 +1375,10 @@ def run_6dof_sim(
         x, y, z, vx, vy, vz, phi, theta, psi, p, q, r = state[:12]
         thrusts = state[12:]
 
-        if any(math.isnan(v) for v in state) or abs(z - z_ref) > 30.0 or abs(phi) > 1.35 or abs(theta) > 1.35:
+        if any(not math.isfinite(v) for v in state) or abs(z - z_ref) > 30.0 or abs(phi) > 1.35 or abs(theta) > 1.35:
             stable = False
             break
+        last_finite_z = z
 
         max_alt_err = max(max_alt_err, abs(z - z_ref))
         max_xy_drift = max(max_xy_drift, math.hypot(x, y))
@@ -1451,7 +1535,7 @@ def run_6dof_sim(
         "min_v_bus_v": round(min_v_bus_v, 2),
         "saturation_steps": sat_steps,
         "voltage_sat_steps": voltage_sat_steps,
-        "final_alt_m": round(-state[2], 3),
+        "final_alt_m": round(-(state[2] if math.isfinite(state[2]) else last_finite_z), 3),
     }
 
 
@@ -1572,6 +1656,7 @@ def main() -> int:
                 fail_rotor=args.fail_rotor,
                 groundspeed_ms=args.groundspeed_ms,
             )
+            _ensure_finite_json(res, "result")
             if args.json:
                 print(json.dumps(res, indent=2, allow_nan=False))
             else:
@@ -1580,6 +1665,7 @@ def main() -> int:
 
         if args.cmd == "payload-sweep":
             res = run_payload_sweep(cfg, args.max_payload_g, args.steps, args.payload_x_mm, args.payload_y_mm, args.altitude_m)
+            _ensure_finite_json(res, "result")
             if args.json:
                 print(json.dumps(res, indent=2, allow_nan=False))
             else:
@@ -1591,6 +1677,7 @@ def main() -> int:
 
         if args.cmd == "speed-sweep":
             res = run_speed_sweep(cfg, args.max_speed_ms, args.step_ms, args.headwind_ms, args.altitude_m, args.payload_g)
+            _ensure_finite_json(res, "result")
             if args.json:
                 print(json.dumps(res, indent=2, allow_nan=False))
             else:
@@ -1618,16 +1705,29 @@ def main() -> int:
             payload_y_mm=args.payload_y_mm,
             fail_rotor=args.fail_rotor,
         )
-    except (ValueError, OverflowError, OSError, KeyError, TypeError) as exc:
+        _ensure_finite_json(res, "result")
+        if args.json:
+            print(json.dumps(res, indent=2, allow_nan=False))
+        else:
+            print(f"=== 6-DOF Simulation: {res['name']} ===")
+            for k, v in res.items():
+                if k != "name":
+                    print(f"{k}: {v}")
+    except (
+        ValueError,
+        OverflowError,
+        ZeroDivisionError,
+        AttributeError,
+        IndexError,
+        OSError,
+        UnicodeDecodeError,
+        RecursionError,
+        KeyError,
+        TypeError,
+        json.JSONDecodeError,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    if args.json:
-        print(json.dumps(res, indent=2, allow_nan=False))
-    else:
-        print(f"=== 6-DOF Simulation: {res['name']} ===")
-        for k, v in res.items():
-            if k != "name":
-                print(f"{k}: {v}")
     return 0
 
 
