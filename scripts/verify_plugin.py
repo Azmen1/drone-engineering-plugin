@@ -4169,7 +4169,7 @@ def check_kicad_audit() -> None:
             ),
         )
         ka12_far = run_json(["audit", "--pcb", far_rf_pcb, "--json"], "KA12_far")
-        assert ka12_far["categories"]["rf_gnss_esd_impedance"]["status"] == "CAUTION" or ka12_far["categories"]["rf_gnss_esd_impedance"]["status"] == "PASS"
+        assert ka12_far["categories"]["rf_gnss_esd_impedance"]["status"] == "PASS", ka12_far["findings"]
         boxes_t = [(0.0, 0.0, 2.0, 2.0), (10.0, 10.0, 12.0, 12.0), (4.0, 4.0, 5.0, 5.0)]
         g_t = ka_mod._SpatialGrid(boxes_t, cell_size=5.0)
         q_hits = set(g_t.query_radius((0.0, 0.0, 2.0, 2.0), 3.0))
@@ -4221,6 +4221,387 @@ def check_kicad_audit() -> None:
             assert bp_i2c.returncode == 2 and "Error:" in bp_i2c.stderr and "Traceback" not in bp_i2c.stderr, (
                 i2c_bad, bp_i2c.returncode, bp_i2c.stderr
             )
+
+        # --- Wave 3b regressions (P1-13..P1-18 + KiCad 6-9 P2 edges) ---
+
+        # W3b_P1_13a: Sensor U1 (ICM-42688-P) with VDD pin before U2 (STM32F405RGT6) must NOT hijack MCU audit
+        lib_imu = (
+            '(symbol "Sensor_Motion:ICM-42688-P" (symbol "ICM-42688-P_1_1"\n'
+            '  (pin power_in line (at -5 0 0) (length 2.54) (name "VDD") (number "1"))\n'
+            '  (pin power_in line (at 5 0 180) (length 2.54) (name "GND") (number "2"))))\n'
+        )
+        sch_hijack = write_txt(
+            "w3b_hijack.kicad_sch",
+            make_sch(
+                20231120,
+                standard_libs() + lib_imu,
+                sch_sym("Sensor_Motion:ICM-42688-P", "U1", "ICM-42688-P", 20, 20)
+                + sch_lbl("+3V3", 15, 20)
+                + sch_lbl("GND", 25, 20)
+                + sch_sym("Device:C", "C1", "100nF", 20, 40)
+                + sch_lbl("+3V3", 20, 36.19)
+                + sch_lbl("GND", 20, 43.81)
+                + sch_sym("Device:C", "C_B", "10uF", 30, 40)
+                + sch_lbl("+3V3", 30, 36.19)
+                + sch_lbl("GND", 30, 43.81)
+                + sch_sym("MCU:STM32F405", "U2", "STM32F405RGT6", 100, 100)
+                + sch_lbl("VDD_MCU", 90, 90)
+                + sch_lbl("VDD_MCU", 90, 95)
+                + sch_lbl("VDDA_MCU", 90, 110)
+                + sch_lbl("VCAP_MCU", 110, 90)
+                + sch_lbl("SIG_PA0", 110, 100),
+            ),
+        )
+        w3b_13a = run_json(["audit", "--sch", sch_hijack, "--json"], "W3b_P1_13a")
+        m_13a = w3b_13a["categories"]["mcu_decoupling_an4488"]
+        assert m_13a["status"] == "FAIL" and m_13a["metrics"]["mcu_ref"] == "U2", m_13a
+        f_13a_rules = {f["rule_id"]: f["references"] for f in w3b_13a["findings"]}
+        for req_r in ("MCU_VDD_INSUFFICIENT_100NF_DECOUPLING", "MCU_VDDA_MISSING_DECOUPLING", "STM32F4_VCAP_MISSING_CAP"):
+            assert req_r in f_13a_rules and "U2" in f_13a_rules[req_r] and "U1" not in f_13a_rules[req_r], (req_r, f_13a_rules)
+
+        # W3b_P1_13b: Dual-MCU (U1=STM32H743 decoupled, U2=STM32F405 missing VCAP1 cap on separate rail)
+        sch_dual_mcu = write_txt(
+            "w3b_dual_mcu.kicad_sch",
+            make_sch(
+                20231120,
+                standard_libs() + lib_mcu("MCU:STM32H743", vdd_count=2, include_vcap=True),
+                sch_sym("MCU:STM32H743", "U1", "STM32H743IIT6", 60, 100)
+                + sch_lbl("VDD_H7", 50, 90)
+                + sch_lbl("VDD_H7", 50, 95)
+                + sch_lbl("VDDA_H7", 50, 110)
+                + sch_lbl("VCAP_H7", 70, 90)
+                + sch_lbl("SIG_H7", 70, 100)
+                + sch_sym("Device:C", "C1", "100nF", 20, 20) + sch_lbl("VDD_H7", 20, 16.19) + sch_lbl("GND", 20, 23.81)
+                + sch_sym("Device:C", "C2", "100nF", 30, 20) + sch_lbl("VDD_H7", 30, 16.19) + sch_lbl("GND", 30, 23.81)
+                + sch_sym("Device:C", "C3", "10uF", 40, 20) + sch_lbl("VDD_H7", 40, 16.19) + sch_lbl("GND", 40, 23.81)
+                + sch_sym("Device:C", "C4", "100nF", 50, 20) + sch_lbl("VDDA_H7", 50, 16.19) + sch_lbl("GND", 50, 23.81)
+                + sch_sym("Device:C", "C5", "1uF", 60, 20) + sch_lbl("VDDA_H7", 60, 16.19) + sch_lbl("GND", 60, 23.81)
+                + sch_sym("Device:FerriteBead", "FB1", "600R", 70, 20, rot=90) + sch_lbl("VDD_H7", 66.19, 20) + sch_lbl("VDDA_H7", 73.81, 20)
+                + sch_sym("MCU:STM32F405", "U2", "STM32F405RGT6", 140, 100)
+                + sch_lbl("VDD_F4", 130, 90)
+                + sch_lbl("VDD_F4", 130, 95)
+                + sch_lbl("VDDA_F4", 130, 110)
+                + sch_lbl("VCAP_F4", 150, 90)
+                + sch_lbl("SIG_F4", 150, 100)
+                + sch_sym("Device:C", "C6", "100nF", 90, 20) + sch_lbl("VDD_F4", 90, 16.19) + sch_lbl("GND", 90, 23.81)
+                + sch_sym("Device:C", "C7", "100nF", 100, 20) + sch_lbl("VDD_F4", 100, 16.19) + sch_lbl("GND", 100, 23.81)
+                + sch_sym("Device:C", "C8", "10uF", 110, 20) + sch_lbl("VDD_F4", 110, 16.19) + sch_lbl("GND", 110, 23.81)
+                + sch_sym("Device:C", "C9", "100nF", 120, 20) + sch_lbl("VDDA_F4", 120, 16.19) + sch_lbl("GND", 120, 23.81)
+                + sch_sym("Device:C", "C10", "1uF", 130, 20) + sch_lbl("VDDA_F4", 130, 16.19) + sch_lbl("GND", 130, 23.81)
+                + sch_sym("Device:FerriteBead", "FB2", "600R", 140, 20, rot=90) + sch_lbl("VDD_F4", 136.19, 20) + sch_lbl("VDDA_F4", 143.81, 20),
+            ),
+        )
+        w3b_13b = run_json(["audit", "--sch", sch_dual_mcu, "--json"], "W3b_P1_13b")
+        mm_13b = w3b_13b["categories"]["mcu_decoupling_an4488"]["metrics"]
+        assert mm_13b["mcu_count"] == 2, mm_13b
+        assert mm_13b["f4_rules_applied"] is True, mm_13b
+        assert mm_13b["mcus"][0]["mcu_ref"] == "U1" and mm_13b["mcus"][0]["f4_rules_applied"] is False, mm_13b
+        assert mm_13b["mcus"][1]["mcu_ref"] == "U2" and mm_13b["mcus"][1]["f4_rules_applied"] is True, mm_13b
+        f_vcap_13b = [f for f in w3b_13b["findings"] if f["rule_id"] == "STM32F4_VCAP_MISSING_CAP"]
+        assert len(f_vcap_13b) == 1 and f_vcap_13b[0]["references"] == ["U2"], f_vcap_13b
+
+        # W3b_P1_13c: Dual-MCU sharing +3V3 (4 VDD pins total, only 2x 100nF caps -> aggregate FAIL)
+        sch_shared_vdd = write_txt(
+            "w3b_shared_vdd.kicad_sch",
+            make_sch(
+                20231120,
+                standard_libs() + lib_mcu("MCU:STM32H743", vdd_count=2, include_vcap=False),
+                sch_sym("MCU:STM32H743", "U1", "STM32H743IIT6", 60, 100)
+                + sch_lbl("+3V3", 50, 90) + sch_lbl("+3V3", 50, 95) + sch_lbl("VDDA", 50, 110) + sch_lbl("SIG1", 70, 100)
+                + sch_sym("MCU:STM32F405", "U2", "STM32F405RGT6", 140, 100)
+                + sch_lbl("+3V3", 130, 90) + sch_lbl("+3V3", 130, 95) + sch_lbl("VDDA", 130, 110) + sch_lbl("VCAP_F4", 150, 90) + sch_lbl("SIG2", 150, 100)
+                + sch_sym("Device:C", "C1", "100nF", 20, 20) + sch_lbl("+3V3", 20, 16.19) + sch_lbl("GND", 20, 23.81)
+                + sch_sym("Device:C", "C2", "100nF", 30, 20) + sch_lbl("+3V3", 30, 16.19) + sch_lbl("GND", 30, 23.81)
+                + sch_sym("Device:C", "C3", "10uF", 40, 20) + sch_lbl("+3V3", 40, 16.19) + sch_lbl("GND", 40, 23.81)
+                + sch_sym("Device:C", "C4", "100nF", 50, 20) + sch_lbl("VDDA", 50, 16.19) + sch_lbl("GND", 50, 23.81)
+                + sch_sym("Device:C", "C5", "1uF", 60, 20) + sch_lbl("VDDA", 60, 16.19) + sch_lbl("GND", 60, 23.81)
+                + sch_sym("Device:C", "C6", "2u2", 70, 20) + sch_lbl("VCAP_F4", 70, 16.19) + sch_lbl("GND", 70, 23.81)
+                + sch_sym("Device:FerriteBead", "FB1", "600R", 80, 20, rot=90) + sch_lbl("+3V3", 76.19, 20) + sch_lbl("VDDA", 83.81, 20),
+            ),
+        )
+        w3b_13c = run_json(["audit", "--sch", sch_shared_vdd, "--json"], "W3b_P1_13c")
+        f_agg = [f for f in w3b_13c["findings"] if f["rule_id"] == "MCU_VDD_INSUFFICIENT_100NF_DECOUPLING"]
+        assert len(f_agg) == 1 and f_agg[0]["measured"] == 2.0 and f_agg[0]["limit"] == 4.0, f_agg
+        assert "U1" in f_agg[0]["references"] and "U2" in f_agg[0]["references"], f_agg
+
+        # W3b_P1_14: USB/ETH distinct pairs, active-low control exclusion & PYTHONHASHSEED determinism
+        pcb_diff = write_txt(
+            "w3b_diff.kicad_pcb",
+            make_pcb(
+                20240108,
+                [
+                    (0, ""), (1, "USB1_DP"), (2, "USB1_DM"), (3, "USB2_DP"), (4, "USB2_DM"),
+                    (5, "ETH_TX_P"), (6, "ETH_TX_N"), (7, "ETH_RX_P"), (8, "ETH_RX_N"),
+                    (9, "USB_EN"), (10, "USB_RST_N"), (11, "USB_OC_N"), (12, "ETH_RST_N"),
+                ],
+                '  (segment (start 0 0) (end 10 0) (width 0.2) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 0 0.4) (end 10 0.4) (width 0.2) (layer "F.Cu") (net 2))\n'
+                '  (segment (start 0 5) (end 10 5) (width 0.2) (layer "F.Cu") (net 3))\n'
+                '  (segment (start 0 5.4) (end 13 5.4) (width 0.2) (layer "F.Cu") (net 4))\n'
+                '  (segment (start 0 10) (end 10 10) (width 0.2) (layer "F.Cu") (net 5))\n'
+                '  (segment (start 0 10.4) (end 10 10.4) (width 0.2) (layer "F.Cu") (net 6))\n'
+                '  (segment (start 0 15) (end 10 15) (width 0.2) (layer "F.Cu") (net 7))\n'
+                '  (segment (start 0 15.4) (end 12 15.4) (width 0.2) (layer "F.Cu") (net 8))\n'
+                '  (segment (start 0 20) (end 20 20) (width 0.2) (layer "F.Cu") (net 9))\n'
+                '  (segment (start 0 21) (end 25 21) (width 0.2) (layer "F.Cu") (net 10))\n'
+                '  (segment (start 0 22) (end 30 22) (width 0.2) (layer "F.Cu") (net 11))\n'
+                '  (segment (start 0 23) (end 35 23) (width 0.2) (layer "F.Cu") (net 12))\n',
+            ),
+        )
+        p_seed1 = subprocess.run(
+            [*py, ka_script, "audit", "--pcb", pcb_diff, "--json"],
+            env={**os.environ, "PYTHONHASHSEED": "1"},
+            text=True, capture_output=True, check=False,
+        )
+        p_seed2 = subprocess.run(
+            [*py, ka_script, "audit", "--pcb", pcb_diff, "--json"],
+            env={**os.environ, "PYTHONHASHSEED": "999999"},
+            text=True, capture_output=True, check=False,
+        )
+        assert p_seed1.returncode == 0 and p_seed2.returncode == 0, (p_seed1.stderr, p_seed2.stderr)
+        assert p_seed1.stdout == p_seed2.stdout, "Output changed between PYTHONHASHSEED=1 and 999999"
+        w3b_14 = parse_strict(p_seed1.stdout, "W3b_P1_14")
+        skew_nets = sorted(f["net"] for f in w3b_14["findings"] if f["rule_id"] == "DIFF_PAIR_SKEW_EXCEEDED")
+        assert skew_nets == ["ETH_RX", "USB2"], (skew_nets, w3b_14["findings"])
+        imp_keys = set(w3b_14["categories"]["rf_gnss_esd_impedance"]["metrics"]["impedance"].keys())
+        for ctrl in ("USB_EN", "USB_RST", "USB_OC", "ETH_RST"):
+            assert not any(ctrl in k for k in imp_keys), imp_keys
+
+        # W3b_P1_15: 4-layer KiCad 9 IDs (B.Cu=2, In1.Cu=4, In2.Cu=6) — through-hole via, THT pad & noisy via on inner layers
+        pcb_4l = write_txt(
+            "w3b_4l_k9.kicad_pcb",
+            '(kicad_pcb (version 20240108) (generator "pcbnew")\n'
+            '  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal))\n'
+            '  (setup (stackup\n'
+            '    (layer "F.Cu" (type "copper") (thickness 0.035))\n'
+            '    (layer "dielectric 1" (type "prepreg") (thickness 0.20) (epsilon_r 4.5))\n'
+            '    (layer "In1.Cu" (type "copper") (thickness 0.035))\n'
+            '    (layer "dielectric 2" (type "core") (thickness 0.80) (epsilon_r 4.5))\n'
+            '    (layer "In2.Cu" (type "copper") (thickness 0.035))\n'
+            '    (layer "dielectric 3" (type "prepreg") (thickness 0.20) (epsilon_r 4.5))\n'
+            '    (layer "B.Cu" (type "copper") (thickness 0.035))\n'
+            '  ))\n'
+            '  (net 0 "") (net 1 "VBAT") (net 2 "GND") (net 3 "BUCK_SW") (net 4 "GNSS_RF")\n'
+            '  (via (at 10 10) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1))\n'
+            '  (segment (start 0 10) (end 20 10) (width 0.3) (layer "In1.Cu") (net 2))\n'
+            '  (footprint "Conn:THT_1" (at 30 10 0) (property "Reference" "J1") (property "Value" "BAT")\n'
+            '    (pad "1" thru_hole circle (at 0 0) (size 2.0 2.0) (drill 1.0) (layers "*.Cu") (net 1)))\n'
+            '  (segment (start 25 10) (end 35 10) (width 0.3) (layer "In2.Cu") (net 2))\n'
+            '  (via (at 50 50) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 3))\n'
+            '  (segment (start 45 50.5) (end 55 50.5) (width 0.3) (layer "In1.Cu") (net 4))\n'
+            ')\n',
+        )
+        w3b_15 = run_json(["audit", "--pcb", pcb_4l, "--vbat-current-a", "0.5", "--vbat-max-v", "60", "--json"], "W3b_P1_15")
+        hv_inner = {(f["layer"], f["measured"]) for f in w3b_15["findings"] if f["rule_id"] == "HV_CLEARANCE_VIOLATION"}
+        assert ("In1.Cu", 0.0) in hv_inner and ("In2.Cu", 0.0) in hv_inner, (hv_inner, w3b_15["findings"])
+        assert any(
+            f["rule_id"] == "RF_TOO_CLOSE_TO_SWITCHING_NOISE" and f["layer"] == "In1.Cu"
+            for f in w3b_15["findings"]
+        ), w3b_15["findings"]
+
+        # W3b_P1_16: --i2c-mode fast_plus uses 20.0 mA (NXP UM10204) with parity to pcb_trace_calc.py
+        sch_i2c_fmp = write_txt(
+            "w3b_i2c_fmp.kicad_sch",
+            build_nominal_sch(i2c_pullups=[
+                ("I2C1_SCL", "470R", "+3V3", False),
+                ("I2C1_SDA", "470R", "+3V3", False),
+            ]),
+        )
+        w3b_16 = run_json(["audit", "--sch", sch_i2c_fmp, "--i2c-mode", "fast_plus", "--json"], "W3b_P1_16")
+        i2c_m16 = w3b_16["categories"]["i2c_pullups"]["metrics"]
+        assert w3b_16["categories"]["i2c_pullups"]["status"] == "PASS", w3b_16["findings"]
+        assert i2c_m16["rp_min_ohm"] == 145.0 and abs(i2c_m16["rp_max_ohm"] - 708.13) < 0.02, i2c_m16
+        assert i2c_m16["i2c_iol_ma"] == 20.0
+        assert w3b_16["thresholds_used"]["i2c_iol_ma"]["value"] == 20.0
+        assert w3b_16["thresholds_used"]["i2c_iol_ma"]["overridden"] is False
+        pt_fmp = json.loads(run_cmd([
+            *py, pt_script, "i2c", "--vdd", "3.3", "--bus-cap-pf", "200",
+            "--mode", "fast_plus", "--existing-pullups-ohm", "470", "--json",
+        ]).stdout)
+        assert pt_fmp["rp_min_ohm"] == 145.0 and pt_fmp["rp_max_ohm"] == 708.0 and pt_fmp["existing_in_window"] is True, pt_fmp
+        w3b_16_ovr = run_json(
+            ["audit", "--sch", sch_i2c_fmp, "--i2c-mode", "fast_plus", "--i2c-iol-ma", "3.0", "--json"],
+            "W3b_P1_16_ovr",
+        )
+        assert any(f["rule_id"] == "I2C_PULLUP_BELOW_RP_MIN" for f in w3b_16_ovr["findings"])
+        assert w3b_16_ovr["thresholds_used"]["i2c_iol_ma"]["overridden"] is True
+
+        # W3b_P1_17: --config domain closure (hv_tight_margin_factor > 1.0, cross-field bounds)
+        for bad_cfg in (
+            '{"thresholds": {"hv_tight_margin_factor": 0.0}}',
+            '{"thresholds": {"hv_tight_margin_factor": 0.5}}',
+            '{"thresholds": {"hv_tight_margin_factor": 1.0}}',
+            '{"thresholds": {"hv_tight_margin_factor": true}}',
+            '{"thresholds": {"vbat_current_a": true}}',
+            '{"thresholds": {"impedance_tol_pct": 0}}',
+            '{"thresholds": {"i2c_asymmetry_pct": 150}}',
+            '{"thresholds": {"i2c_vdd_v": 0.3, "i2c_vol_max_v": 0.4}}',
+            '{"thresholds": {"carbon_mounting_fail_mm": 4.0, "carbon_mounting_caution_mm": 2.0}}',
+            '{"thresholds": {"rf_switching_fail_mm": 6.0, "rf_switching_caution_mm": 3.0}}',
+        ):
+            bp = run_cmd([*py, ka_script, "audit", "--pcb", pcb_hv_015, "--config", "-"], stdin_text=bad_cfg)
+            assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (bad_cfg, bp.returncode, bp.stderr)
+        pcb_hv_018 = write_txt(
+            "w3b_hv018.kicad_pcb",
+            make_pcb(
+                20240108,
+                [(0, ""), (1, "VBAT"), (2, "GND")],
+                '  (segment (start 0 10) (end 20 10) (width 1.0) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 0 11.18) (end 20 11.18) (width 1.0) (layer "F.Cu") (net 2))\n',
+            ),
+        )
+        w3b_17_def = run_json(["audit", "--pcb", pcb_hv_018, "--vbat-current-a", "0.5", "--vbat-max-v", "60", "--coated", "--json"], "W3b_P1_17_def")
+        assert w3b_17_def["categories"]["hv_clearance_mounting"]["status"] == "PASS"
+        w3b_17_15 = run_json(
+            ["audit", "--pcb", pcb_hv_018, "--vbat-current-a", "0.5", "--vbat-max-v", "60", "--coated", "--config", "-", "--json"],
+            "W3b_P1_17_15",
+            stdin_text='{"thresholds": {"hv_tight_margin_factor": 1.5}}',
+        )
+        assert any(f["rule_id"] == "HV_CLEARANCE_TIGHT_MARGIN" for f in w3b_17_15["findings"]), w3b_17_15["findings"]
+
+        # W3b_P1_18: Multi-unit (unit N) symbols & *_MountingPin connectors + anchored pin matching
+        lib_mu_f4 = (
+            '(symbol "MCU:STM32F405_MU"\n'
+            '  (symbol "STM32F405_MU_1_1"\n'
+            '    (pin bidirectional line (at 10 0 180) (length 2.54) (name "PA0") (number "14")))\n'
+            '  (symbol "STM32F405_MU_2_1"\n'
+            '    (pin power_in line (at -10 10 0) (length 2.54) (name "VDD") (number "1"))\n'
+            '    (pin power_in line (at -10 5 0) (length 2.54) (name "VDD") (number "2"))\n'
+            '    (pin power_in line (at -10 -10 0) (length 2.54) (name "VDDA") (number "3"))\n'
+            '    (pin passive line (at 10 10 180) (length 2.54) (name "VCAP1") (number "4"))))\n'
+        )
+        lib_jst_mp = (
+            '(symbol "Connector_Generic_MountingPin:Conn_01x04_MountingPin"\n'
+            '  (symbol "Conn_01x04_MountingPin_1_1"\n'
+            '    (pin passive line (at 0 0 0) (length 2.54) (name "+5V") (number "1"))\n'
+            '    (pin passive line (at 0 2.54 0) (length 2.54) (name "SDA") (number "2"))\n'
+            '    (pin passive line (at 0 5.08 0) (length 2.54) (name "SCL") (number "3"))\n'
+            '    (pin passive line (at 0 7.62 0) (length 2.54) (name "GND") (number "4"))\n'
+            '    (pin passive line (at 0 10.16 0) (length 2.54) (name "MountPin") (number "MP"))))\n'
+        )
+
+        def build_mu_sch(pa0_net: str, jst_rev: bool) -> str:
+            p1 = "GND" if jst_rev else "+5V"
+            p4 = "+5V" if jst_rev else "GND"
+            return make_sch(
+                20231120,
+                standard_libs() + lib_mu_f4 + lib_jst_mp,
+                f'(symbol (lib_id "MCU:STM32F405_MU") (at 60 100 0) (unit 1) (property "Reference" "U1") (property "Value" "STM32F405RGT6"))\n'
+                + sch_lbl(pa0_net, 70, 100)
+                + f'(symbol (lib_id "MCU:STM32F405_MU") (at 120 100 0) (unit 2) (property "Reference" "U1") (property "Value" "STM32F405RGT6"))\n'
+                + sch_lbl("+3V3", 110, 90) + sch_lbl("+3V3", 110, 95) + sch_lbl("VDDA", 110, 110) + sch_lbl("VCAP1", 130, 90)
+                + sch_sym("Device:C", "C1", "100nF", 20, 20) + sch_lbl("+3V3", 20, 16.19) + sch_lbl("GND", 20, 23.81)
+                + sch_sym("Device:C", "C2", "100nF", 30, 20) + sch_lbl("+3V3", 30, 16.19) + sch_lbl("GND", 30, 23.81)
+                + sch_sym("Device:C", "C3", "10uF", 40, 20) + sch_lbl("+3V3", 40, 16.19) + sch_lbl("GND", 40, 23.81)
+                + sch_sym("Device:C", "C4", "100nF", 50, 20) + sch_lbl("VDDA", 50, 16.19) + sch_lbl("GND", 50, 23.81)
+                + sch_sym("Device:C", "C5", "1uF", 60, 20) + sch_lbl("VDDA", 60, 16.19) + sch_lbl("GND", 60, 23.81)
+                + sch_sym("Device:C", "C6", "2u2", 70, 20) + sch_lbl("VCAP1", 70, 16.19) + sch_lbl("GND", 70, 23.81)
+                + sch_sym("Device:FerriteBead", "FB1", "600R", 80, 20, rot=90) + sch_lbl("+3V3", 76.19, 20) + sch_lbl("VDDA", 83.81, 20)
+                + sch_sym(
+                    "Connector_Generic_MountingPin:Conn_01x04_MountingPin", "J1", "JST_GH_4P_I2C", 160, 100,
+                    extra_props={"Footprint": "Connector_JST:JST_GH_BM04B-GHS-TBT"},
+                )
+                + sch_lbl(p1, 160, 100.00) + sch_lbl("I2C1_SDA", 160, 97.46) + sch_lbl("I2C1_SCL", 160, 94.92) + sch_lbl(p4, 160, 92.38) + sch_lbl("GND", 160, 89.84),
+            )
+
+        w3b_18_ok = run_json(["audit", "--sch", write_txt("w3b_mu_ok.kicad_sch", build_mu_sch("SIG_PA0", False)), "--json"], "W3b_P1_18_ok")
+        assert w3b_18_ok["categories"]["mcu_decoupling_an4488"]["status"] == "PASS", w3b_18_ok["findings"]
+        assert w3b_18_ok["categories"]["can_connectors_buses"]["status"] == "PASS", w3b_18_ok["findings"]
+        w3b_18_bad = run_json(["audit", "--sch", write_txt("w3b_mu_bad.kicad_sch", build_mu_sch("+3V3", True)), "--json"], "W3b_P1_18_bad")
+        assert any(f["rule_id"] == "STM32F4_PA0_DIRECT_SUPPLY_TIE" and f["references"] == ["U1"] for f in w3b_18_bad["findings"]), w3b_18_bad["findings"]
+        assert any(f["rule_id"] == "JST_GH_PIN1_POLARITY_SWAP" and f["references"] == ["J1"] for f in w3b_18_bad["findings"]), w3b_18_bad["findings"]
+        # Anchored mounting-pin matching must NOT drop signal pins named SDA/SCL/SWDIO/SHDN/S
+        assert ka_mod._is_mounting_or_shield_pin(ka_mod.SchPinInstance("MP", "MountPin", "passive", 0, 0)) is True
+        assert ka_mod._is_mounting_or_shield_pin(ka_mod.SchPinInstance("S1", "Shield", "passive", 0, 0)) is True
+        for sig_num, sig_name in (("1", "SDA"), ("2", "SCL"), ("3", "SWDIO"), ("4", "SHDN"), ("4", "S")):
+            assert ka_mod._is_mounting_or_shield_pin(ka_mod.SchPinInstance(sig_num, sig_name, "passive", 0, 0)) is False, (sig_num, sig_name)
+
+        # W3b_P2: (drill oval), (addsublayer), 2-hop (extends), hierarchical nets & exclusions, value/DNP, THT single-layer, HV global min dedup
+        pcb_p2 = write_txt(
+            "w3b_p2.kicad_pcb",
+            '(kicad_pcb (version 20240108) (generator "pcbnew")\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+            '  (setup (stackup\n'
+            '    (layer "F.Cu" (type "copper") (thickness 0.035))\n'
+            '    (layer "dielectric 1" (type "prepreg") (thickness 0.10) (epsilon_r 4.5)\n'
+            '      (addsublayer (thickness 0.10) (epsilon_r 4.5)))\n'
+            '    (layer "B.Cu" (type "copper") (thickness 0.035))\n'
+            '  ))\n'
+            '  (net 0 "") (net 1 "/VBAT") (net 2 "//BUCK_SW") (net 3 "/Power/+BATT") (net 4 "/Power/GND")\n'
+            '  (net 5 "VBAT_SENSE") (net 6 "BAT_ADC") (net 7 "VIN_3V3") (net 8 "SW1")\n'
+            '  (footprint "Mech:SlotHole" (at 50 50 0) (property "Reference" "H1") (property "Value" "SLOT")\n'
+            '    (pad "1" np_thru_hole oval (at 0 0) (size 3.2 5.0) (drill oval 3.2 5.0) (layers "*.Cu")))\n'
+            '  (segment (start 0 0) (end 10 0) (width 1.0) (layer "F.Cu") (net 1))\n'
+            '  (segment (start 0 1.15) (end 5 1.15) (width 1.0) (layer "F.Cu") (net 4))\n'
+            '  (segment (start 6 0.0) (end 10 0.0) (width 1.0) (layer "F.Cu") (net 4))\n'
+            '  (segment (start 0 10) (end 10 10) (width 0.5) (layer "F.Cu") (net 3))\n'
+            '  (footprint "Conn:THT_PWR" (at 2 10 0) (property "Reference" "J2") (property "Value" "PWR")\n'
+            '    (pad "1" thru_hole circle (at 0 0) (size 2.0 2.0) (drill 1.0) (layers "*.Cu") (net 3)))\n'
+            '  (segment (start 0 20) (end 10 20) (width 0.3) (layer "F.Cu") (net 5))\n'
+            '  (segment (start 0 22) (end 10 22) (width 0.3) (layer "F.Cu") (net 6))\n'
+            '  (segment (start 0 24) (end 10 24) (width 0.3) (layer "F.Cu") (net 7))\n'
+            '  (segment (start 0 26) (end 10 26) (width 0.3) (layer "F.Cu") (net 8))\n'
+            '  (segment (start 47 50) (end 48 50) (width 0.4) (layer "F.Cu") (net 1))\n'
+            ')\n',
+        )
+        p2_ins = run_json(["inspect", "--pcb", pcb_p2, "--json"], "W3b_P2_ins")
+        assert p2_ins["pcb"]["mounting_hole_count"] == 1, p2_ins["pcb"]
+        assert abs(p2_ins["pcb"]["dielectric_thickness_mm"] - 0.2) < 1e-9, p2_ins["pcb"]
+        assert abs(p2_ins["pcb"]["epsilon_r"] - 4.5) < 1e-9, p2_ins["pcb"]
+        p2_aud = run_json(["audit", "--pcb", pcb_p2, "--vbat-current-a", "0.5", "--vbat-max-v", "60", "--coated", "--json"], "W3b_P2_aud")
+        p2_by_net = p2_aud["categories"]["power_traces_vias"]["metrics"]["by_net"]
+        assert "/VBAT" in p2_by_net and "/Power/+BATT" in p2_by_net, p2_by_net
+        for non_pwr in ("VBAT_SENSE", "BAT_ADC", "VIN_3V3", "SW1"):
+            assert non_pwr not in p2_by_net, p2_by_net
+        # Single-layer F.Cu trace connected to THT pad (*.Cu) must NOT emit PWR_INSUFFICIENT_STITCHING_VIAS
+        assert not any(f["rule_id"] == "PWR_INSUFFICIENT_STITCHING_VIAS" and f["net"] == "/Power/+BATT" for f in p2_aud["findings"]), p2_aud["findings"]
+        # Global min deduplication: (F.Cu, /VBAT, /Power/GND) must emit ONLY the 0.0 mm FAIL, NOT the 0.15 mm CAUTION
+        hv_pair_f = [f for f in p2_aud["findings"] if f["category"] == "hv_clearance_mounting" and f["net"] == "/VBAT" and f["references"] == ["/Power/GND"]]
+        assert len(hv_pair_f) == 1 and hv_pair_f[0]["rule_id"] == "HV_CLEARANCE_VIOLATION" and hv_pair_f[0]["measured"] == 0.0, hv_pair_f
+        assert any(f["rule_id"] == "CARBON_MOUNTING_HOLE_VBAT_CLEARANCE" for f in p2_aud["findings"]), p2_aud["findings"]
+        assert ka_mod._is_noisy_net_name("//BUCK_SW") is True
+        assert ka_mod._is_noisy_net_name("SW1") is False
+
+        # 2-hop (extends ...) preserving library prefix
+        lib_2hop = (
+            '(symbol "MCU:STM32F405_Base" (symbol "STM32F405_Base_1_1"\n'
+            '  (pin power_in line (at -10 10 0) (length 2.54) (name "VDD") (number "1"))\n'
+            '  (pin power_in line (at -10 -10 0) (length 2.54) (name "VDDA") (number "2"))\n'
+            '  (pin passive line (at 10 10 180) (length 2.54) (name "VCAP1") (number "3"))))\n'
+            '(symbol "MCU:STM32F405RG" (extends "STM32F405_Base"))\n'
+            '(symbol "MCU:STM32F405RGTx" (extends "STM32F405RG"))\n'
+        )
+        sch_2hop = write_txt(
+            "w3b_2hop.kicad_sch",
+            make_sch(
+                20231120,
+                lib_2hop,
+                sch_sym("MCU:STM32F405RGTx", "U1", "STM32F405RGT6", 100, 100)
+                + sch_lbl("+3V3", 90, 90) + sch_lbl("VDDA", 90, 110) + sch_lbl("VCAP1", 110, 90),
+            ),
+        )
+        w3b_2hop = run_json(["audit", "--sch", sch_2hop, "--json"], "W3b_P2_2hop")
+        assert any(f["rule_id"] == "STM32F4_VCAP_MISSING_CAP" and f["references"] == ["U1"] for f in w3b_2hop["findings"]), w3b_2hop["findings"]
+
+        # Value & DNP parser unit checks + 0R pull-up I2C clean handling
+        assert ka_mod._is_value_dnp("120 NF") is True
+        assert ka_mod._is_value_dnp("10k 0402 NF") is True
+        assert ka_mod._is_value_dnp("100NF") is False
+        assert ka_mod._is_value_dnp("100 nF") is False
+        assert abs(ka_mod.parse_resistance_ohm("1.5kR") - 1500.0) < 1e-9
+        assert abs(ka_mod.parse_capacitance_f(".1uF") - 1e-7) < 1e-15
+        assert ka_mod.parse_resistance_ohm("0R") == 0.0
+        assert ka_mod.parse_resistance_ohm("0R DNP") is None
+        sch_i2c_0r = write_txt(
+            "w3b_i2c_0r.kicad_sch",
+            build_nominal_sch(i2c_pullups=[
+                ("I2C1_SCL", "0R", "+3V3", False),
+                ("I2C1_SDA", "0R", "+3V3", False),
+            ]),
+        )
+        w3b_0r = run_json(["audit", "--sch", sch_i2c_0r, "--json"], "W3b_P2_0r")
+        f_0r = [f for f in w3b_0r["findings"] if f["rule_id"] == "I2C_PULLUP_BELOW_RP_MIN"]
+        assert len(f_0r) == 2 and all(f["measured"] == 0.0 for f in f_0r), f_0r
 
 
 def main() -> int:

@@ -148,7 +148,7 @@ THRESHOLD_SPECS: dict[str, dict[str, Any]] = {
         "unit": "mA",
         "formula": "Rp(min) = (Vdd - Vol_max) / Iol",
         "provenance": "verified_reference",
-        "source": "TI-SLVA689A / I2C Standard & Fast mode sink current 3 mA",
+        "source": "TI-SLVA689A / NXP UM10204 (3 mA Standard/Fast; 20 mA Fast-mode Plus)",
         "override_key": "i2c_iol_ma",
     },
     "autopilot_i2c_pullup_ohm": {
@@ -242,16 +242,48 @@ POWER_NET_RE = re.compile(
     r"^(?:\+?(?:VBATT?|V_BATT?|BATT?\+?|BAT_MAIN|BATT_MAIN|V_?PACK|PACK\+?|PWR_IN|VIN|VSYS|VCC_BAT|ESC_PWR))(?:$|[_/\-\d+].*)",
     re.IGNORECASE,
 )
+POWER_NET_EXCLUDE_RE = re.compile(
+    r"(?:^|[_\-])(?:SENSE|SNS|ADC|DIV|MON|MEAS|FB|VSENSE|ISENSE|CS|IMON|VMON|"
+    r"DET|DETECT|PG|PGOOD|EN|ENABLE|SHDN|FAULT|ALERT|STAT|FLAG|TEMP|NTC|ID|"
+    r"SCL|SDA|TX|RX|CLK|3V3|3\.3V|1V8|1\.8V|2V5|5V0?|LDO)(?:$|[_\-\d])",
+    re.IGNORECASE,
+)
 NOISY_NET_RE = re.compile(
-    r"^(?:BUCK_SW|SW|SW\d*|LX|LX\d*|PHASE|PHASE\d*|PH\d*|\+?(?:VBATT?|V_BATT?|BATT?\+?|BAT_MAIN|BATT_MAIN|V_?PACK|PACK\+?)|ESC_.*|PWM_MOT.*|MOT_PWR.*)$",
+    r"^(?:(?:[A-Z0-9]+_)?(?:BUCK_SW|DCDC_SW|SW_NODE|SW_OUT|SW_BUCK|SW_LX)\d*|"
+    r"LX\d*|PHASE(?:[_\-]?(?:[A-C0-9]+))?|PH[_\-]?[A-C0-9]+|"
+    r"ESC_[A-Z0-9_]+|PWM_MOT[A-Z0-9_]*|MOT_PWR[A-Z0-9_]*)$",
     re.IGNORECASE,
 )
 RF_NET_RE = re.compile(
     r"(?:^|[_/\-\.])(?:RF_IN|GNSS_RF|GPS_ANT|ANT_RF|RF_ANT|RF_50R|RF_OUT|GNSS_ANT|LNA_IN)(?:$|[_/\-\.\d])",
     re.IGNORECASE,
 )
-USB_PAIR_RE = re.compile(r"^(.*?)USB\d*_?(DP|D\+|DM|D-|DN)$", re.IGNORECASE)
-ETH_PAIR_RE = re.compile(r"^(.*?)ETH\d*_?(?:TX|RX)?_?(P|N|\+|-)$", re.IGNORECASE)
+USB_PAIR_RE = re.compile(
+    r"^(.*?USB(?:\d+|_(?:OTG\d*|FS|HS|SS\d*|HOST\d*|DEV\d*|PORT\d*|PHY\d*|HUB\d*|DATA|TX\d*|RX\d*|D))*?)"
+    r"(?:_?(DP|D\+|DM|D-|DN)|[_\-](P|N|\+|-))$",
+    re.IGNORECASE,
+)
+ETH_PAIR_RE = re.compile(
+    r"^(.*?ETH\d*)(?:[_\-]?(TXD?|RXD?|TD|RD|MDI\d*)[_\-]?|[_\-]|(?=[+\-]))(P|N|\+|-)$",
+    re.IGNORECASE,
+)
+MCU_SYMBOL_RE = re.compile(
+    r"(?:STM32|MIMXRT|IMXRT|RP2040|RP2350|ESP32|NRF5[234]|ATSAM|SAMD\d|"
+    r"LPC\d{4}|MK\d{2}|TMS320|MSP430|ATMEGA|ATTINY|PIC\d{2}|GD32|CH32|\bMCU\b)",
+    re.IGNORECASE,
+)
+NON_MCU_IC_RE = re.compile(
+    r"(?:ICM\d|MPU\d|BMI\d|MS56|BMP\d|DPS\d|LDO|BUCK|TPS\d|AMS1117|MIC5|INA\d|"
+    r"ADXL|IST83|QMC\d|HMC\d|TJA10|SN65|MCP25)",
+    re.IGNORECASE,
+)
+SUBSYMBOL_UNIT_RE = re.compile(r"^.+_(\d+)_(\d+)$")
+MOUNT_PIN_NUM_RE = re.compile(r"^(?:MP|MH|SH|S|MTG|MOUNT|SHIELD)\d*$", re.IGNORECASE)
+MOUNT_PIN_NAME_RE = re.compile(
+    r"^(?:MOUNT(?:ING)?[_\-\s]?PIN\d*|MOUNTPIN\d*|SHIELD\d*|CHASSIS\d*|"
+    r"MECH(?:ANICAL)?\d*|PEGS?\d*|MP\d*|MH\d*|SH\d*)$",
+    re.IGNORECASE,
+)
 CAN_NET_RE = re.compile(r"^(.*?)CAN(\d*)_?(H|L|HIGH|LOW|P|N)$", re.IGNORECASE)
 I2C_NET_RE = re.compile(r"^(.*?)I2C(\d*)_?(SCL|SDA)(\d*)$", re.IGNORECASE)
 I2C_PLAIN_RE = re.compile(r"^(?:.*/)?(SCL|SDA)(\d*)$", re.IGNORECASE)
@@ -272,7 +304,6 @@ JST_GH_RE = re.compile(
 GND_NET_RE = re.compile(r"^(?:[/+]?)(?:GND|AGND|DGND|PGND|VSS|VSSA|GNDD|GNDA|GND_PWR|EARTH)(?:$|[_/\-])", re.IGNORECASE)
 SUPPLY_NAME_RE = re.compile(r"^(?:[/+]?)(?:[0-9]+(?:\.[0-9]+)?V[0-9]*|VDD\w*|VCC\w*|VBUS|VBATT?\w*|V_BATT?\w*|BATT?\+|BAT_MAIN\w*|BATT_MAIN\w*|V_?PACK\w*|PACK\+|VSYS|VIN)$", re.IGNORECASE)
 NF_UPPER_RE = re.compile(r"(?<!\d)\bNF\b")
-DIGIT_SPACE_NF_RE = re.compile(r"\d\s+NF\b")
 DNP_DNI_RE = re.compile(r"\b(?:DNP|DNI)\b", re.IGNORECASE)
 
 
@@ -331,14 +362,22 @@ def _round_clean(val: float, digits: int = 4) -> float:
     return 0.0 if r == 0.0 else r
 
 
+def _net_leaf(name: str) -> str:
+    s = name.strip().rstrip("/")
+    if not s:
+        return ""
+    return s.rsplit("/", 1)[-1] if "/" in s else s
+
+
 def _is_gnd_net(name: str) -> bool:
-    if not name:
+    leaf = _net_leaf(name)
+    if not leaf:
         return False
-    return bool(GND_NET_RE.match(name.strip()))
+    return bool(GND_NET_RE.match(leaf))
 
 
 def _supply_voltage_v(name: str, vbat_max_v: float) -> float | None:
-    s = name.strip().lstrip("/").upper()
+    s = _net_leaf(name).upper()
     if not s or _is_gnd_net(s):
         return None
     if re.match(r"^(?:\+)?(?:VBATT?|V_BATT?|BATT?\+?|BAT_MAIN|BATT_MAIN|V_?PACK|PACK\+?|PWR_IN|VIN|VSYS)", s):
@@ -363,18 +402,15 @@ def _supply_voltage_v(name: str, vbat_max_v: float) -> float | None:
 
 
 def _is_supply_net(name: str, vbat_max_v: float = 25.5) -> bool:
-    return _supply_voltage_v(name, vbat_max_v) is not None or bool(SUPPLY_NAME_RE.match(name.strip()))
+    leaf = _net_leaf(name)
+    return _supply_voltage_v(name, vbat_max_v) is not None or bool(SUPPLY_NAME_RE.match(leaf))
 
 
 def _is_value_dnp(val: str) -> bool:
     if not val:
         return False
-    if DNP_DNI_RE.search(val):
-        return True
-    # NEVER apply re.IGNORECASE on NF so "100 nF" / "100nF" is never flagged DNP.
-    if NF_UPPER_RE.search(val) and not DIGIT_SPACE_NF_RE.search(val):
-        return True
-    return False
+    # NEVER apply re.IGNORECASE on NF so "100 nF" / "100nF" / "100NF" is never flagged DNP.
+    return bool(DNP_DNI_RE.search(val) or NF_UPPER_RE.search(val))
 
 
 _R_MULT: dict[str, float] = {
@@ -413,32 +449,33 @@ def parse_resistance_ohm(text: str) -> float | None:
         return None
     # Strip trailing tolerance / power annotations by inspecting leading token(s)
     m = re.match(
-        r"^(\d+)(Meg|MEG|[mRrΩΩkKMG])(\d+)(?:\s*(?:Ω|Ω|[oO]hm[sS]?|[ΩΩ]))?(?=\s|$|[,;/])",
+        r"^(\d+)(Meg|MEG|[mRrΩΩkKMG])(\d+)(?:\s*(?:Ω|Ω|[oO]hm[sS]?))?(?=\s|$|[,;/])",
         s,
     )
     if m:
         val = float(f"{m.group(1)}.{m.group(3)}") * _R_MULT[m.group(2)]
-        return val if math.isfinite(val) and val > 0.0 else None
+        return (0.0 if val == 0.0 else val) if math.isfinite(val) and val >= 0.0 else None
 
     m = re.match(
-        r"^(\d+(?:\.\d+)?)\s*(Meg|MEG|[mRrΩΩkKMG])?(?:\s*(?:[oO]hm[sS]?|Ω|Ω))?(?=\s|$|[,;/])",
+        r"^((?:\d+(?:\.\d+)?|\.\d+))\s*(?:(Meg|MEG|[mkKMG])(?:\s*(?:[Rr]|[oO]hm[sS]?|Ω|Ω))?|([RrΩΩ]|[oO]hm[sS]?))?(?=\s|$|[,;/])",
         s,
     )
     if m:
         base = float(m.group(1))
-        suf = m.group(2)
-        mult = _R_MULT[suf] if suf else 1.0
-        # Ensure we didn't match a capacitor like "100nF" or "100 nF"
+        pref = m.group(2)
+        unit = m.group(3)
+        mult = _R_MULT[pref] if pref else 1.0
+        # Ensure we didn't match a capacitor like "100nF", "100 nF", or "100 PF"
         rest = s[m.end():]
         if rest and re.match(r"^[fF]\b", rest):
             return None
-        if suf is None and re.match(r"^\s*[pnuUµμmM][fF]\b", s[len(m.group(1)):]):
+        if pref is None and unit is None and re.match(r"^\s*[pPnNuUµμmM]?[fF]\b", s[len(m.group(1)):]):
             return None
         # Reject trailing non-unit letters attached to suffix (e.g. "100nF", "10V", "10mm")
         if rest and re.match(r"^[A-Za-zµμΩΩ]", rest):
             return None
         val = base * mult
-        return val if math.isfinite(val) and val > 0.0 else None
+        return (0.0 if val == 0.0 else val) if math.isfinite(val) and val >= 0.0 else None
     return None
 
 
@@ -455,8 +492,8 @@ def parse_capacitance_f(text: str) -> float | None:
         val = float(f"{m.group(1)}.{m.group(3)}") * _C_MULT[m.group(2)]
         return val if math.isfinite(val) and val > 0.0 else None
 
-    # Standard notation: 100n, 100nF, 100 nF, 0.1uF, 4.7µF, 10uF, 1mF
-    m = re.match(r"^(\d+(?:\.\d+)?)\s*([pPnNuUµμm])([fF])?(?=\s|$|[,;/])", s)
+    # Standard notation: 100n, 100nF, 100 nF, .1uF, 0.1uF, 4.7µF, 10uF, 1mF
+    m = re.match(r"^((?:\d+(?:\.\d+)?|\.\d+))\s*([pPnNuUµμm])([fF])?(?=\s|$|[,;/])", s)
     if m:
         prefix = m.group(2)
         has_f = bool(m.group(3))
@@ -467,7 +504,7 @@ def parse_capacitance_f(text: str) -> float | None:
         return val if math.isfinite(val) and val > 0.0 else None
 
     # Explicit bare Farads rarely used
-    m = re.match(r"^(\d+(?:\.\d+)?)\s*[fF](?=\s|$|[,;/])", s)
+    m = re.match(r"^((?:\d+(?:\.\d+)?|\.\d+))\s*[fF](?=\s|$|[,;/])", s)
     if m:
         val = float(m.group(1))
         return val if math.isfinite(val) and val > 0.0 else None
@@ -999,6 +1036,7 @@ class PcbStackup:
     copper_thickness_mm: dict[str, float]
     dielectric_thickness_mm: float | None
     epsilon_r: float | None
+    copper_layer_order: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -1010,6 +1048,67 @@ class PcbBoard:
     vias: list[PcbVia]
     zones: list[PcbZone]
     footprints: list[PcbFootprint]
+    copper_layers: list[str] = dataclasses.field(default_factory=lambda: ["F.Cu", "B.Cu"])
+
+
+def _canonical_copper_layers(stackup_order: list[str], extra_layers: list[str]) -> list[str]:
+    """Return physical top-to-bottom copper layer order for KiCad 6/7/8/9."""
+    def _sort_key(item: tuple[int, str]) -> tuple[int, int, str]:
+        idx, name = item
+        if name == "F.Cu":
+            return (0, 0, "")
+        m = re.fullmatch(r"In(\d+)\.Cu", name)
+        if m:
+            return (1, int(m.group(1)), "")
+        if name == "B.Cu":
+            return (3, 0, "")
+        return (2, idx, name)
+
+    seen_stack: list[str] = []
+    for lyr in stackup_order:
+        if _is_copper_layer(lyr) and lyr not in seen_stack:
+            seen_stack.append(lyr)
+
+    all_extra: list[str] = []
+    for lyr in extra_layers:
+        if _is_copper_layer(lyr) and lyr not in seen_stack and lyr not in all_extra:
+            all_extra.append(lyr)
+
+    if "F.Cu" in seen_stack and "B.Cu" in seen_stack:
+        out = list(seen_stack)
+        if all_extra:
+            out.extend(x for _, x in sorted(enumerate(all_extra), key=_sort_key))
+        return out
+
+    merged = list(seen_stack) + all_extra
+    if not merged:
+        return ["F.Cu", "B.Cu"]
+    return [x for _, x in sorted(enumerate(merged), key=_sort_key)]
+
+
+def _expand_via_layers(raw_layers: list[str], copper_layers: list[str]) -> list[str]:
+    """Expand wildcard or (start_layer, end_layer) span to all traversed copper layers."""
+    if any(lyr == "*.Cu" or "*" in lyr for lyr in raw_layers):
+        return list(copper_layers)
+    cu = [lyr for lyr in raw_layers if _is_copper_layer(lyr)]
+    if len(cu) == 2 and cu[0] in copper_layers and cu[1] in copper_layers:
+        i0 = copper_layers.index(cu[0])
+        i1 = copper_layers.index(cu[1])
+        return copper_layers[min(i0, i1) : max(i0, i1) + 1]
+    order_idx = {lyr: i for i, lyr in enumerate(copper_layers)}
+    dedup: list[str] = []
+    for lyr in cu:
+        if lyr not in dedup:
+            dedup.append(lyr)
+    dedup.sort(key=lambda lyr: (order_idx.get(lyr, len(order_idx)), lyr))
+    return dedup
+
+
+def _pad_effective_copper_layers(pad: PcbPad, copper_layers: list[str]) -> list[str]:
+    """Expand through-hole pad barrels across internal layers even if declared (F.Cu B.Cu)."""
+    if pad.pad_type == "thru_hole" and len(pad.layers) >= 2:
+        return _expand_via_layers(pad.layers, copper_layers)
+    return [lyr for lyr in pad.layers if _is_copper_layer(lyr)]
 
 
 def _extract_copper_layers_from_wildcard(layers: list[str], copper_names: list[str]) -> list[str]:
@@ -1035,14 +1134,15 @@ def _layer_kind(layer: str) -> str:
 
 def _parse_stackup(tree: list[Any]) -> PcbStackup:
     copper_mm: dict[str, float] = {}
+    copper_order: list[str] = []
     diel_mm: float | None = None
     eps_r: float | None = None
     setup = _first_child(tree, "setup")
     if setup is None:
-        return PcbStackup(copper_mm, diel_mm, eps_r)
+        return PcbStackup(copper_mm, diel_mm, eps_r, copper_order)
     stackup = _first_child(setup, "stackup")
     if stackup is None:
-        return PcbStackup(copper_mm, diel_mm, eps_r)
+        return PcbStackup(copper_mm, diel_mm, eps_r, copper_order)
 
     for ln in _children(stackup, "layer"):
         if len(ln) < 2:
@@ -1055,14 +1155,44 @@ def _parse_stackup(tree: list[Any]) -> PcbStackup:
         ern = _first_child(ln, "epsilon_r")
         er = _parse_finite_float(ern[1], f"stackup.{lname}.epsilon_r") if ern and len(ern) >= 2 else None
 
-        if _is_copper_layer(lname) and thick is not None and thick > 0.0:
-            copper_mm[lname] = thick
+        if _is_copper_layer(lname):
+            if lname not in copper_order:
+                copper_order.append(lname)
+            total_t = thick if (thick is not None and thick > 0.0) else 0.0
+            for sub in _children(ln, "addsublayer"):
+                sthn = _first_child(sub, "thickness")
+                if sthn and len(sthn) >= 2:
+                    st = _parse_finite_float(sthn[1], f"stackup.{lname}.addsublayer.thickness")
+                    if st > 0.0:
+                        total_t += st
+            if total_t > 0.0:
+                copper_mm[lname] = total_t
         elif ("core" in ltype or "prepreg" in ltype or "dielectric" in ltype or lname.lower().startswith("dielectric")):
-            if diel_mm is None and thick is not None and thick > 0.0:
-                diel_mm = thick
-            if eps_r is None and er is not None and er > 0.0:
+            plies: list[tuple[float, float | None]] = []
+            if thick is not None and thick > 0.0:
+                plies.append((thick, er if (er is not None and er > 0.0) else None))
+            for sub in _children(ln, "addsublayer"):
+                sthn = _first_child(sub, "thickness")
+                sern = _first_child(sub, "epsilon_r")
+                st = _parse_finite_float(sthn[1], f"stackup.{lname}.addsublayer.thickness") if sthn and len(sthn) >= 2 else None
+                ser = _parse_finite_float(sern[1], f"stackup.{lname}.addsublayer.epsilon_r") if sern and len(sern) >= 2 else None
+                if st is not None and st > 0.0:
+                    eff_ply_er = ser if (ser is not None and ser > 0.0) else (er if (er is not None and er > 0.0) else None)
+                    plies.append((st, eff_ply_er))
+            if plies:
+                h_total = sum(h for h, _ in plies)
+                if diel_mm is None and h_total > 0.0:
+                    diel_mm = h_total
+                if eps_r is None:
+                    if all(pe is not None and pe > 0.0 for _, pe in plies):
+                        inv_sum = sum(h / float(pe) for h, pe in plies)
+                        if inv_sum > 0.0:
+                            eps_r = h_total / inv_sum
+                    elif er is not None and er > 0.0:
+                        eps_r = er
+            elif eps_r is None and er is not None and er > 0.0:
                 eps_r = er
-    return PcbStackup(copper_mm, diel_mm, eps_r)
+    return PcbStackup(copper_mm, diel_mm, eps_r, copper_order)
 
 
 def _extract_fp_prop(fp_node: list[Any], prop_name: str, legacy_kind: str) -> str:
@@ -1075,17 +1205,23 @@ def _extract_fp_prop(fp_node: list[Any], prop_name: str, legacy_kind: str) -> st
     return ""
 
 
-def _parse_pad_drill(pad_node: list[Any]) -> float:
-    dn = _first_child(pad_node, "drill")
+def _parse_drill_node(node: list[Any], label: str) -> float:
+    dn = _first_child(node, "drill")
     if dn is None or len(dn) < 2:
         return 0.0
     vals: list[float] = []
     for item in dn[1:]:
-        if _atom_str(item).lower() in ("oval", "offset"):
-            break
         if isinstance(item, list):
             continue
-        vals.append(_parse_finite_float(item, "pad.drill"))
+        tok = _atom_str(item).lower()
+        if tok == "oval":
+            continue
+        if tok == "offset":
+            break
+        v = _parse_finite_float(item, label)
+        if v < 0.0:
+            raise AuditError(f"Negative {label}: {v}")
+        vals.append(v)
     return max(vals) if vals else 0.0
 
 
@@ -1097,17 +1233,14 @@ def parse_pcb(tree: list[Any]) -> PcbBoard:
             nid = _parse_int(nn[1], "net.id")
             nets[nid] = _atom_str(nn[2])
 
-    copper_names: list[str] = ["F.Cu", "B.Cu"]
+    discovered_cu: list[str] = []
     layers_node = _first_child(tree, "layers")
     if layers_node is not None:
-        found_cu = []
         for entry in layers_node[1:]:
             if isinstance(entry, list) and len(entry) >= 2:
                 lname = _atom_str(entry[1])
                 if _is_copper_layer(lname):
-                    found_cu.append(lname)
-        if found_cu:
-            copper_names = found_cu
+                    discovered_cu.append(lname)
 
     stackup = _parse_stackup(tree)
 
@@ -1137,7 +1270,10 @@ def parse_pcb(tree: list[Any]) -> PcbBoard:
         width = _parse_finite_float(wn[1], "segment.width")
         if width < 0.0:
             raise AuditError(f"Negative segment width: {width}")
-        segments.append(PcbSegment(resolve_net(sn), _atom_str(ln[1]), sx, sy, ex, ey, width, False))
+        seg_layer = _atom_str(ln[1])
+        if _is_copper_layer(seg_layer):
+            discovered_cu.append(seg_layer)
+        segments.append(PcbSegment(resolve_net(sn), seg_layer, sx, sy, ex, ey, width, False))
 
     for an in _children(tree, "arc"):
         stn = _first_child(an, "start")
@@ -1157,6 +1293,8 @@ def parse_pcb(tree: list[Any]) -> PcbBoard:
             raise AuditError(f"Negative arc width: {width}")
         net_name = resolve_net(an)
         layer_name = _atom_str(ln[1])
+        if _is_copper_layer(layer_name):
+            discovered_cu.append(layer_name)
         for x1, y1, x2, y2 in _discretize_arc(sx, sy, mx, my, ex, ey):
             segments.append(PcbSegment(net_name, layer_name, x1, y1, x2, y2, width, True))
 
@@ -1164,16 +1302,18 @@ def parse_pcb(tree: list[Any]) -> PcbBoard:
     for vn in _children(tree, "via"):
         vx, vy, _ = _parse_at(vn)
         szn = _first_child(vn, "size")
-        drn = _first_child(vn, "drill")
         lysn = _first_child(vn, "layers")
         size = _parse_finite_float(szn[1], "via.size") if szn and len(szn) >= 2 else 0.0
-        drill = _parse_finite_float(drn[1], "via.drill") if drn and len(drn) >= 2 else 0.0
-        if size < 0.0 or drill < 0.0:
-            raise AuditError("Negative via size or drill")
+        drill = _parse_drill_node(vn, "via.drill")
+        if size < 0.0:
+            raise AuditError("Negative via size")
         vlayers = [_atom_str(x) for x in lysn[1:]] if lysn else ["F.Cu", "B.Cu"]
+        for vl in vlayers:
+            if _is_copper_layer(vl):
+                discovered_cu.append(vl)
         vias.append(PcbVia(resolve_net(vn), vx, vy, size, drill, vlayers))
 
-    zones: list[PcbZone] = []
+    raw_zones: list[tuple[str, list[str], bool, int]] = []
     for zn in _children(tree, "zone"):
         znet = resolve_net(zn)
         if not znet:
@@ -1188,9 +1328,29 @@ def parse_pcb(tree: list[Any]) -> PcbBoard:
             zlayers = [_atom_str(lyn[1])]
         else:
             zlayers = []
+        for zl in zlayers:
+            if _is_copper_layer(zl):
+                discovered_cu.append(zl)
         has_poly = _first_child(zn, "polygon") is not None
         filled_cnt = len(_children(zn, "filled_polygon"))
-        zones.append(PcbZone(znet, _extract_copper_layers_from_wildcard(zlayers, copper_names), has_poly, filled_cnt))
+        raw_zones.append((znet, zlayers, has_poly, filled_cnt))
+
+    # Collect raw pad layer names before finalizing canonical copper stackup order
+    for fn in _children(tree, "footprint"):
+        for pn in _children(fn, "pad"):
+            lysn = _first_child(pn, "layers")
+            if lysn:
+                for x in lysn[1:]:
+                    lx = _atom_str(x)
+                    if _is_copper_layer(lx):
+                        discovered_cu.append(lx)
+
+    copper_names = _canonical_copper_layers(stackup.copper_layer_order, discovered_cu)
+
+    zones: list[PcbZone] = [
+        PcbZone(znet, _extract_copper_layers_from_wildcard(zlayers, copper_names), has_poly, filled_cnt)
+        for znet, zlayers, has_poly, filled_cnt in raw_zones
+    ]
 
     footprints: list[PcbFootprint] = []
     for fn in _children(tree, "footprint"):
@@ -1226,7 +1386,7 @@ def parse_pcb(tree: list[Any]) -> PcbBoard:
                 sx, sy = 0.0, 0.0
             if sx < 0.0 or sy < 0.0:
                 raise AuditError("Negative pad size")
-            drill = _parse_pad_drill(pn)
+            drill = _parse_drill_node(pn, "pad.drill")
             lysn = _first_child(pn, "layers")
             players = _extract_copper_layers_from_wildcard(
                 [_atom_str(x) for x in lysn[1:]] if lysn else [], copper_names
@@ -1258,7 +1418,7 @@ def parse_pcb(tree: list[Any]) -> PcbBoard:
         is_mh = bool(MOUNTING_HOLE_RE.search(f"{lib_id} {ref} {val}")) or has_large_mech_hole
         footprints.append(PcbFootprint(ref, val, lib_id, fx, fy, frot, fp_dnp, pads, is_mh))
 
-    return PcbBoard(version, nets, stackup, segments, vias, zones, footprints)
+    return PcbBoard(version, nets, stackup, segments, vias, zones, footprints, copper_layers=copper_names)
 
 
 # ---------------------------------------------------------------------------
@@ -1274,6 +1434,8 @@ class LibPin:
     x: float
     y: float
     rot_deg: float
+    unit: int = 0
+    convert: int = 0
 
 
 @dataclasses.dataclass
@@ -1300,6 +1462,7 @@ class SchSymbol:
     is_power: bool
     pins: list[SchPinInstance]
     props: dict[str, str]
+    unit: int = 1
 
 
 @dataclasses.dataclass
@@ -1372,14 +1535,19 @@ def _pt_on_wire(px: float, py: float, w: SchWire, tol: float = 0.02) -> bool:
 
 def _extract_lib_pins(lib_node: list[Any]) -> list[LibPin]:
     pins: list[LibPin] = []
-    # Collect pins directly in symbol and in sub-unit symbols (e.g. "R_1_1")
-    stack: list[list[Any]] = [lib_node]
+    # Track (unit, convert) from KiCad sub-unit symbol names (e.g. "STM32F405_2_1").
+    stack: list[tuple[list[Any], int, int]] = [(lib_node, 0, 0)]
     while stack:
-        cur = stack.pop()
+        cur, cur_unit, cur_convert = stack.pop()
         for child in cur[1:]:
             h = _head(child)
             if h == "symbol":
-                stack.append(child)
+                sub_name = _atom_str(child[1]) if len(child) >= 2 else ""
+                m_sub = SUBSYMBOL_UNIT_RE.match(sub_name)
+                if m_sub:
+                    stack.append((child, int(m_sub.group(1)), int(m_sub.group(2))))
+                else:
+                    stack.append((child, cur_unit, cur_convert))
             elif h == "pin":
                 ptype = _atom_str(child[1]) if len(child) >= 2 else ""
                 px, py, prot = _parse_at(child)
@@ -1387,8 +1555,68 @@ def _extract_lib_pins(lib_node: list[Any]) -> list[LibPin]:
                 numn = _first_child(child, "number")
                 pname = _atom_str(nn[1]) if nn and len(nn) >= 2 else ""
                 pnum = _atom_str(numn[1]) if numn and len(numn) >= 2 else ""
-                pins.append(LibPin(pnum, pname, ptype, px, py, prot))
+                pins.append(LibPin(pnum, pname, ptype, px, py, prot, unit=cur_unit, convert=cur_convert))
     return pins
+
+
+def _merge_multi_unit_symbols(symbols: list[SchSymbol]) -> list[SchSymbol]:
+    """Group multi-unit instances sharing the same annotated Reference into logical symbols."""
+    groups: dict[str, list[SchSymbol]] = {}
+    out: list[SchSymbol] = []
+    order: list[tuple[str, str | SchSymbol]] = []
+    for sym in symbols:
+        if sym.is_power or not sym.ref or sym.ref.endswith("?"):
+            order.append(("single", sym))
+            continue
+        if sym.ref not in groups:
+            groups[sym.ref] = []
+            order.append(("group", sym.ref))
+        groups[sym.ref].append(sym)
+    for kind, item in order:
+        if kind == "single":
+            assert isinstance(item, SchSymbol)
+            out.append(item)
+            continue
+        assert isinstance(item, str)
+        grp = sorted(groups[item], key=lambda u: (u.unit, u.x, u.y))
+        if len(grp) == 1:
+            out.append(grp[0])
+            continue
+        first = grp[0]
+        merged_props: dict[str, str] = {}
+        merged_pins: list[SchPinInstance] = []
+        value = ""
+        footprint = ""
+        lib_id = ""
+        for u in grp:
+            merged_pins.extend(u.pins)
+            if not value and u.value:
+                value = u.value
+            if not footprint and u.footprint:
+                footprint = u.footprint
+            if not lib_id and u.lib_id:
+                lib_id = u.lib_id
+            for pk, pv in u.props.items():
+                if pk not in merged_props or (not merged_props[pk] and pv):
+                    merged_props[pk] = pv
+        out.append(
+            SchSymbol(
+                ref=first.ref,
+                value=value or first.value,
+                lib_id=lib_id or first.lib_id,
+                footprint=footprint or first.footprint,
+                x=first.x,
+                y=first.y,
+                rot_deg=first.rot_deg,
+                mirror=first.mirror,
+                is_dnp=all(u.is_dnp for u in grp),
+                is_power=False,
+                pins=merged_pins,
+                props=merged_props,
+                unit=first.unit,
+            )
+        )
+    return out
 
 
 def _transform_sch_pin(
@@ -1450,23 +1678,28 @@ def parse_sch(tree: list[Any]) -> Schematic:
                 lib_extends[lid] = _atom_str(ext[1])
             lib_pins_map[lid] = _extract_lib_pins(lsym)
 
-    # Resolve single-hop/multi-hop extends iteratively with cycle protection
-    for lid in list(lib_extends):
+    def _resolve_extends_target(cur_lid: str, raw_target: str) -> str:
+        if raw_target in lib_pins_map or raw_target in lib_extends:
+            return raw_target
+        if ":" in cur_lid and ":" not in raw_target:
+            qual = cur_lid.split(":", 1)[0] + ":" + raw_target
+            if qual in lib_pins_map or qual in lib_extends:
+                return qual
+        return raw_target
+
+    # Resolve single-hop/multi-hop extends iteratively with cycle protection & lib prefix preservation
+    for lid in sorted(lib_extends):
+        if lib_pins_map.get(lid):
+            continue
         cur = lid
         seen: set[str] = {cur}
         while cur in lib_extends:
-            nxt = lib_extends[cur]
+            nxt = _resolve_extends_target(cur, lib_extends[cur])
             if nxt in seen:
                 break
             seen.add(nxt)
             if lib_pins_map.get(nxt):
                 lib_pins_map[lid] = list(lib_pins_map[nxt])
-                break
-            # Try lib-qualified match
-            prefix = lid.split(":")[0] + ":" if ":" in lid else ""
-            qual = prefix + nxt
-            if lib_pins_map.get(qual):
-                lib_pins_map[lid] = list(lib_pins_map[qual])
                 break
             cur = nxt
 
@@ -1518,6 +1751,11 @@ def parse_sch(tree: list[Any]) -> Schematic:
         if is_dnp and ref:
             dnp_symbols.append(ref)
 
+        unit_node = _first_child(sn, "unit")
+        inst_unit = _parse_int(unit_node[1], "symbol.unit") if unit_node is not None and len(unit_node) >= 2 else 1
+        conv_node = _first_child(sn, "convert")
+        inst_convert = _parse_int(conv_node[1], "symbol.convert") if conv_node is not None and len(conv_node) >= 2 else 1
+
         lp = lib_pins_map.get(lib_id)
         pins: list[SchPinInstance] = []
         if lp is None:
@@ -1525,8 +1763,9 @@ def parse_sch(tree: list[Any]) -> Schematic:
                 unlinked_symbols.append(f"{ref} ({lib_id})")
         else:
             for p in lp:
-                wx, wy = _transform_sch_pin(p.x, p.y, sx, sy, sdeg, mirror)
-                pins.append(SchPinInstance(p.number, p.name, p.pin_type, wx, wy))
+                if (p.unit == 0 or p.unit == inst_unit) and (p.convert == 0 or p.convert == inst_convert):
+                    wx, wy = _transform_sch_pin(p.x, p.y, sx, sy, sdeg, mirror)
+                    pins.append(SchPinInstance(p.number, p.name, p.pin_type, wx, wy))
 
         symbols.append(
             SchSymbol(
@@ -1542,6 +1781,7 @@ def parse_sch(tree: list[Any]) -> Schematic:
                 is_power=is_power,
                 pins=pins,
                 props=props,
+                unit=inst_unit,
             )
         )
 
@@ -1688,19 +1928,35 @@ def _category_status(fail_count: int, caution_count: int, applicable: bool) -> s
     return "PASS"
 
 
+def _detect_symbol_mcu_family(sym: SchSymbol) -> str:
+    blob = f"{sym.value} {sym.lib_id}".upper()
+    if "STM32F4" in blob:
+        return "stm32f4"
+    if "STM32H7" in blob:
+        return "stm32h7"
+    if "MIMXRT106" in blob or "MIMXRT117" in blob or "IMXRT" in blob:
+        return "imxrt"
+    return "generic"
+
+
 def _detect_mcu_family(sch: Schematic | None) -> str:
     if sch is None:
         return "generic"
-    for sym in sch.symbols:
+    logical_syms = _merge_multi_unit_symbols(sch.symbols)
+    mcu_candidates = sorted(
+        (s for s in logical_syms if not s.is_dnp and not s.is_power and MCU_SYMBOL_RE.search(f"{s.value} {s.lib_id}")),
+        key=lambda s: (s.ref, s.lib_id, s.value),
+    )
+    for sym in mcu_candidates:
+        fam = _detect_symbol_mcu_family(sym)
+        if fam != "generic":
+            return fam
+    for sym in logical_syms:
         if sym.is_dnp or sym.is_power:
             continue
-        blob = f"{sym.value} {sym.lib_id}".upper()
-        if "STM32F4" in blob:
-            return "stm32f4"
-        if "STM32H7" in blob:
-            return "stm32h7"
-        if "MIMXRT106" in blob or "MIMXRT117" in blob or "IMXRT" in blob:
-            return "imxrt"
+        fam = _detect_symbol_mcu_family(sym)
+        if fam != "generic":
+            return fam
     return "generic"
 
 
@@ -1907,7 +2163,19 @@ def _pair_edge_distance(k1: str, f1: Any, k2: str, f2: Any) -> tuple[float, floa
 def _is_power_net_name(name: str, extra_power_nets: dict[str, Any]) -> bool:
     if not name:
         return False
-    return name in extra_power_nets or bool(POWER_NET_RE.match(name.strip()))
+    leaf = _net_leaf(name)
+    if name in extra_power_nets or (leaf and leaf in extra_power_nets):
+        return True
+    if not leaf or POWER_NET_EXCLUDE_RE.search(leaf):
+        return False
+    return bool(POWER_NET_RE.match(leaf))
+
+
+def _is_noisy_net_name(name: str, extra_power_nets: dict[str, Any] | None = None) -> bool:
+    leaf = _net_leaf(name)
+    if not leaf:
+        return False
+    return bool(NOISY_NET_RE.match(leaf)) or _is_power_net_name(name, extra_power_nets or {})
 
 
 def _exact_i2c_window(vdd: float, bus_cap_pf: float, mode: str, vol_max: float, iol_ma: float) -> tuple[float, float]:
@@ -2040,10 +2308,15 @@ def _audit_power_traces_vias(
         zones = [z for z in pcb.zones if z.net == net]
         pads = [p for fp in pcb.footprints for p in fp.pads if p.net == net and not fp.is_dnp]
 
-        used_layers = sorted(
-            {s.layer for s in segs}
-            | {ly for z in zones for ly in z.layers}
-            | {ly for p in pads for ly in p.layers if _is_copper_layer(ly)}
+        routed_layers = {s.layer for s in segs} | {ly for z in zones for ly in z.layers}
+        smd_pad_layers = {
+            p.layers[0] for p in pads if len(p.layers) == 1 and _is_copper_layer(p.layers[0])
+        }
+        active_layers = routed_layers | smd_pad_layers
+        used_layers = (
+            sorted(active_layers)
+            if active_layers
+            else sorted({ly for p in pads for ly in p.layers if _is_copper_layer(ly)})
         )
         zone_layers = sorted({ly for z in zones for ly in z.layers})
         filled_poly_count = sum(z.filled_polygon_count for z in zones)
@@ -2107,7 +2380,7 @@ def _audit_power_traces_vias(
                 )
 
         min_vias = int(ext_ref["min_stitching_vias"])
-        if len(used_layers) >= 2:
+        if len(active_layers) >= 2:
             checks += 1
             if len(vias) < min_vias:
                 fails += 1
@@ -2219,7 +2492,7 @@ def _audit_hv_clearance_mounting(
     carbon_caution = float(thresholds["carbon_mounting_caution_mm"])
     tight_factor = float(thresholds["hv_tight_margin_factor"])
 
-    # Collect copper features per layer
+    # Collect copper features per layer (expanding through-hole/blind vias & THT pads across internal layers)
     features_by_layer: dict[str, list[tuple[str, str, Any]]] = {}
     for seg in pcb.segments:
         if _is_copper_layer(seg.layer) and seg.net:
@@ -2227,18 +2500,14 @@ def _audit_hv_clearance_mounting(
     for via in pcb.vias:
         if not via.net:
             continue
-        layers = [l for l in via.layers if _is_copper_layer(l)]
-        if "*" in "".join(via.layers):
-            layers = ["F.Cu", "B.Cu"]
-        for lyr in layers:
+        for lyr in _expand_via_layers(via.layers, pcb.copper_layers):
             features_by_layer.setdefault(lyr, []).append((via.net, "via", via))
     for fp in pcb.footprints:
         for pad in fp.pads:
             if not pad.net:
                 continue
-            for lyr in pad.layers:
-                if _is_copper_layer(lyr):
-                    features_by_layer.setdefault(lyr, []).append((pad.net, "pad", pad))
+            for lyr in _pad_effective_copper_layers(pad, pcb.copper_layers):
+                features_by_layer.setdefault(lyr, []).append((pad.net, "pad", pad))
 
     hv_nets = {
         n for items in features_by_layer.values() for n, _, _ in items if _is_power_net_name(n, power_nets_cfg)
@@ -2250,7 +2519,6 @@ def _audit_hv_clearance_mounting(
     fails = 0
     cautions = 0
     checks = 0
-    reported_pairs: set[tuple[str, str, str, str]] = set()
     clr_cache: dict[tuple[float, str], float] = {}
 
     def required_clearance(vmax: float, lyr: str) -> tuple[float, float]:
@@ -2286,7 +2554,7 @@ def _audit_hv_clearance_mounting(
                 ncfg = power_nets_cfg.get(hn, {}) if isinstance(power_nets_cfg.get(hn), dict) else {}
                 vmax = float(ncfg.get("v_max_v", default_v))
                 c_req, _ = required_clearance(vmax, lyr)
-                alert_lim = tight_factor * c_req if vmax > 30.0 else c_req
+                alert_lim = max(c_req, tight_factor * c_req) if vmax > 30.0 else c_req
                 hv_net_limits[hn] = (vmax, c_req, alert_lim)
                 if alert_lim > max_layer_lim:
                     max_layer_lim = alert_lim
@@ -2294,9 +2562,9 @@ def _audit_hv_clearance_mounting(
         other_net_set = {on for on, _, _ in other_items}
         for hn, (vmax, c_req, alert_lim) in hv_net_limits.items():
             checks += sum(1 for on in other_net_set if on != hn)
+        best_by_pair: dict[tuple[str, str], tuple[float, float, float]] = {}
         for hv_box, hn, hk, hf in hv_boxes_by_layer[lyr]:
             vmax, c_req, alert_lim = hv_net_limits[hn]
-            best_by_other: dict[str, tuple[float, float, float]] = {}
             for idx in grid.query_radius(hv_box, alert_lim):
                 on, ok, of = other_items[idx]
                 if on == hn:
@@ -2304,60 +2572,54 @@ def _audit_hv_clearance_mounting(
                 d, mx, my = _pair_edge_distance(hk, hf, ok, of)
                 if d >= alert_lim - 1e-9:
                     continue
-                prev = best_by_other.get(on)
-                if prev is None or d < prev[0]:
-                    best_by_other[on] = (d, mx, my)
-            for on, (d, mx, my) in best_by_other.items():
-                if d < c_req - 1e-9:
-                    pkey = (lyr, hn, on, "FAIL")
-                    if pkey in reported_pairs:
-                        continue
-                    reported_pairs.add(pkey)
-                    fails += 1
-                    findings.append(
-                        _make_finding(
-                            "HV_CLEARANCE_VIOLATION",
-                            "hv_clearance_mounting",
-                            "FAIL",
-                            "pcb",
-                            f"Edge-to-edge clearance {d:.3f} mm between HV net '{hn}' and '{on}' on {lyr} is below IPC-2221B minimum {c_req:.3f} mm ({vmax:.1f} V, {'coated' if coated else 'uncoated'}).",
-                            f"Increase spacing between '{hn}' and '{on}' to >= {c_req:.3f} mm (or apply conformal coating where appropriate).",
-                            "verified_reference",
-                            "IPC-2221B Table 6-1 (via pcb_trace_calc.py)",
-                            net=hn,
-                            references=[on],
-                            location_mm=(mx, my),
-                            layer=lyr,
-                            measured=d,
-                            limit=c_req,
-                            unit="mm",
-                        )
+                pair_key = (hn, on)
+                prev = best_by_pair.get(pair_key)
+                if prev is None or (d, mx, my) < prev:
+                    best_by_pair[pair_key] = (d, mx, my)
+        for (hn, on), (d, mx, my) in sorted(best_by_pair.items()):
+            vmax, c_req, alert_lim = hv_net_limits[hn]
+            if d < c_req - 1e-9:
+                fails += 1
+                findings.append(
+                    _make_finding(
+                        "HV_CLEARANCE_VIOLATION",
+                        "hv_clearance_mounting",
+                        "FAIL",
+                        "pcb",
+                        f"Edge-to-edge clearance {d:.3f} mm between HV net '{hn}' and '{on}' on {lyr} is below IPC-2221B minimum {c_req:.3f} mm ({vmax:.1f} V, {'coated' if coated else 'uncoated'}).",
+                        f"Increase spacing between '{hn}' and '{on}' to >= {c_req:.3f} mm (or apply conformal coating where appropriate).",
+                        "verified_reference",
+                        "IPC-2221B Table 6-1 (via pcb_trace_calc.py)",
+                        net=hn,
+                        references=[on],
+                        location_mm=(mx, my),
+                        layer=lyr,
+                        measured=d,
+                        limit=c_req,
+                        unit="mm",
                     )
-                elif vmax > 30.0 and d < tight_factor * c_req - 1e-9:
-                    pkey = (lyr, hn, on, "CAUTION")
-                    if (lyr, hn, on, "FAIL") in reported_pairs or pkey in reported_pairs:
-                        continue
-                    reported_pairs.add(pkey)
-                    cautions += 1
-                    findings.append(
-                        _make_finding(
-                            "HV_CLEARANCE_TIGHT_MARGIN",
-                            "hv_clearance_mounting",
-                            "CAUTION",
-                            "pcb",
-                            f"Edge-to-edge clearance {d:.3f} mm between HV net '{hn}' and '{on}' on {lyr} meets {c_req:.3f} mm but lacks 25% margin ({tight_factor * c_req:.4f} mm) at {vmax:.1f} V.",
-                            f"Increase spacing to >= {tight_factor * c_req:.3f} mm for manufacturing/contamination margin.",
-                            "initial_estimate",
-                            "IPC-2221B Table 6-1 + 25% margin guard",
-                            net=hn,
-                            references=[on],
-                            location_mm=(mx, my),
-                            layer=lyr,
-                            measured=d,
-                            limit=tight_factor * c_req,
-                            unit="mm",
-                        )
+                )
+            elif vmax > 30.0 and d < alert_lim - 1e-9:
+                cautions += 1
+                findings.append(
+                    _make_finding(
+                        "HV_CLEARANCE_TIGHT_MARGIN",
+                        "hv_clearance_mounting",
+                        "CAUTION",
+                        "pcb",
+                        f"Edge-to-edge clearance {d:.3f} mm between HV net '{hn}' and '{on}' on {lyr} meets {c_req:.3f} mm but lacks 25% margin ({alert_lim:.4f} mm) at {vmax:.1f} V.",
+                        f"Increase spacing to >= {alert_lim:.3f} mm for manufacturing/contamination margin.",
+                        "initial_estimate",
+                        "IPC-2221B Table 6-1 + 25% margin guard",
+                        net=hn,
+                        references=[on],
+                        location_mm=(mx, my),
+                        layer=lyr,
+                        measured=d,
+                        limit=alert_lim,
+                        unit="mm",
                     )
+                )
 
     # MountingHole CFRP / HV checks (AABB-pruned exact minimum distance)
     all_hv_with_boxes: list[tuple[tuple[float, float, float, float], str, str, Any]] = [
@@ -2583,9 +2845,14 @@ def _audit_i2c_pullups(
             net_metrics[net] = {"pullups_ohm": [], "refs": [], "r_eq_ohm": None}
             continue
 
-        existing_csv = ",".join(f"{r:.6f}" for r in pullups_ohm)
-        calc = calc_i2c(vdd, c_bus, i2c_mode, vol_max=vol_max, iol_ma=iol_ma, existing_pullups_ohm=existing_csv)
-        r_eq = 1.0 / sum(1.0 / r for r in pullups_ohm)
+        if 0.0 in pullups_ohm:
+            r_eq = 0.0
+            in_window = False
+        else:
+            existing_csv = ",".join(f"{r:.6f}" for r in pullups_ohm)
+            calc = calc_i2c(vdd, c_bus, i2c_mode, vol_max=vol_max, iol_ma=iol_ma, existing_pullups_ohm=existing_csv)
+            r_eq = 1.0 / sum(1.0 / r for r in pullups_ohm)
+            in_window = bool(calc["existing_in_window"])
         bus_results.setdefault(bus_key, {})[line_kind] = r_eq
 
         net_metrics[net] = {
@@ -2594,7 +2861,7 @@ def _audit_i2c_pullups(
             "r_eq_ohm": _round_clean(r_eq, 2),
             "rp_min_ohm": _round_clean(rp_min_exact, 2),
             "rp_max_ohm": _round_clean(rp_max_exact, 2),
-            "in_window": bool(calc["existing_in_window"]),
+            "in_window": in_window,
             "autopilot_pullup_included": add_ap,
         }
         if r_eq < rp_min_exact - 1e-9:
@@ -2639,7 +2906,10 @@ def _audit_i2c_pullups(
     for bus_key, lines in sorted(bus_results.items()):
         if "SCL" in lines and "SDA" in lines:
             r_scl, r_sda = lines["SCL"], lines["SDA"]
-            diff_pct = abs(r_scl - r_sda) / max(r_scl, r_sda) * 100.0
+            denom = max(r_scl, r_sda)
+            if denom <= 0.0:
+                continue
+            diff_pct = abs(r_scl - r_sda) / denom * 100.0
             checks += 1
             if diff_pct > asym_pct:
                 cautions += 1
@@ -2669,6 +2939,7 @@ def _audit_i2c_pullups(
             "mode": i2c_mode,
             "vdd_v": vdd,
             "bus_cap_pf": c_bus,
+            "i2c_iol_ma": iol_ma,
             "rp_min_ohm": _round_clean(rp_min_exact, 2),
             "rp_max_ohm": _round_clean(rp_max_exact, 2),
             "autopilot_pullup_included": add_ap,
@@ -2681,6 +2952,7 @@ def _audit_i2c_pullups(
 
 def _audit_mcu_decoupling_an4488(
     sch: Schematic | None,
+    mcu_requested: str,
     mcu_effective: str,
     thresholds: dict[str, Any],
     findings: list[dict[str, Any]],
@@ -2689,17 +2961,32 @@ def _audit_mcu_decoupling_an4488(
     if sch is None:
         return {"status": "NOT_APPLICABLE", "checks_evaluated": 0, "fail_count": 0, "caution_count": 0, "metrics": {}}
 
+    logical_syms = _merge_multi_unit_symbols(sch.symbols)
+    # Tier 1: known MCU families (prevents sensors like ICM-42688-P with VDD pin from hijacking audit)
     mcu_syms = [
-        s for s in sch.symbols
+        s for s in logical_syms
         if not s.is_power and not s.is_dnp
-        and (
-            re.search(r"STM32|MIMXRT|IMXRT|MCU|RP2040|ESP32", f"{s.value} {s.lib_id}", re.IGNORECASE)
-            or any(p.name.upper() in ("VDD", "VDDA", "VCAP1", "VCAP_1") for p in s.pins)
-        )
+        and MCU_SYMBOL_RE.search(f"{s.value} {s.lib_id}")
     ]
+    # Tier 2 fallback: only if no known MCU symbol matched, excluding known non-MCU ICs
+    if not mcu_syms:
+        min_vdd_pins = 1 if mcu_requested != "auto" else 2
+        mcu_syms = [
+            s for s in logical_syms
+            if not s.is_power and not s.is_dnp
+            and not NON_MCU_IC_RE.search(f"{s.value} {s.lib_id}")
+            and (
+                any(
+                    p.name.upper().startswith("VDDA") or re.match(r"^VCAP_?\d*$", p.name.upper())
+                    for p in s.pins
+                )
+                or sum(1 for p in s.pins if re.match(r"^VDD(?:_\d+|\d*)$", p.name.upper())) >= min_vdd_pins
+            )
+        ]
     if not mcu_syms:
         return {"status": "NOT_APPLICABLE", "checks_evaluated": 0, "fail_count": 0, "caution_count": 0, "metrics": {}}
 
+    mcu_syms = sorted(mcu_syms, key=lambda s: (s.ref, s.lib_id, s.value))
     strict_ferrite = bool(thresholds["strict_vdda_ferrite"])
     vbat_max = float(thresholds["vbat_max_v"])
     fails = 0
@@ -2741,207 +3028,291 @@ def _audit_mcu_decoupling_an4488(
     def has_vcap(net_set: set[str]) -> list[str]:
         return [s.ref for on, cf, s in caps_to_gnd if on in net_set and 1.8e-6 <= cf <= 4.7e-6]
 
-    mcu = mcu_syms[0]
-    vdd_pins = [p for p in mcu.pins if re.match(r"^VDD(?:_\d+|\d*)$", p.name.upper()) or p.name.upper() == "VDD"]
-    vdda_pins = [p for p in mcu.pins if p.name.upper().startswith("VDDA")]
-    vref_pins = [p for p in mcu.pins if p.name.upper() in ("VREF+", "VREFP", "VREF_POS")]
-    vcap_pins = [p for p in mcu.pins if re.match(r"^VCAP_?\d*$", p.name.upper())]
-    pa0_pins = [p for p in mcu.pins if p.name.upper() in ("PA0", "PA0-WKUP", "PA0_WKUP")]
+    mcus_metrics: list[dict[str, Any]] = []
+    mcu_vdd_info: list[tuple[SchSymbol, set[str], int, bool]] = []
+    skipped_f4_refs: list[str] = []
 
-    vdd_nets = {p.net for p in vdd_pins if p.net}
-    vdda_nets = {p.net for p in vdda_pins if p.net}
-    vref_nets = {p.net for p in vref_pins if p.net}
+    for mcu in mcu_syms:
+        sym_mcu_eff = _detect_symbol_mcu_family(mcu) if mcu_requested == "auto" else mcu_requested
+        vdd_pins = [p for p in mcu.pins if re.match(r"^VDD(?:_\d+|\d*)$", p.name.upper()) or p.name.upper() == "VDD"]
+        vdda_pins = [p for p in mcu.pins if p.name.upper().startswith("VDDA")]
+        vref_pins = [p for p in mcu.pins if p.name.upper() in ("VREF+", "VREFP", "VREF_POS")]
+        vcap_pins = [p for p in mcu.pins if re.match(r"^VCAP_?\d*$", p.name.upper())]
+        pa0_pins = [p for p in mcu.pins if p.name.upper() in ("PA0", "PA0-WKUP", "PA0_WKUP")]
 
-    vdd_100nf = has_100nf(vdd_nets)
-    vdd_bulk = has_bulk(vdd_nets)
+        vdd_nets = {p.net for p in vdd_pins if p.net}
+        vdda_nets = {p.net for p in vdda_pins if p.net}
+        vref_nets = {p.net for p in vref_pins if p.net}
 
-    if vdd_pins:
-        checks += 1
-        if len(vdd_100nf) < len(vdd_pins):
-            fails += 1
-            findings.append(
-                _make_finding(
-                    "MCU_VDD_INSUFFICIENT_100NF_DECOUPLING",
-                    "mcu_decoupling_an4488",
-                    "FAIL",
-                    "sch",
-                    f"MCU '{mcu.ref}' has {len(vdd_pins)} VDD pin(s) but only {len(vdd_100nf)} decoupling cap(s) (~100 nF) on VDD->GND.",
-                    f"Place one 100 nF ceramic capacitor close to each VDD/VSS pin pair (need >= {len(vdd_pins)}).",
-                    "verified_reference",
-                    "STM32-AN4488 Rev 7",
-                    net=",".join(sorted(vdd_nets)),
-                    references=[mcu.ref, *vdd_100nf],
-                    location_mm=(mcu.x, mcu.y),
-                    measured=float(len(vdd_100nf)),
-                    limit=float(len(vdd_pins)),
-                    unit="count",
-                )
-            )
-        checks += 1
-        if not vdd_bulk:
-            cautions += 1
-            findings.append(
-                _make_finding(
-                    "MCU_VDD_NO_BULK_CAP",
-                    "mcu_decoupling_an4488",
-                    "CAUTION",
-                    "sch",
-                    f"MCU '{mcu.ref}' VDD rail lacks a bulk capacitor (>= 4.7 uF).",
-                    "Add a 4.7 uF - 10 uF bulk capacitor on VDD to absorb transient currents.",
-                    "initial_estimate",
-                    "STM32-AN4488 Rev 7 (bulk decoupling)",
-                    net=",".join(sorted(vdd_nets)),
-                    references=[mcu.ref],
-                    location_mm=(mcu.x, mcu.y),
-                    measured=0.0,
-                    limit=4.7,
-                    unit="uF",
-                )
-            )
+        vdd_100nf = has_100nf(vdd_nets)
+        vdd_bulk = has_bulk(vdd_nets)
+        vdd_failed = False
 
-    vdda_100nf: list[str] = []
-    vdda_1uf: list[str] = []
-    vdda_ferrite: list[str] = []
-    if vdda_nets:
-        vdda_100nf = has_100nf(vdda_nets)
-        vdda_1uf = has_1uf(vdda_nets)
-        checks += 1
-        if not vdda_100nf or not vdda_1uf:
-            fails += 1
-            missing = []
-            if not vdda_100nf:
-                missing.append("100 nF")
-            if not vdda_1uf:
-                missing.append("1 uF")
-            findings.append(
-                _make_finding(
-                    "MCU_VDDA_MISSING_DECOUPLING",
-                    "mcu_decoupling_an4488",
-                    "FAIL",
-                    "sch",
-                    f"MCU '{mcu.ref}' VDDA rail is missing required decoupling capacitor(s): {', '.join(missing)}.",
-                    "Add both 100 nF and 1 uF ceramic capacitors between VDDA and VSSA/GND.",
-                    "verified_reference",
-                    "STM32-AN4488 Rev 7",
-                    net=",".join(sorted(vdda_nets)),
-                    references=[mcu.ref, *vdda_100nf, *vdda_1uf],
-                    location_mm=(mcu.x, mcu.y),
-                )
-            )
-        elif strict_ferrite:
-            for sym in sch.symbols:
-                if not _is_ferrite_or_inductor(sym) or sym.is_dnp:
-                    continue
-                pair = _symbol_two_pin_nets(sym)
-                if pair is None:
-                    continue
-                if (pair[0] in vdda_nets and pair[1] in vdd_nets) or (pair[1] in vdda_nets and pair[0] in vdd_nets):
-                    vdda_ferrite.append(sym.ref)
+        if vdd_pins:
             checks += 1
-            if not vdda_ferrite:
+            if len(vdd_100nf) < len(vdd_pins):
+                fails += 1
+                vdd_failed = True
+                findings.append(
+                    _make_finding(
+                        "MCU_VDD_INSUFFICIENT_100NF_DECOUPLING",
+                        "mcu_decoupling_an4488",
+                        "FAIL",
+                        "sch",
+                        f"MCU '{mcu.ref}' has {len(vdd_pins)} VDD pin(s) but only {len(vdd_100nf)} decoupling cap(s) (~100 nF) on VDD->GND.",
+                        f"Place one 100 nF ceramic capacitor close to each VDD/VSS pin pair (need >= {len(vdd_pins)}).",
+                        "verified_reference",
+                        "STM32-AN4488 Rev 7",
+                        net=",".join(sorted(vdd_nets)),
+                        references=[mcu.ref, *vdd_100nf],
+                        location_mm=(mcu.x, mcu.y),
+                        measured=float(len(vdd_100nf)),
+                        limit=float(len(vdd_pins)),
+                        unit="count",
+                    )
+                )
+            checks += 1
+            if not vdd_bulk:
                 cautions += 1
                 findings.append(
                     _make_finding(
-                        "MCU_VDDA_NO_FERRITE_BEAD",
+                        "MCU_VDD_NO_BULK_CAP",
                         "mcu_decoupling_an4488",
                         "CAUTION",
                         "sch",
-                        f"MCU '{mcu.ref}' VDDA rail has 100 nF + 1 uF decoupling but no series ferrite bead/inductor from VDD.",
-                        "Insert a ferrite bead between VDD and VDDA (recommended noise filtering per AN4488 Rev 7).",
+                        f"MCU '{mcu.ref}' VDD rail lacks a bulk capacitor (>= 4.7 uF).",
+                        "Add a 4.7 uF - 10 uF bulk capacitor on VDD to absorb transient currents.",
                         "initial_estimate",
-                        "STM32-AN4488 Rev 7 (optional ferrite bead)",
+                        "STM32-AN4488 Rev 7 (bulk decoupling)",
+                        net=",".join(sorted(vdd_nets)),
+                        references=[mcu.ref],
+                        location_mm=(mcu.x, mcu.y),
+                        measured=0.0,
+                        limit=4.7,
+                        unit="uF",
+                    )
+                )
+
+        mcu_vdd_info.append((mcu, vdd_nets, len(vdd_pins), vdd_failed))
+
+        vdda_100nf: list[str] = []
+        vdda_1uf: list[str] = []
+        vdda_ferrite: list[str] = []
+        if vdda_nets:
+            vdda_100nf = has_100nf(vdda_nets)
+            vdda_1uf = has_1uf(vdda_nets)
+            checks += 1
+            if not vdda_100nf or not vdda_1uf:
+                fails += 1
+                missing = []
+                if not vdda_100nf:
+                    missing.append("100 nF")
+                if not vdda_1uf:
+                    missing.append("1 uF")
+                findings.append(
+                    _make_finding(
+                        "MCU_VDDA_MISSING_DECOUPLING",
+                        "mcu_decoupling_an4488",
+                        "FAIL",
+                        "sch",
+                        f"MCU '{mcu.ref}' VDDA rail is missing required decoupling capacitor(s): {', '.join(missing)}.",
+                        "Add both 100 nF and 1 uF ceramic capacitors between VDDA and VSSA/GND.",
+                        "verified_reference",
+                        "STM32-AN4488 Rev 7",
                         net=",".join(sorted(vdda_nets)),
+                        references=[mcu.ref, *vdda_100nf, *vdda_1uf],
+                        location_mm=(mcu.x, mcu.y),
+                    )
+                )
+            elif strict_ferrite:
+                for sym in sch.symbols:
+                    if not _is_ferrite_or_inductor(sym) or sym.is_dnp:
+                        continue
+                    pair = _symbol_two_pin_nets(sym)
+                    if pair is None:
+                        continue
+                    if (pair[0] in vdda_nets and pair[1] in vdd_nets) or (pair[1] in vdda_nets and pair[0] in vdd_nets):
+                        vdda_ferrite.append(sym.ref)
+                checks += 1
+                if not vdda_ferrite:
+                    cautions += 1
+                    findings.append(
+                        _make_finding(
+                            "MCU_VDDA_NO_FERRITE_BEAD",
+                            "mcu_decoupling_an4488",
+                            "CAUTION",
+                            "sch",
+                            f"MCU '{mcu.ref}' VDDA rail has 100 nF + 1 uF decoupling but no series ferrite bead/inductor from VDD.",
+                            "Insert a ferrite bead between VDD and VDDA (recommended noise filtering per AN4488 Rev 7).",
+                            "initial_estimate",
+                            "STM32-AN4488 Rev 7 (optional ferrite bead)",
+                            net=",".join(sorted(vdda_nets)),
+                            references=[mcu.ref],
+                            location_mm=(mcu.x, mcu.y),
+                        )
+                    )
+
+        distinct_vref = vref_nets - vdda_nets
+        if distinct_vref:
+            checks += 1
+            if not has_100nf(distinct_vref) or not has_1uf(distinct_vref):
+                cautions += 1
+                findings.append(
+                    _make_finding(
+                        "MCU_VREF_MISSING_DECOUPLING",
+                        "mcu_decoupling_an4488",
+                        "CAUTION",
+                        "sch",
+                        f"MCU '{mcu.ref}' VREF+ rail ({','.join(sorted(distinct_vref))}) is missing 100 nF + 1 uF decoupling.",
+                        "Decouple VREF+ with 100 nF + 1 uF capacitors to VSSA/GND.",
+                        "verified_reference",
+                        "STM32-AN4488 Rev 7",
+                        net=",".join(sorted(distinct_vref)),
                         references=[mcu.ref],
                         location_mm=(mcu.x, mcu.y),
                     )
                 )
 
-    distinct_vref = vref_nets - vdda_nets
-    if distinct_vref:
-        checks += 1
-        if not has_100nf(distinct_vref) or not has_1uf(distinct_vref):
-            cautions += 1
-            findings.append(
-                _make_finding(
-                    "MCU_VREF_MISSING_DECOUPLING",
-                    "mcu_decoupling_an4488",
-                    "CAUTION",
-                    "sch",
-                    f"MCU '{mcu.ref}' VREF+ rail ({','.join(sorted(distinct_vref))}) is missing 100 nF + 1 uF decoupling.",
-                    "Decouple VREF+ with 100 nF + 1 uF capacitors to VSSA/GND.",
-                    "verified_reference",
-                    "STM32-AN4488 Rev 7",
-                    net=",".join(sorted(distinct_vref)),
-                    references=[mcu.ref],
-                    location_mm=(mcu.x, mcu.y),
-                )
-            )
-
-    f4_rules_applied = mcu_effective == "stm32f4"
-    if f4_rules_applied:
-        for vp in vcap_pins:
-            checks += 1
-            vcaps = has_vcap({vp.net}) if vp.net else []
-            if not vcaps:
-                fails += 1
-                findings.append(
-                    _make_finding(
-                        "STM32F4_VCAP_MISSING_CAP",
-                        "mcu_decoupling_an4488",
-                        "FAIL",
-                        "sch",
-                        f"STM32F4 '{mcu.ref}' pin '{vp.name}' (net '{vp.net}') lacks required regulator cap (1.8-4.7 uF to GND).",
-                        "Add a low-ESR 2.2 uF (or 4.7 uF single-VCAP) ceramic capacitor to GND per AN4488.",
-                        "verified_reference",
-                        "STM32-AN4488 Rev 7 (STM32F4 only)",
-                        net=vp.net,
-                        references=[mcu.ref],
-                        location_mm=(vp.x, vp.y),
-                        measured=0.0,
-                        limit=2.2,
-                        unit="uF",
-                    )
-                )
-        for p0 in pa0_pins:
-            if p0.net and _is_supply_net(p0.net, vbat_max):
+        f4_applied = sym_mcu_eff == "stm32f4"
+        if f4_applied:
+            for vp in vcap_pins:
                 checks += 1
-                cautions += 1
-                findings.append(
-                    _make_finding(
-                        "STM32F4_PA0_DIRECT_SUPPLY_TIE",
-                        "mcu_decoupling_an4488",
-                        "CAUTION",
-                        "sch",
-                        f"STM32F4 '{mcu.ref}' pin '{p0.name}' is tied directly to supply rail '{p0.net}'.",
-                        "Avoid tying PA0 directly to a supply rail without current limiting per STM32-AN4488.",
-                        "verified_reference",
-                        "STM32-AN4488 Rev 7 (STM32F4 only)",
-                        net=p0.net,
-                        references=[mcu.ref],
-                        location_mm=(p0.x, p0.y),
+                vcaps = has_vcap({vp.net}) if vp.net else []
+                if not vcaps:
+                    fails += 1
+                    findings.append(
+                        _make_finding(
+                            "STM32F4_VCAP_MISSING_CAP",
+                            "mcu_decoupling_an4488",
+                            "FAIL",
+                            "sch",
+                            f"STM32F4 '{mcu.ref}' pin '{vp.name}' (net '{vp.net}') lacks required regulator cap (1.8-4.7 uF to GND).",
+                            "Add a low-ESR 2.2 uF (or 4.7 uF single-VCAP) ceramic capacitor to GND per AN4488.",
+                            "verified_reference",
+                            "STM32-AN4488 Rev 7 (STM32F4 only)",
+                            net=vp.net,
+                            references=[mcu.ref],
+                            location_mm=(vp.x, vp.y),
+                            measured=0.0,
+                            limit=2.2,
+                            unit="uF",
+                        )
                     )
-                )
-    else:
-        notes.append(
-            f"STM32F4-specific AN4488 pin rules (VCAP1/2, PA0) skipped because effective MCU family is '{mcu_effective}'."
-        )
+            for p0 in pa0_pins:
+                if p0.net and _is_supply_net(p0.net, vbat_max):
+                    checks += 1
+                    cautions += 1
+                    findings.append(
+                        _make_finding(
+                            "STM32F4_PA0_DIRECT_SUPPLY_TIE",
+                            "mcu_decoupling_an4488",
+                            "CAUTION",
+                            "sch",
+                            f"STM32F4 '{mcu.ref}' pin '{p0.name}' is tied directly to supply rail '{p0.net}'.",
+                            "Avoid tying PA0 directly to a supply rail without current limiting per STM32-AN4488.",
+                            "verified_reference",
+                            "STM32-AN4488 Rev 7 (STM32F4 only)",
+                            net=p0.net,
+                            references=[mcu.ref],
+                            location_mm=(p0.x, p0.y),
+                        )
+                    )
+        else:
+            skipped_f4_refs.append(f"{mcu.ref}:{sym_mcu_eff}")
 
-    return {
-        "status": _category_status(fails, cautions, True),
-        "checks_evaluated": checks,
-        "fail_count": fails,
-        "caution_count": cautions,
-        "metrics": {
+        mcus_metrics.append({
             "mcu_ref": mcu.ref,
             "mcu_value": mcu.value,
-            "mcu_effective": mcu_effective,
-            "f4_rules_applied": f4_rules_applied,
+            "mcu_effective": sym_mcu_eff,
+            "f4_rules_applied": f4_applied,
             "vdd_pin_count": len(vdd_pins),
             "vdd_100nf_caps": sorted(vdd_100nf),
             "vdd_bulk_caps": sorted(vdd_bulk),
             "vdda_100nf_caps": sorted(vdda_100nf),
             "vdda_1uf_caps": sorted(vdda_1uf),
             "vdda_ferrite_beads": sorted(vdda_ferrite),
+        })
+
+    # Shared-rail aggregate 100 nF decoupling budget check across multiple MCUs
+    if len(mcu_vdd_info) > 1:
+        dsu = _DSU()
+        for idx, (_, vnets, vp_cnt, _) in enumerate(mcu_vdd_info):
+            if vp_cnt <= 0 or not vnets:
+                continue
+            dsu.find(("mcu", idx))
+            for vn in sorted(vnets):
+                dsu.union(("mcu", idx), ("net", vn))
+        grouped: dict[Any, list[int]] = {}
+        for idx, (_, vnets, vp_cnt, _) in enumerate(mcu_vdd_info):
+            if vp_cnt <= 0 or not vnets:
+                continue
+            grouped.setdefault(dsu.find(("mcu", idx)), []).append(idx)
+        for root_key in sorted(grouped, key=lambda rk: grouped[rk][0]):
+            idxs = grouped[root_key]
+            if len(idxs) < 2:
+                continue
+            if any(mcu_vdd_info[i][3] for i in idxs):
+                continue
+            shared_nets: set[str] = set()
+            total_vdd_pins = 0
+            group_refs: list[str] = []
+            for i in idxs:
+                m_sym, vnets, vp_cnt, _ = mcu_vdd_info[i]
+                shared_nets |= vnets
+                total_vdd_pins += vp_cnt
+                group_refs.append(m_sym.ref)
+            group_caps = sorted(has_100nf(shared_nets))
+            checks += 1
+            if len(group_caps) < total_vdd_pins:
+                fails += 1
+                findings.append(
+                    _make_finding(
+                        "MCU_VDD_INSUFFICIENT_100NF_DECOUPLING",
+                        "mcu_decoupling_an4488",
+                        "FAIL",
+                        "sch",
+                        f"Shared VDD rail(s) ({','.join(sorted(shared_nets))}) across MCUs {sorted(group_refs)} have {total_vdd_pins} combined VDD pin(s) but only {len(group_caps)} decoupling cap(s) (~100 nF) on VDD->GND.",
+                        f"Place one 100 nF ceramic capacitor close to each VDD/VSS pin pair across all MCUs (need >= {total_vdd_pins}).",
+                        "verified_reference",
+                        "STM32-AN4488 Rev 7",
+                        net=",".join(sorted(shared_nets)),
+                        references=sorted([*group_refs, *group_caps]),
+                        location_mm=(mcu_vdd_info[idxs[0]][0].x, mcu_vdd_info[idxs[0]][0].y),
+                        measured=float(len(group_caps)),
+                        limit=float(total_vdd_pins),
+                        unit="count",
+                    )
+                )
+
+    any_f4_applied = any(m["f4_rules_applied"] for m in mcus_metrics)
+    if not any_f4_applied:
+        notes.append(
+            f"STM32F4-specific AN4488 pin rules (VCAP1/2, PA0) skipped because effective MCU family is '{mcu_effective}'."
+        )
+    elif skipped_f4_refs:
+        notes.append(
+            f"STM32F4-specific AN4488 pin rules (VCAP1/2, PA0) skipped for non-STM32F4 MCU(s): {', '.join(skipped_f4_refs)}."
+        )
+
+    primary = mcus_metrics[0]
+    return {
+        "status": _category_status(fails, cautions, True),
+        "checks_evaluated": checks,
+        "fail_count": fails,
+        "caution_count": cautions,
+        "metrics": {
+            "mcu_ref": primary["mcu_ref"],
+            "mcu_value": primary["mcu_value"],
+            "mcu_effective": primary["mcu_effective"],
+            "f4_rules_applied": any_f4_applied,
+            "mcu_count": len(mcus_metrics),
+            "vdd_pin_count": primary["vdd_pin_count"],
+            "vdd_100nf_caps": primary["vdd_100nf_caps"],
+            "vdd_bulk_caps": primary["vdd_bulk_caps"],
+            "vdda_100nf_caps": primary["vdda_100nf_caps"],
+            "vdda_1uf_caps": primary["vdda_1uf_caps"],
+            "vdda_ferrite_beads": primary["vdda_ferrite_beads"],
+            "mcus": mcus_metrics,
             "dnp_ignored_references": sorted(set(dnp_ignored)),
         },
     }
@@ -2951,14 +3322,17 @@ def _audit_rf_gnss_esd_impedance(
     sch: Schematic | None,
     pcb: PcbBoard | None,
     thresholds: dict[str, Any],
+    power_nets_cfg: dict[str, Any],
     findings: list[dict[str, Any]],
 ) -> dict[str, Any]:
     sch_rf_nets: set[str] = set()
+    logical_sch_syms: list[SchSymbol] = []
     if sch is not None:
-        for nname in sch.nets:
+        logical_sch_syms = _merge_multi_unit_symbols(sch.symbols)
+        for nname in sorted(sch.nets):
             if RF_NET_RE.search(nname):
                 sch_rf_nets.add(nname)
-        has_ublox = any(UBLOX_SYMBOL_RE.search(f"{s.value} {s.lib_id}") for s in sch.symbols if not s.is_dnp)
+        has_ublox = any(UBLOX_SYMBOL_RE.search(f"{s.value} {s.lib_id}") for s in logical_sch_syms if not s.is_dnp)
     else:
         has_ublox = False
 
@@ -2967,17 +3341,22 @@ def _audit_rf_gnss_esd_impedance(
     eth_pairs: dict[str, dict[str, str]] = {}
     if pcb is not None:
         all_pcb_nets = {s.net for s in pcb.segments if s.net} | set(pcb.nets.values())
-        for n in all_pcb_nets:
+        for n in sorted(all_pcb_nets):
+            if not n:
+                continue
             if RF_NET_RE.search(n):
                 pcb_rf_nets.add(n)
             mu = USB_PAIR_RE.match(n)
             if mu:
-                pol = "P" if mu.group(2).upper() in ("DP", "D+") else "N"
-                usb_pairs.setdefault(mu.group(1) + "USB", {})[pol] = n
+                tok = (mu.group(2) or mu.group(3)).upper()
+                pol = "P" if tok in ("DP", "D+", "P", "+") else "N"
+                usb_pairs.setdefault(mu.group(1), {})[pol] = n
             me = ETH_PAIR_RE.match(n)
             if me:
-                pol = "P" if me.group(2).upper() in ("P", "+") else "N"
-                eth_pairs.setdefault(me.group(1) + "ETH", {})[pol] = n
+                sub = me.group(2)
+                key = f"{me.group(1)}_{sub.upper()}" if sub else me.group(1)
+                pol = "P" if me.group(3).upper() in ("P", "+") else "N"
+                eth_pairs.setdefault(key, {})[pol] = n
 
     if not sch_rf_nets and not pcb_rf_nets and not usb_pairs and not eth_pairs and not has_ublox:
         return {"status": "NOT_APPLICABLE", "checks_evaluated": 0, "fail_count": 0, "caution_count": 0, "metrics": {}}
@@ -2998,7 +3377,7 @@ def _audit_rf_gnss_esd_impedance(
         for rnet in sorted(sch_rf_nets):
             low_cap_esd: list[str] = []
             high_cap_tvs: list[str] = []
-            for sym in sch.symbols:
+            for sym in logical_sch_syms:
                 if sym.is_dnp or sym.is_power:
                     continue
                 cnets = _symbol_connected_nets(sym)
@@ -3046,16 +3425,21 @@ def _audit_rf_gnss_esd_impedance(
     if pcb is not None:
         noisy_by_layer: dict[str, list[tuple[str, Any, tuple[float, float, float, float]]]] = {}
         for s in pcb.segments:
-            if _is_copper_layer(s.layer) and NOISY_NET_RE.match(s.net):
+            if _is_copper_layer(s.layer) and _is_noisy_net_name(s.net, power_nets_cfg):
                 noisy_by_layer.setdefault(s.layer, []).append(("seg", s, _feature_aabb("seg", s)))
+        for v in pcb.vias:
+            if not _is_noisy_net_name(v.net, power_nets_cfg):
+                continue
+            vbox = _feature_aabb("via", v)
+            for lyr in _expand_via_layers(v.layers, pcb.copper_layers):
+                noisy_by_layer.setdefault(lyr, []).append(("via", v, vbox))
         for fp in pcb.footprints:
             for p in fp.pads:
-                if not NOISY_NET_RE.match(p.net):
+                if not _is_noisy_net_name(p.net, power_nets_cfg):
                     continue
                 pbox = _feature_aabb("pad", p)
-                for lyr in p.layers:
-                    if _is_copper_layer(lyr):
-                        noisy_by_layer.setdefault(lyr, []).append(("pad", p, pbox))
+                for lyr in _pad_effective_copper_layers(p, pcb.copper_layers):
+                    noisy_by_layer.setdefault(lyr, []).append(("pad", p, pbox))
         noisy_grids: dict[str, _SpatialGrid] = {
             lyr: _SpatialGrid([item[2] for item in items], cell_size=max(5.0, rf_caution_mm))
             for lyr, items in noisy_by_layer.items()
@@ -3352,6 +3736,14 @@ def _audit_rf_gnss_esd_impedance(
     }
 
 
+def _is_mounting_or_shield_pin(pin: SchPinInstance) -> bool:
+    """Anchored match for mechanical/mounting/shield connector pins (never matches SDA/SCL/SWDIO/SHDN)."""
+    return bool(
+        MOUNT_PIN_NUM_RE.fullmatch(pin.number.strip())
+        or MOUNT_PIN_NAME_RE.fullmatch(pin.name.strip())
+    )
+
+
 def _audit_can_connectors_buses(
     sch: Schematic | None,
     pcb: PcbBoard | None,
@@ -3365,14 +3757,14 @@ def _audit_can_connectors_buses(
     can_skew_max = float(thresholds["can_skew_max_mm"])
 
     if sch is not None:
-        for nname in sch.nets:
+        for nname in sorted(sch.nets):
             if nname.startswith("__net_"):
                 continue
             mc = CAN_NET_RE.match(nname)
             if mc:
                 pol = "H" if mc.group(3).upper() in ("H", "HIGH", "P") else "L"
                 can_pairs_sch.setdefault(f"{mc.group(1)}CAN{mc.group(2)}", {})[pol] = nname
-        for sym in sch.symbols:
+        for sym in _merge_multi_unit_symbols(sch.symbols):
             if sym.is_dnp or sym.is_power:
                 continue
             blob = f"{sym.footprint} {sym.value} {sym.lib_id}"
@@ -3380,7 +3772,7 @@ def _audit_can_connectors_buses(
                 jst_gh_syms.append(sym)
 
     if pcb is not None:
-        for nname in {s.net for s in pcb.segments if s.net}:
+        for nname in sorted({s.net for s in pcb.segments if s.net}):
             mc = CAN_NET_RE.match(nname)
             if mc:
                 pol = "H" if mc.group(3).upper() in ("H", "HIGH", "P") else "L"
@@ -3501,13 +3893,14 @@ def _audit_can_connectors_buses(
                     )
                 )
 
-        # JST-GH Pixhawk connector polarity check (skip DEBUG/SWD)
+        # JST-GH Pixhawk connector polarity check (skip DEBUG/SWD and mechanical/shield pins)
         for sym in jst_gh_syms:
-            label_blob = f"{sym.value} {sym.props.get('Description', '')} {' '.join(p.net for p in sym.pins)}".upper()
+            signal_pins = [p for p in sym.pins if not _is_mounting_or_shield_pin(p)]
+            label_blob = f"{sym.value} {sym.props.get('Description', '')} {' '.join(p.net for p in signal_pins)}".upper()
             if "DEBUG" in label_blob or "SWD" in label_blob:
                 continue
-            pin_map = {p.number: p.net for p in sym.pins}
-            num_pins = len(sym.pins)
+            pin_map = {p.number: p.net for p in signal_pins}
+            num_pins = len(signal_pins)
             if num_pins not in (4, 6, 10):
                 continue
             p1_net = pin_map.get("1", "")
@@ -3599,14 +3992,49 @@ def _load_config(config_path: str | None) -> dict[str, Any]:
         bad_th = sorted(set(th.keys()) - set(THRESHOLD_SPECS.keys()))
         if bad_th:
             raise AuditError(f"Unknown threshold key(s) in config: {', '.join(bad_th)}")
+        strictly_positive_keys = (
+            "vbat_current_a",
+            "temp_rise_c",
+            "via_amp_a",
+            "i2c_vdd_v",
+            "i2c_bus_cap_pf",
+            "i2c_iol_ma",
+            "autopilot_i2c_pullup_ohm",
+            "impedance_tol_pct",
+        )
+        parsed_th: dict[str, Any] = {}
         for k, v in th.items():
             if k == "strict_vdda_ferrite":
                 if not isinstance(v, bool):
                     raise AuditError(f"Threshold '{k}' must be a boolean")
+                parsed_th[k] = v
             else:
                 num = _parse_finite_float(v, f"thresholds.{k}")
-                if num < 0.0 or (k in ("vbat_current_a", "temp_rise_c", "via_amp_a", "i2c_vdd_v", "i2c_bus_cap_pf", "i2c_iol_ma", "autopilot_i2c_pullup_ohm") and num == 0.0):
+                if num < 0.0 or (k in strictly_positive_keys and num == 0.0):
                     raise AuditError(f"Threshold '{k}' out of valid range: {num}")
+                if k == "hv_tight_margin_factor" and num <= 1.0:
+                    raise AuditError(f"Threshold 'hv_tight_margin_factor' must be > 1.0 (got {num})")
+                if k == "i2c_asymmetry_pct" and num > 100.0:
+                    raise AuditError(f"Threshold 'i2c_asymmetry_pct' must be in [0, 100] (got {num})")
+                parsed_th[k] = num
+        eff_carbon_fail = float(parsed_th.get("carbon_mounting_fail_mm", THRESHOLD_SPECS["carbon_mounting_fail_mm"]["default"]))
+        eff_carbon_caut = float(parsed_th.get("carbon_mounting_caution_mm", THRESHOLD_SPECS["carbon_mounting_caution_mm"]["default"]))
+        if eff_carbon_caut < eff_carbon_fail:
+            raise AuditError(
+                f"Config carbon_mounting_caution_mm ({eff_carbon_caut}) must be >= carbon_mounting_fail_mm ({eff_carbon_fail})"
+            )
+        eff_rf_fail = float(parsed_th.get("rf_switching_fail_mm", THRESHOLD_SPECS["rf_switching_fail_mm"]["default"]))
+        eff_rf_caut = float(parsed_th.get("rf_switching_caution_mm", THRESHOLD_SPECS["rf_switching_caution_mm"]["default"]))
+        if eff_rf_caut < eff_rf_fail:
+            raise AuditError(
+                f"Config rf_switching_caution_mm ({eff_rf_caut}) must be >= rf_switching_fail_mm ({eff_rf_fail})"
+            )
+        eff_i2c_vdd = float(parsed_th.get("i2c_vdd_v", THRESHOLD_SPECS["i2c_vdd_v"]["default"]))
+        eff_i2c_vol = float(parsed_th.get("i2c_vol_max_v", THRESHOLD_SPECS["i2c_vol_max_v"]["default"]))
+        if eff_i2c_vdd <= eff_i2c_vol:
+            raise AuditError(
+                f"Config i2c_vdd_v ({eff_i2c_vdd}) must be > i2c_vol_max_v ({eff_i2c_vol})"
+            )
     if "power_nets" in data:
         pn = data["power_nets"]
         if not isinstance(pn, dict):
@@ -3637,9 +4065,12 @@ def _load_config(config_path: str | None) -> dict[str, Any]:
 
 def _build_thresholds(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any]]:
     effective: dict[str, Any] = {k: spec["default"] for k, spec in THRESHOLD_SPECS.items()}
+    mode_default_iol = I2C_MODE_SPECS[args.i2c_mode][1]
     cfg_th = cfg.get("thresholds", {}) if isinstance(cfg.get("thresholds"), dict) else {}
     for k, v in cfg_th.items():
         effective[k] = v if isinstance(v, bool) else _parse_finite_float(v, k)
+    if args.i2c_iol_ma is None and "i2c_iol_ma" not in cfg_th:
+        effective["i2c_iol_ma"] = mode_default_iol
 
     cli_map = {
         "vbat_current_a": args.vbat_current_a,
@@ -3657,13 +4088,21 @@ def _build_thresholds(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[di
         if val is not None:
             effective[k] = val
 
+    if float(effective["i2c_vdd_v"]) <= float(effective["i2c_vol_max_v"]):
+        raise AuditError(
+            f"i2c_vdd_v ({effective['i2c_vdd_v']}) must be > i2c_vol_max_v ({effective['i2c_vol_max_v']})"
+        )
+    if args.carbon_clearance_mm is not None and float(effective["carbon_mounting_caution_mm"]) < float(effective["carbon_mounting_fail_mm"]):
+        effective["carbon_mounting_caution_mm"] = float(effective["carbon_mounting_fail_mm"])
+
     used: dict[str, Any] = {}
     for k, spec in THRESHOLD_SPECS.items():
         val = effective[k]
+        dflt = mode_default_iol if k == "i2c_iol_ma" else spec["default"]
         used[k] = {
             "value": val,
-            "default": spec["default"],
-            "overridden": val != spec["default"],
+            "default": dflt,
+            "overridden": val != dflt,
             "unit": spec["unit"],
             "formula": spec["formula"],
             "provenance": spec["provenance"],
@@ -3766,8 +4205,8 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
             pcb, copper_oz, coated, carbon_frame, thresholds, power_nets_cfg, findings
         ),
         "i2c_pullups": _audit_i2c_pullups(sch, bus_std, include_ap, args.i2c_mode, thresholds, findings),
-        "mcu_decoupling_an4488": _audit_mcu_decoupling_an4488(sch, mcu_eff, thresholds, findings, notes),
-        "rf_gnss_esd_impedance": _audit_rf_gnss_esd_impedance(sch, pcb, thresholds, findings),
+        "mcu_decoupling_an4488": _audit_mcu_decoupling_an4488(sch, mcu_req, mcu_eff, thresholds, findings, notes),
+        "rf_gnss_esd_impedance": _audit_rf_gnss_esd_impedance(sch, pcb, thresholds, power_nets_cfg, findings),
         "can_connectors_buses": _audit_can_connectors_buses(sch, pcb, thresholds, findings),
     }
 
