@@ -60,121 +60,81 @@ TIME_COL_ALIASES = frozenset({
     "time",
 })
 
-# Normalized column name -> (subsystem, canonical_field)
-ALIAS_TO_FIELD: dict[str, tuple[str, str]] = {
+# Ordered aliases per (subsystem, canonical_field); index 0 = highest priority
+FIELD_ALIAS_GROUPS: dict[tuple[str, str], tuple[str, ...]] = {
     # IMU
-    "gyro_x": ("imu", "gyro_x"),
-    "gyro_y": ("imu", "gyro_y"),
-    "gyro_z": ("imu", "gyro_z"),
-    "gyr_x": ("imu", "gyro_x"),
-    "gyr_y": ("imu", "gyro_y"),
-    "gyr_z": ("imu", "gyro_z"),
-    "gyrx": ("imu", "gyro_x"),
-    "gyry": ("imu", "gyro_y"),
-    "gyrz": ("imu", "gyro_z"),
-    "imu.gyrx": ("imu", "gyro_x"),
-    "imu.gyry": ("imu", "gyro_y"),
-    "imu.gyrz": ("imu", "gyro_z"),
-    "acc_x": ("imu", "acc_x"),
-    "acc_y": ("imu", "acc_y"),
-    "acc_z": ("imu", "acc_z"),
-    "accx": ("imu", "acc_x"),
-    "accy": ("imu", "acc_y"),
-    "accz": ("imu", "acc_z"),
-    "imu.accx": ("imu", "acc_x"),
-    "imu.accy": ("imu", "acc_y"),
-    "imu.accz": ("imu", "acc_z"),
-    "rpm": ("imu", "rpm"),
-    "motor_rpm": ("imu", "rpm"),
-    "esc_rpm": ("imu", "rpm"),
-    "esc.rpm": ("imu", "rpm"),
-    "throttle": ("imu", "throttle"),
-    "thr_out": ("imu", "throttle"),
-    "ctun.tho": ("imu", "throttle"),
+    ("imu", "gyro_x"): ("gyro_x", "gyr_x", "gyrx", "imu.gyrx", "gyro_rad[0]"),
+    ("imu", "gyro_y"): ("gyro_y", "gyr_y", "gyry", "imu.gyry", "gyro_rad[1]"),
+    ("imu", "gyro_z"): ("gyro_z", "gyr_z", "gyrz", "imu.gyrz", "gyro_rad[2]"),
+    ("imu", "acc_x"): ("acc_x", "accx", "imu.accx", "accelerometer_m_s2[0]"),
+    ("imu", "acc_y"): ("acc_y", "accy", "imu.accy", "accelerometer_m_s2[1]"),
+    ("imu", "acc_z"): ("acc_z", "accz", "imu.accz", "accelerometer_m_s2[2]"),
+    ("imu", "rpm"): ("rpm", "motor_rpm", "esc_rpm", "esc.rpm", "indicated_frequency_rpm"),
+    ("imu", "throttle"): ("throttle", "thr_out", "ctun.tho"),
     # Vibration
-    "vibe_x": ("vibe", "vibe_x"),
-    "vibe_y": ("vibe", "vibe_y"),
-    "vibe_z": ("vibe", "vibe_z"),
-    "vibex": ("vibe", "vibe_x"),
-    "vibey": ("vibe", "vibe_y"),
-    "vibez": ("vibe", "vibe_z"),
-    "vibe.vibex": ("vibe", "vibe_x"),
-    "vibe.vibey": ("vibe", "vibe_y"),
-    "vibe.vibez": ("vibe", "vibe_z"),
-    "clip_0": ("vibe", "clip_0"),
-    "clip_1": ("vibe", "clip_1"),
-    "clip_2": ("vibe", "clip_2"),
-    "clip0": ("vibe", "clip_0"),
-    "clip1": ("vibe", "clip_1"),
-    "clip2": ("vibe", "clip_2"),
-    "vibe.clip0": ("vibe", "clip_0"),
-    "vibe.clip1": ("vibe", "clip_1"),
-    "vibe.clip2": ("vibe", "clip_2"),
-    "accel_clipping_0": ("vibe", "clip_0"),
-    "accel_clipping_1": ("vibe", "clip_1"),
-    "accel_clipping_2": ("vibe", "clip_2"),
-    "clip_count": ("vibe", "clip_0"),
-    # Battery
-    "volt": ("battery", "volt"),
-    "voltage_v": ("battery", "volt"),
-    "batt_volt": ("battery", "volt"),
-    "bat.volt": ("battery", "volt"),
-    "voltage_filtered_v": ("battery", "volt"),
-    "curr": ("battery", "curr"),
-    "current_a": ("battery", "curr"),
-    "batt_curr": ("battery", "curr"),
-    "bat.curr": ("battery", "curr"),
-    "current_filtered_a": ("battery", "curr"),
-    "volt_r": ("battery", "volt_r"),
-    "voltr": ("battery", "volt_r"),
-    "bat.voltr": ("battery", "volt_r"),
+    ("vibe", "vibe_x"): ("vibe_x", "vibex", "vibe.vibex", "accel_vibration_metrics[0]", "accel_vibration_metric"),
+    ("vibe", "vibe_y"): ("vibe_y", "vibey", "vibe.vibey", "accel_vibration_metrics[1]"),
+    ("vibe", "vibe_z"): ("vibe_z", "vibez", "vibe.vibez", "accel_vibration_metrics[2]"),
+    ("vibe", "clip_0"): ("clip_0", "clip0", "vibe.clip0", "accel_clipping[0]", "accel_clipping_0", "clip_count"),
+    ("vibe", "clip_1"): ("clip_1", "clip1", "vibe.clip1", "accel_clipping[1]", "accel_clipping_1"),
+    ("vibe", "clip_2"): ("clip_2", "clip2", "vibe.clip2", "accel_clipping[2]", "accel_clipping_2"),
+    # Battery (prefer raw voltage_v/current_a over filtered duplicates)
+    ("battery", "volt"): ("volt", "voltage_v", "batt_volt", "bat.volt", "voltage_filtered_v"),
+    ("battery", "curr"): ("curr", "current_a", "batt_curr", "bat.curr", "current_filtered_a"),
+    ("battery", "volt_r"): ("volt_r", "voltr", "bat.voltr"),
     # EKF
-    "sv": ("ekf", "vel_ratio"),
-    "xkf4.sv": ("ekf", "vel_ratio"),
-    "ekf_vel_ratio": ("ekf", "vel_ratio"),
-    "vel_test_ratio": ("ekf", "vel_ratio"),
-    "sp": ("ekf", "pos_ratio"),
-    "xkf4.sp": ("ekf", "pos_ratio"),
-    "ekf_pos_ratio": ("ekf", "pos_ratio"),
-    "pos_test_ratio": ("ekf", "pos_ratio"),
-    "sh": ("ekf", "hgt_ratio"),
-    "xkf4.sh": ("ekf", "hgt_ratio"),
-    "ekf_hgt_ratio": ("ekf", "hgt_ratio"),
-    "hgt_test_ratio": ("ekf", "hgt_ratio"),
-    "sm": ("ekf", "mag_ratio"),
-    "xkf4.sm": ("ekf", "mag_ratio"),
-    "ekf_mag_ratio": ("ekf", "mag_ratio"),
-    "mag_test_ratio": ("ekf", "mag_ratio"),
-    "ekf_flags": ("ekf", "fault_flags"),
-    "xkf4.fs": ("ekf", "fault_flags"),
-    "fs": ("ekf", "fault_flags"),
-    # GNSS
-    "hdop": ("gnss", "hdop"),
-    "gps.hdop": ("gnss", "hdop"),
-    "eph": ("gnss", "hdop"),
-    "nsats": ("gnss", "nsats"),
-    "gps.nsats": ("gnss", "nsats"),
-    "satellites_used": ("gnss", "nsats"),
-    "fix_type": ("gnss", "fix_type"),
-    "gps.status": ("gnss", "fix_type"),
+    ("ekf", "vel_ratio"): ("sv", "xkf4.sv", "ekf_vel_ratio", "vel_test_ratio"),
+    ("ekf", "pos_ratio"): ("sp", "xkf4.sp", "ekf_pos_ratio", "pos_test_ratio"),
+    ("ekf", "hgt_ratio"): ("sh", "xkf4.sh", "ekf_hgt_ratio", "hgt_test_ratio"),
+    ("ekf", "mag_ratio"): ("sm", "xkf4.sm", "ekf_mag_ratio", "mag_test_ratio"),
+    ("ekf", "fault_flags"): ("ekf_flags", "xkf4.fs", "fs", "filter_fault_flags", "innovation_check_flags"),
+    # GNSS (prefer dimensionless hdop over eph in meters)
+    ("gnss", "hdop"): ("hdop", "gps.hdop", "eph"),
+    ("gnss", "nsats"): ("nsats", "gps.nsats", "satellites_used"),
+    ("gnss", "fix_type"): ("fix_type", "gps.status"),
     # RC
-    "rc_rssi": ("rc", "rc_rssi"),
-    "rssi": ("rc", "rc_rssi"),
-    "rcin.rssi": ("rc", "rc_rssi"),
-    "lq": ("rc", "rc_rssi"),
-    "link_quality": ("rc", "rc_rssi"),
-    "rc_failsafe": ("rc", "rc_failsafe"),
-    "rc_lost": ("rc", "rc_failsafe"),
-    "failsafe": ("rc", "rc_failsafe"),
-    "rc_signal_lost": ("rc", "rc_failsafe"),
+    ("rc", "rc_rssi"): ("rc_rssi", "rssi", "rcin.rssi", "lq", "link_quality"),
+    ("rc", "rc_failsafe"): ("rc_failsafe", "rc_lost", "failsafe", "rc_signal_lost"),
 }
 
 for _m in range(1, 9):
-    ALIAS_TO_FIELD[f"mot_{_m}"] = ("motors", f"mot_{_m}")
-    ALIAS_TO_FIELD[f"motor_{_m}"] = ("motors", f"mot_{_m}")
-    ALIAS_TO_FIELD[f"c{_m}"] = ("motors", f"mot_{_m}")
-    ALIAS_TO_FIELD[f"rcou.c{_m}"] = ("motors", f"mot_{_m}")
-    ALIAS_TO_FIELD[f"output[{_m - 1}]"] = ("motors", f"mot_{_m}")
+    FIELD_ALIAS_GROUPS[("motors", f"mot_{_m}")] = (
+        f"mot_{_m}",
+        f"motor_{_m}",
+        f"c{_m}",
+        f"rcou.c{_m}",
+        f"output[{_m - 1}]",
+        f"control[{_m - 1}]",
+    )
+
+ALIAS_TO_FIELD: dict[str, tuple[str, str]] = {}
+ALIAS_PRIORITY: dict[tuple[str, str, str], int] = {}
+for _target, _aliases in FIELD_ALIAS_GROUPS.items():
+    for _prio, _alias in enumerate(_aliases):
+        ALIAS_TO_FIELD[_alias] = _target
+        ALIAS_PRIORITY[(_target[0], _target[1], _alias)] = _prio
+
+PX4_MOTOR_ARRAY_ALIASES = frozenset(
+    {f"output[{_m}]" for _m in range(8)} | {f"control[{_m}]" for _m in range(8)}
+)
+
+# Multi-component EKF innovation columns exported by PX4 ulog2csv (used via max(abs(...)))
+EKF_COMPONENT_ALIASES: dict[str, str] = {
+    "gps_hvel": "vel_ratio",
+    "gps_hvel[0]": "vel_ratio",
+    "gps_hvel[1]": "vel_ratio",
+    "gps_vvel": "vel_ratio",
+    "gps_hpos": "pos_ratio",
+    "gps_hpos[0]": "pos_ratio",
+    "gps_hpos[1]": "pos_ratio",
+    "baro_vpos": "hgt_ratio",
+    "gps_vpos": "hgt_ratio",
+    "ev_vpos": "hgt_ratio",
+    "mag_field": "mag_ratio",
+    "mag_field[0]": "mag_ratio",
+    "mag_field[1]": "mag_ratio",
+    "mag_field[2]": "mag_ratio",
+}
 
 GYRO_XYZ_FALLBACK = {
     "x": ("imu", "gyro_x"),
@@ -186,9 +146,9 @@ TOPIC_DIR_PATTERNS: list[tuple[str, tuple[str, ...]]] = [
     ("imu", ("imu.csv", "*sensor_gyro*.csv", "*sensor_combined*.csv")),
     ("vibe", ("vibe.csv", "*vehicle_imu_status*.csv")),
     ("battery", ("bat.csv", "battery.csv", "*battery_status*.csv")),
-    ("ekf", ("ekf.csv", "xkf4.csv", "*estimator_innovations*.csv")),
-    ("motors", ("mot.csv", "motors.csv", "rcou.csv", "*actuator_outputs*.csv")),
-    ("gnss", ("gnss.csv", "gps.csv", "*vehicle_gps_position*.csv")),
+    ("ekf", ("ekf.csv", "xkf4.csv", "*estimator_status*.csv", "*estimator_innovation_test_ratios*.csv", "*estimator_innovations*.csv")),
+    ("motors", ("mot.csv", "motors.csv", "rcou.csv", "*actuator_outputs*.csv", "*actuator_motors*.csv")),
+    ("gnss", ("gnss.csv", "gps.csv", "*vehicle_gps_position*.csv", "*sensor_gps*.csv")),
     ("rc", ("rc.csv", "rcin.csv", "*input_rc*.csv")),
 ]
 
@@ -718,6 +678,22 @@ def _parse_finite_float(raw: str, label: str) -> float:
     return val
 
 
+def _parse_float_allow_nan(raw: str, label: str) -> float:
+    s = raw.strip()
+    try:
+        val = float(s)
+    except ValueError as exc:
+        hint = (
+            " (hint: decimal comma detected; use '.' as decimal separator)"
+            if re.fullmatch(r"[+-]?\d+,\d+", s)
+            else ""
+        )
+        raise LogError(f"Invalid numeric value {raw!r} at {label}.{hint}") from exc
+    if math.isinf(val):
+        raise LogError(f"Non-finite numeric value {raw!r} at {label}.")
+    return 0.0 if val == 0.0 else val
+
+
 def _is_power_of_two(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
 
@@ -757,6 +733,68 @@ def _resolve_time_unit(col_name_norm: str, requested_unit: str) -> tuple[str, fl
     if col_name_norm.endswith("_s"):
         return "s", 1.0
     return "s", 1.0
+
+
+def _interp_clamped_csv(t_src: list[float], y_src: list[float], t_dst: list[float]) -> list[float]:
+    if not t_src or len(t_src) != len(y_src):
+        raise LogError("Internal error: empty or mismatched CSV interpolation source.")
+    t_first, t_last = t_src[0], t_src[-1]
+    y_first, y_last = y_src[0], y_src[-1]
+    n_src = len(t_src)
+    out: list[float] = []
+    for tq in t_dst:
+        if tq <= t_first:
+            out.append(y_first)
+        elif tq >= t_last:
+            out.append(y_last)
+        else:
+            idx = bisect.bisect_left(t_src, tq)
+            if idx == 0:
+                out.append(y_first)
+            elif idx >= n_src:
+                out.append(y_last)
+            else:
+                t_l, t_r = t_src[idx - 1], t_src[idx]
+                if t_r == t_l:
+                    out.append(y_src[idx])
+                else:
+                    frac = (tq - t_l) / (t_r - t_l)
+                    out.append(y_src[idx - 1] + frac * (y_src[idx] - y_src[idx - 1]))
+    return out
+
+
+def _step_hold_csv(t_src: list[float], y_src: list[float], t_dst: list[float]) -> list[float]:
+    if not t_src or len(t_src) != len(y_src):
+        raise LogError("Internal error: empty or mismatched CSV step-hold source.")
+    out: list[float] = []
+    n_src = len(t_src)
+    for tq in t_dst:
+        idx = bisect.bisect_right(t_src, tq) - 1
+        if idx < 0:
+            out.append(y_src[0])
+        elif idx >= n_src:
+            out.append(y_src[-1])
+        else:
+            out.append(y_src[idx])
+    return out
+
+
+def _place_events_csv(
+    t_src: list[float],
+    y_src: list[float],
+    t_dst: list[float],
+    default_val: float,
+) -> list[float]:
+    ev_map: dict[float, float] = {}
+    for t, y in zip(t_src, y_src):
+        if t in ev_map:
+            if default_val == 3.0:
+                ev_map[t] = min(ev_map[t], y)
+            else:
+                ev_map[t] = y if y != 0.0 else ev_map[t]
+        else:
+            ev_map[t] = y
+    return [ev_map.get(t, default_val) for t in t_dst]
 
 
 def _read_csv_stream(
@@ -800,26 +838,70 @@ def _read_csv_stream(
     time_idx = time_indices[0]
     unit_used, time_scale = _resolve_time_unit(norm_headers[time_idx], time_unit)
 
-    col_map: dict[int, tuple[str, str]] = {}
+    # Deterministic alias deduplication by priority (index 0 wins)
+    best_scalar: dict[tuple[str, str], tuple[int, int, str]] = {}
+    failsafe_cidxs: list[int] = []
+    ekf_comp_candidates: dict[str, list[int]] = {}
     for idx, nh in enumerate(norm_headers):
         if idx == time_idx:
             continue
+        target: tuple[str, str] | None = None
+        prio = 100
         if nh in ALIAS_TO_FIELD:
-            col_map[idx] = ALIAS_TO_FIELD[nh]
+            target = ALIAS_TO_FIELD[nh]
+            prio = ALIAS_PRIORITY[(target[0], target[1], nh)]
         elif allow_xyz_gyro and nh in GYRO_XYZ_FALLBACK:
-            col_map[idx] = GYRO_XYZ_FALLBACK[nh]
+            target = GYRO_XYZ_FALLBACK[nh]
+            prio = 99
+        if target is not None:
+            if target == ("rc", "rc_failsafe"):
+                failsafe_cidxs.append(idx)
+            else:
+                prev = best_scalar.get(target)
+                if prev is None or (prio, idx) < (prev[0], prev[1]):
+                    best_scalar[target] = (prio, idx, nh)
+        elif nh in EKF_COMPONENT_ALIASES:
+            ekf_comp_candidates.setdefault(EKF_COMPONENT_ALIASES[nh], []).append(idx)
 
-    if not col_map:
+    # Only use EKF component reducers when direct scalar ratio column is absent
+    ekf_comp_cidxs: dict[str, list[int]] = {
+        field: cidxs
+        for field, cidxs in ekf_comp_candidates.items()
+        if ("ekf", field) not in best_scalar
+    }
+
+    if not best_scalar and not failsafe_cidxs and not ekf_comp_cidxs:
         raise LogError(f"CSV '{source_label}' contains no recognized flight-log data columns.")
 
-    # Accumulate per subsystem (allows sparse multi-message unified CSV)
-    sub_times: dict[str, list[float]] = {}
-    sub_cols: dict[str, dict[str, list[float]]] = {}
-    sub_col_indices: dict[str, list[tuple[int, str]]] = {}
-    for idx, (sub, field) in col_map.items():
-        sub_col_indices.setdefault(sub, []).append((idx, field))
-        sub_times.setdefault(sub, [])
-        sub_cols.setdefault(sub, {})[field] = []
+    # Separate PX4 motor array columns (control[k] / output[k]) from standard scalar motor columns
+    scalar_items: dict[str, list[tuple[int, str]]] = {}
+    px4_motor_items: list[tuple[int, str]] = []
+    for (sub, field), (_, idx, nh) in sorted(best_scalar.items(), key=lambda kv: kv[1][1]):
+        if sub == "motors" and nh in PX4_MOTOR_ARRAY_ALIASES:
+            px4_motor_items.append((idx, field))
+        else:
+            scalar_items.setdefault(sub, []).append((idx, field))
+
+    # Coupled atomic vector groups present in header (partial empty row inside a group fails closed)
+    atomic_groups: list[tuple[str, list[tuple[int, str]]]] = []
+    for g_sub, g_fields in (
+        ("imu", ("gyro_x", "gyro_y", "gyro_z")),
+        ("imu", ("acc_x", "acc_y", "acc_z")),
+        ("vibe", ("vibe_x", "vibe_y", "vibe_z")),
+        ("motors", tuple(f"mot_{m}" for m in range(1, 9))),
+    ):
+        present = [(cidx, fld) for cidx, fld in scalar_items.get(g_sub, []) if fld in g_fields]
+        if len(present) > 1:
+            atomic_groups.append((g_sub, present))
+
+    # Per-field accumulation (supports sparse multi-rate unified CSV)
+    field_times: dict[str, dict[str, list[float]]] = {}
+    field_vals: dict[str, dict[str, list[float]]] = {}
+    px4_motor_rows: list[tuple[float, dict[str, float]]] = []
+
+    def _record_pt(sub: str, fld: str, t_val: float, val: float) -> None:
+        field_times.setdefault(sub, {}).setdefault(fld, []).append(t_val)
+        field_vals.setdefault(sub, {}).setdefault(fld, []).append(val)
 
     gyro_scale = math.pi / 180.0 if gyro_unit == "deg_s" else 1.0
     prev_t: float | None = None
@@ -858,23 +940,64 @@ def _read_csv_stream(
                 first_t = t_val
             last_t = t_val
 
-            for sub, items in sub_col_indices.items():
-                non_empty = [row[cidx].strip() != "" for cidx, _ in items]
-                if not any(non_empty):
-                    # Sparse row: this subsystem absent on this line
-                    continue
-                if not all(non_empty):
-                    missing_fields = [fld for (cidx, fld), present in zip(items, non_empty) if not present]
+            for g_sub, g_items in atomic_groups:
+                non_empty = [row[cidx].strip() != "" for cidx, _ in g_items]
+                if any(non_empty) and not all(non_empty):
+                    missing_fields = [fld for (_, fld), present in zip(g_items, non_empty) if not present]
                     raise LogError(
-                        f"Partial empty row for subsystem '{sub}' in '{source_label}' "
+                        f"Partial empty row for subsystem '{g_sub}' in '{source_label}' "
                         f"line {line_no}: missing {', '.join(missing_fields)}."
                     )
-                sub_times[sub].append(t_val)
+
+            for sub, items in scalar_items.items():
                 for cidx, fld in items:
-                    val = _parse_finite_float(row[cidx], f"'{source_label}' line {line_no} col '{norm_headers[cidx]}'")
+                    cell = row[cidx].strip()
+                    if not cell:
+                        continue
+                    val = _parse_finite_float(cell, f"'{source_label}' line {line_no} col '{norm_headers[cidx]}'")
                     if sub == "imu" and fld.startswith("gyro_"):
                         val *= gyro_scale
-                    sub_cols[sub][fld].append(val)
+                    _record_pt(sub, fld, t_val, val)
+
+            if failsafe_cidxs:
+                fs_non_empty = [cidx for cidx in failsafe_cidxs if row[cidx].strip() != ""]
+                if fs_non_empty:
+                    fs_flag = 0.0
+                    for cidx in fs_non_empty:
+                        fv = _parse_finite_float(row[cidx], f"'{source_label}' line {line_no} col '{norm_headers[cidx]}'")
+                        if fv != 0.0:
+                            fs_flag = 1.0
+                    _record_pt("rc", "rc_failsafe", t_val, fs_flag)
+
+            if ekf_comp_cidxs:
+                for field, cidxs in ekf_comp_cidxs.items():
+                    finite_abs: list[float] = []
+                    for cidx in cidxs:
+                        cell = row[cidx].strip()
+                        if not cell:
+                            continue
+                        ev = _parse_float_allow_nan(cell, f"'{source_label}' line {line_no} col '{norm_headers[cidx]}'")
+                        if not math.isnan(ev):
+                            finite_abs.append(abs(ev))
+                    if finite_abs:
+                        _record_pt("ekf", field, t_val, max(finite_abs))
+
+            if px4_motor_items:
+                m_non_empty = [row[cidx].strip() != "" for cidx, _ in px4_motor_items]
+                if any(m_non_empty):
+                    if not all(m_non_empty):
+                        missing_fields = [fld for (_, fld), present in zip(px4_motor_items, m_non_empty) if not present]
+                        raise LogError(
+                            f"Partial empty row for subsystem 'motors' in '{source_label}' "
+                            f"line {line_no}: missing {', '.join(missing_fields)}."
+                        )
+                    mrow: dict[str, float] = {}
+                    for cidx, fld in px4_motor_items:
+                        mrow[fld] = _parse_float_allow_nan(
+                            row[cidx],
+                            f"'{source_label}' line {line_no} col '{norm_headers[cidx]}'",
+                        )
+                    px4_motor_rows.append((t_val, mrow))
     except csv.Error as exc:
         raise LogError(f"CSV syntax error in '{source_label}': {exc}") from exc
     except UnicodeDecodeError as exc:
@@ -885,15 +1008,96 @@ def _read_csv_stream(
     if last_t <= first_t:
         raise LogError(f"Zero-duration log in '{source_label}' (all timestamps identical).")
 
+    # Finalize PX4 motor arrays (skip disarmed all-NaN rows; drop 100% NaN slots; reject mid-stream active NaN)
+    if px4_motor_rows:
+        armed_rows = [
+            (t_v, mr) for t_v, mr in px4_motor_rows
+            if not all(math.isnan(v) for v in mr.values())
+        ]
+        if armed_rows:
+            motor_flds = [fld for _, fld in px4_motor_items]
+            active_flds: list[str] = []
+            for fld in motor_flds:
+                col_vals = [mr[fld] for _, mr in armed_rows]
+                nan_cnt = sum(1 for v in col_vals if math.isnan(v))
+                if nan_cnt == len(col_vals):
+                    continue
+                if nan_cnt > 0:
+                    raise LogError(
+                        f"Mid-stream NaN corruption in active motor column '{fld}' in '{source_label}' "
+                        f"({nan_cnt}/{len(col_vals)} NaN samples)."
+                    )
+                active_flds.append(fld)
+            for t_v, mr in armed_rows:
+                for fld in active_flds:
+                    _record_pt("motors", fld, t_v, mr[fld])
+
     result: dict[str, ChannelSeries] = {}
-    for sub in sub_times:
-        if sub_times[sub]:
-            result[sub] = ChannelSeries(
-                time_s=sub_times[sub],
-                columns=sub_cols[sub],
-                source=source_label,
-                meta={"time_unit_used": unit_used},
-            )
+    for sub, f_times in field_times.items():
+        f_vals = field_vals[sub]
+        if not f_times:
+            continue
+        fields = list(f_times.keys())
+        first_t_list = f_times[fields[0]]
+        if all(f_times[fld] == first_t_list for fld in fields[1:]):
+            aligned_t = first_t_list
+            aligned_cols = {fld: f_vals[fld] for fld in fields}
+        else:
+            if sub == "imu":
+                gyro_flds = [f for f in ("gyro_x", "gyro_y", "gyro_z") if f in f_times]
+                acc_flds = [f for f in ("acc_x", "acc_y", "acc_z") if f in f_times]
+                if gyro_flds:
+                    base_t = f_times[gyro_flds[0]]
+                elif acc_flds:
+                    base_t = f_times[acc_flds[0]]
+                else:
+                    base_t = max(f_times.values(), key=len)
+                aligned_t = list(base_t)
+                aligned_cols = {
+                    fld: (list(f_vals[fld]) if f_times[fld] == aligned_t else _interp_clamped_csv(f_times[fld], f_vals[fld], aligned_t))
+                    for fld in fields
+                }
+            elif sub == "battery":
+                base_t = f_times["volt"] if "volt" in f_times else max(f_times.values(), key=len)
+                aligned_t = list(base_t)
+                aligned_cols = {
+                    fld: (list(f_vals[fld]) if f_times[fld] == aligned_t else _interp_clamped_csv(f_times[fld], f_vals[fld], aligned_t))
+                    for fld in fields
+                }
+            else:
+                aligned_t = sorted({t for tl in f_times.values() for t in tl})
+                aligned_cols = {}
+                for fld in fields:
+                    tl, yl = f_times[fld], f_vals[fld]
+                    if tl == aligned_t:
+                        aligned_cols[fld] = list(yl)
+                    elif sub == "vibe" and fld.startswith("clip_"):
+                        aligned_cols[fld] = _step_hold_csv(tl, yl, aligned_t)
+                    elif sub == "rc" and fld == "rc_failsafe":
+                        aligned_cols[fld] = _place_events_csv(tl, yl, aligned_t, 0.0)
+                    elif sub == "ekf" and fld == "fault_flags":
+                        aligned_cols[fld] = _place_events_csv(tl, yl, aligned_t, 0.0)
+                    elif sub == "gnss" and fld == "nsats":
+                        aligned_cols[fld] = _step_hold_csv(tl, yl, aligned_t)
+                    elif sub == "gnss" and fld == "fix_type":
+                        aligned_cols[fld] = _place_events_csv(tl, yl, aligned_t, 3.0)
+                    else:
+                        aligned_cols[fld] = _interp_clamped_csv(tl, yl, aligned_t)
+
+        # Enforce len(col) == len(time_s) invariant across all subsystems
+        n_t = len(aligned_t)
+        for fld, col_vals in aligned_cols.items():
+            if len(col_vals) != n_t:
+                raise LogError(
+                    f"Column length mismatch in '{source_label}' subsystem '{sub}.{fld}': "
+                    f"{len(col_vals)} != {n_t}."
+                )
+        result[sub] = ChannelSeries(
+            time_s=aligned_t,
+            columns=aligned_cols,
+            source=source_label,
+            meta={"time_unit_used": unit_used},
+        )
     if not result:
         raise LogError(f"CSV file '{source_label}' yielded zero valid subsystem rows.")
     return result, unit_used
@@ -987,11 +1191,16 @@ def _discover_csv_dir(dir_path_str: str) -> dict[str, Path]:
 
     matched: dict[str, Path] = {}
     for sub, patterns in TOPIC_DIR_PATTERNS:
-        for p in csv_files:
-            name_low = p.name.lower()
-            if any(fnmatch.fnmatch(name_low, pat) for pat in patterns):
-                matched[sub] = p
+        found: Path | None = None
+        for pat in patterns:
+            for p in csv_files:
+                if fnmatch.fnmatch(p.name.lower(), pat):
+                    found = p
+                    break
+            if found is not None:
                 break
+        if found is not None:
+            matched[sub] = found
     if not matched:
         raise LogError(
             f"No recognized topic CSV files found in '{dir_path_str}'. "
@@ -1463,6 +1672,52 @@ def _longest_contiguous_segment(times: list[float], max_dt: float) -> tuple[int,
 # Subsystem analyzers
 # ---------------------------------------------------------------------------
 
+def _eval_clip_counters(
+    vibe_cs: ChannelSeries,
+    diagnostics: list[dict[str, str]],
+    *,
+    alert_priority: str = "INFO",
+    alert_severity: str = "PASS",
+) -> tuple[dict[str, int], dict[str, int], int, bool, bool]:
+    """Evaluate reset-proof clip_0..2 counters and emit non-zero/reset alerts."""
+    clip_delta: dict[str, int] = {}
+    clip_initial: dict[str, int] = {}
+    clip_reset_detected = False
+    for ck in ("clip_0", "clip_1", "clip_2"):
+        if ck not in vibe_cs.columns:
+            continue
+        vals = vibe_cs.columns[ck]
+        clip_initial[ck] = max(0, int(round(vals[0])))
+        delta = 0
+        for i in range(1, len(vals)):
+            if vals[i] < vals[i - 1]:
+                clip_reset_detected = True
+                delta += max(0, int(round(vals[i])))
+            else:
+                delta += max(0, int(round(vals[i] - vals[i - 1])))
+        clip_delta[ck] = delta
+
+    clip_total = sum(clip_delta.values())
+    has_clip_alerts = False
+    if any(v > 0 for v in clip_initial.values()):
+        has_clip_alerts = True
+        diagnostics.append(_diag(
+            alert_priority, "vibe", alert_severity, "VIBE_CLIP_INITIAL_NONZERO",
+            f"Clip counter started non-zero ({clip_initial}); clips occurred before this log window.",
+            "Inspect earlier flight segment or reset flight controller before benchmarking vibration.",
+            "docs/roadmap-melhorias.md Phase 6a",
+        ))
+    if clip_reset_detected:
+        has_clip_alerts = True
+        diagnostics.append(_diag(
+            alert_priority, "vibe", alert_severity, "VIBE_CLIP_COUNTER_RESET",
+            "Clip counter decreased mid-log; accumulated positive increments across reset.",
+            "Verify FC reboot/log-split timestamps to ensure continuous vibration monitoring.",
+            "docs/roadmap-melhorias.md Phase 6a",
+        ))
+    return clip_delta, clip_initial, clip_total, clip_reset_detected, has_clip_alerts
+
+
 def _analyze_vibe(
     log: ParsedFlightLog,
     opts: dict[str, Any],
@@ -1475,6 +1730,7 @@ def _analyze_vibe(
 
     vibe_cs = log.subsystems.get("vibe")
     imu_cs = log.subsystems.get("imu")
+    has_clip_cols = vibe_cs is not None and any(k in vibe_cs.columns for k in ("clip_0", "clip_1", "clip_2"))
 
     if vibe_cs is not None and any(k in vibe_cs.columns for k in ("vibe_x", "vibe_y", "vibe_z")):
         axes_raw = {k: vibe_cs.columns[k] for k in ("vibe_x", "vibe_y", "vibe_z") if k in vibe_cs.columns}
@@ -1485,38 +1741,9 @@ def _analyze_vibe(
         vec_mag = [math.sqrt(sum(axes_raw[k][i] ** 2 for k in axes_raw)) for i in range(min_len)]
         vec_stats = basic_stats(vec_mag)
 
-        clip_delta: dict[str, int] = {}
-        clip_initial: dict[str, int] = {}
-        clip_reset_detected = False
-        for ck in ("clip_0", "clip_1", "clip_2"):
-            if ck not in vibe_cs.columns:
-                continue
-            vals = vibe_cs.columns[ck]
-            clip_initial[ck] = max(0, int(round(vals[0])))
-            delta = 0
-            for i in range(1, len(vals)):
-                if vals[i] < vals[i - 1]:
-                    clip_reset_detected = True
-                    delta += max(0, int(round(vals[i])))
-                else:
-                    delta += max(0, int(round(vals[i] - vals[i - 1])))
-            clip_delta[ck] = delta
-
-        clip_total = sum(clip_delta.values())
-        if any(v > 0 for v in clip_initial.values()):
-            diagnostics.append(_diag(
-                "INFO", "vibe", "PASS", "VIBE_CLIP_INITIAL_NONZERO",
-                f"Clip counter started non-zero ({clip_initial}); clips occurred before this log window.",
-                "Inspect earlier flight segment or reset flight controller before benchmarking vibration.",
-                "docs/roadmap-melhorias.md Phase 6a",
-            ))
-        if clip_reset_detected:
-            diagnostics.append(_diag(
-                "INFO", "vibe", "PASS", "VIBE_CLIP_COUNTER_RESET",
-                "Clip counter decreased mid-log; accumulated positive increments across reset.",
-                "Verify FC reboot/log-split timestamps to ensure continuous vibration monitoring.",
-                "docs/roadmap-melhorias.md Phase 6a",
-            ))
+        clip_delta, clip_initial, clip_total, clip_reset_detected, _ = _eval_clip_counters(
+            vibe_cs, diagnostics, alert_priority="INFO", alert_severity="PASS"
+        )
 
         status = "PASS"
         if max_axis_p95 > vibe_fail:
@@ -1609,6 +1836,28 @@ def _analyze_vibe(
                 "Check prop balance and vibration isolation.",
                 "docs/roadmap-melhorias.md Phase 6a / Modulo-D",
             ))
+
+        clip_delta_out: dict[str, int] = {"accel_sat_samples": accel_clip_count}
+        clip_initial_out: dict[str, int] = {}
+        clip_reset_detected = False
+        clip_total_out = accel_clip_count
+        if has_clip_cols and vibe_cs is not None:
+            cd_msg, ci_msg, ct_msg, cr_msg, _ = _eval_clip_counters(
+                vibe_cs, diagnostics, alert_priority="INFO", alert_severity="PASS"
+            )
+            clip_delta_out.update(cd_msg)
+            clip_initial_out = ci_msg
+            clip_reset_detected = cr_msg
+            clip_total_out += ct_msg
+            if ct_msg > 0:
+                status = "FAIL"
+                diagnostics.append(_diag(
+                    "CRITICAL", "vibe", "FAIL", "VIBE_CLIP_DETECTED",
+                    f"Accelerometer clipping detected (+{ct_msg} clip events: {cd_msg}).",
+                    "Ground aircraft immediately: isolate FC mount vibration and eliminate prop/motor imbalance before next flight.",
+                    "docs/roadmap-melhorias.md Phase 6a (Clip > 0 top priority)",
+                ))
+
         if accel_clip_count > 0:
             status = "FAIL"
             diagnostics.append(_diag(
@@ -1631,10 +1880,38 @@ def _analyze_vibe(
             "vector_magnitude": None,
             "max_axis_p95_ms2": _round_clean(max_axis_p95, 4),
             "max_axis_rms_ms2": _round_clean(max_axis_rms, 4),
-            "clip_delta": {"accel_sat_samples": accel_clip_count},
-            "clip_initial": {},
-            "clip_delta_total": accel_clip_count,
-            "clip_reset_detected": False,
+            "clip_delta": clip_delta_out,
+            "clip_initial": clip_initial_out,
+            "clip_delta_total": clip_total_out,
+            "clip_reset_detected": clip_reset_detected,
+        }
+
+    # Evaluate clip_0..2 even when vibe_x/y/z and raw accel are absent
+    if has_clip_cols and vibe_cs is not None:
+        clip_delta, clip_initial, clip_total, clip_reset_detected, has_clip_alerts = _eval_clip_counters(
+            vibe_cs, diagnostics, alert_priority="MEDIUM", alert_severity="CAUTION"
+        )
+        if clip_total > 0:
+            status = "FAIL"
+            diagnostics.append(_diag(
+                "CRITICAL", "vibe", "FAIL", "VIBE_CLIP_DETECTED",
+                f"Accelerometer clipping detected (+{clip_total} clip events: {clip_delta}).",
+                "Ground aircraft immediately: isolate FC mount vibration and eliminate prop/motor imbalance before next flight.",
+                "docs/roadmap-melhorias.md Phase 6a (Clip > 0 top priority)",
+            ))
+        else:
+            status = "CAUTION" if has_clip_alerts else "PASS"
+        return {
+            "status": status,
+            "source": "clip_counters_only",
+            "axes": {},
+            "vector_magnitude": None,
+            "max_axis_p95_ms2": None,
+            "max_axis_rms_ms2": None,
+            "clip_delta": clip_delta,
+            "clip_initial": clip_initial,
+            "clip_delta_total": clip_total,
+            "clip_reset_detected": clip_reset_detected,
         }
 
     return {"status": "NOT_PRESENT"}
@@ -1841,6 +2118,26 @@ def _analyze_fft(
             seg_signals = new_sigs
             seg_len = n_uniform
             resampled = True
+        else:
+            diagnostics.append(_diag(
+                "INFO", "fft", "PASS", "FFT_INSUFFICIENT_SAMPLES",
+                f"Uniform FFT resampling yielded {n_uniform} effective sample(s) (< {MIN_FFT_SIZE} minimum) "
+                f"from {seg_len} raw samples (duplicates={dup_count}); FFT skipped.",
+                "Record at least 64 uniformly spaced gyro samples without excessive duplicate timestamps.",
+                "docs/roadmap-melhorias.md Phase 6a",
+            ))
+            return {
+                "status": "NOT_PRESENT",
+                "reason": "insufficient_samples",
+                "sample_count": n_uniform,
+                "raw_segment_samples": seg_len,
+                "min_required_samples": MIN_FFT_SIZE,
+                "fs_hz": _round_clean(fs_hz, 4),
+                "dt_jitter_pct": _round_clean(dt_jitter_pct, 4),
+                "gap_count": gap_count,
+                "duplicate_timestamps": dup_count,
+                "resampled": False,
+            }
 
     req_n_fft = int(opts["fft_size"])
     max_windows = int(opts["max_fft_windows"])
@@ -1942,7 +2239,10 @@ def _analyze_fft(
     throttle_vals = imu_cs.columns.get("throttle")
     has_throttle_ch = throttle_vals is not None and len(throttle_vals) > 0
     if has_throttle_ch:
-        thr_est = max(0.05, min(1.0, statistics.median(throttle_vals)))  # type: ignore[arg-type]
+        thr_med = statistics.median(throttle_vals)  # type: ignore[arg-type]
+        if max(throttle_vals) > 1.5:  # type: ignore[arg-type]
+            thr_med /= 1000.0
+        thr_est = max(0.05, min(1.0, thr_med))
     elif opts.get("hover_throttle") is not None:
         thr_est = float(opts["hover_throttle"])
     else:
@@ -1966,35 +2266,59 @@ def _analyze_fft(
     if f_1x is not None and f_1x > 0.0:
         if f_1x >= nyquist or (2.0 * f_1x) > nyquist:
             aliasing_risk = True
-        rec_freq = max(10.0, min(f_1x, safe_max_freq))
-        rec_bw = max(10.0, bw_ratio * rec_freq)
-        hmncs_orders = {1} | {h for h in detected_harmonic_orders if (h * f_1x) < safe_max_freq}
-        hmncs_mask = sum(1 << (h - 1) for h in hmncs_orders)
-        above_safe = sorted(h for h in detected_harmonic_orders if (h * f_1x) >= safe_max_freq)
-        if above_safe:
+        if safe_max_freq < 10.0:
+            notch_rec = None
             diagnostics.append(_diag(
-                "MEDIUM", "fft", "CAUTION", "FFT_HARMONIC_NEAR_NYQUIST",
-                f"Detected harmonic(s) {above_safe}x lie near or above 0.45*fs ({safe_max_freq:.1f} Hz).",
-                "Log gyro at higher sample rate or verify anti-aliasing low-pass filter cutoff.",
+                "HIGH", "fft", "FAIL", "FFT_NOTCH_OMITTED_LOW_FS",
+                f"Sample rate fs={fs_hz:.1f} Hz (0.45*fs={safe_max_freq:.1f} Hz < 10.0 Hz) is too low for a valid notch recommendation.",
+                "Increase IMU logging rate above 25 Hz (ideally >= 200-1000 Hz) before configuring harmonic notch filters.",
                 "docs/roadmap-melhorias.md Phase 6a",
             ))
-        notch_rec = {
-            "ardupilot": {
-                "INS_HNTCH_ENABLE": 1,
-                "INS_HNTCH_MODE": hntch_mode,
-                "INS_HNTCH_FREQ": _round_clean(rec_freq, 1),
-                "INS_HNTCH_BW": _round_clean(rec_bw, 1),
-                "INS_HNTCH_HMNCS": hmncs_mask,
-                "INS_HNTCH_ATT": 40.0,
-                "INS_HNTCH_REF": _round_clean(thr_est, 2),
-                "mode_rationale": mode_rationale,
-            },
-            "px4": {
-                "IMU_GYRO_NF0_FRQ": _round_clean(rec_freq, 1),
-                "IMU_GYRO_NF0_BW": _round_clean(rec_bw, 1),
-                "IMU_GYRO_DNF_EN": 1,
-            },
-        }
+        elif f_1x >= nyquist:
+            notch_rec = None
+            diagnostics.append(_diag(
+                "HIGH", "fft", "FAIL", "FFT_NOTCH_OMITTED_ALIASING",
+                f"Fundamental frequency ({f_1x:.1f} Hz) meets or exceeds Nyquist ({nyquist:.1f} Hz); notch recommendation omitted.",
+                "Increase IMU logging rate above 2*f_1x (ideally >= 5*f_1x) before configuring harmonic notch filters.",
+                "docs/roadmap-melhorias.md Phase 6a",
+            ))
+        else:
+            rec_freq = min(max(10.0, f_1x), safe_max_freq)
+            rec_bw = min(safe_max_freq, max(10.0, bw_ratio * rec_freq))
+            hmncs_orders = {1} | {h for h in detected_harmonic_orders if (h * f_1x) < safe_max_freq}
+            hmncs_mask = sum(1 << (h - 1) for h in hmncs_orders)
+            above_safe = sorted(h for h in detected_harmonic_orders if (h * f_1x) >= safe_max_freq)
+            if f_1x > safe_max_freq:
+                diagnostics.append(_diag(
+                    "MEDIUM", "fft", "CAUTION", "FFT_HARMONIC_NEAR_NYQUIST",
+                    f"Fundamental ({f_1x:.1f} Hz) exceeds 0.45*fs ({safe_max_freq:.1f} Hz); notch frequency clamped to {rec_freq:.1f} Hz.",
+                    "Log gyro at higher sample rate or verify anti-aliasing low-pass filter cutoff.",
+                    "docs/roadmap-melhorias.md Phase 6a",
+                ))
+            elif above_safe:
+                diagnostics.append(_diag(
+                    "MEDIUM", "fft", "CAUTION", "FFT_HARMONIC_NEAR_NYQUIST",
+                    f"Detected harmonic(s) {above_safe}x lie near or above 0.45*fs ({safe_max_freq:.1f} Hz).",
+                    "Log gyro at higher sample rate or verify anti-aliasing low-pass filter cutoff.",
+                    "docs/roadmap-melhorias.md Phase 6a",
+                ))
+            notch_rec = {
+                "ardupilot": {
+                    "INS_HNTCH_ENABLE": 1,
+                    "INS_HNTCH_MODE": hntch_mode,
+                    "INS_HNTCH_FREQ": _round_clean(rec_freq, 1),
+                    "INS_HNTCH_BW": _round_clean(rec_bw, 1),
+                    "INS_HNTCH_HMNCS": hmncs_mask,
+                    "INS_HNTCH_ATT": 40.0,
+                    "INS_HNTCH_REF": _round_clean(thr_est, 2),
+                    "mode_rationale": mode_rationale,
+                },
+                "px4": {
+                    "IMU_GYRO_NF0_FRQ": _round_clean(rec_freq, 1),
+                    "IMU_GYRO_NF0_BW": _round_clean(rec_bw, 1),
+                    "IMU_GYRO_DNF_EN": 1,
+                },
+            }
 
     # Severity evaluation (paired SNR + amplitude thresholds)
     status = "PASS"
@@ -2588,44 +2912,70 @@ def _analyze_rc(
     rssi_mode_req = str(opts["rc_rssi_mode"])
     rssi_mode: str | None = None
     rssi_min: float | None = None
+    rssi_invalid_count = 0
     if rssi_vals is not None:
-        rssi_min = min(rssi_vals)
-        if rssi_mode_req == "auto":
-            rssi_mode = "dbm" if rssi_min < 0.0 else "pct"
+        if rssi_mode_req in ("auto", "pct"):
+            valid_rssi = [v for v in rssi_vals if v != -1.0]
+            rssi_invalid_count = len(rssi_vals) - len(valid_rssi)
         else:
-            rssi_mode = rssi_mode_req
+            valid_rssi = rssi_vals
 
-        if rssi_mode == "dbm":
-            c_thr = float(opts["rc_rssi_dbm_caution"])
-            f_thr = float(opts["rc_rssi_dbm_fail"])
-            unit_lbl = "dBm"
-        else:
-            c_thr = float(opts["rc_rssi_pct_caution"])
-            f_thr = float(opts["rc_rssi_pct_fail"])
-            unit_lbl = "%"
-
-        if rssi_min < f_thr:
-            status = "FAIL"
+        if rssi_invalid_count > 0:
             diagnostics.append(_diag(
-                "HIGH", "rc", "FAIL", "RC_RSSI_CRITICAL",
-                f"RC RSSI dropped to {rssi_min:.1f} {unit_lbl} (< {f_thr:.1f} {unit_lbl}).",
-                "Inspect RX antenna routing, carbon occlusion, TX power, and range margin.",
+                "INFO", "rc", "PASS", "RC_RSSI_INVALID_SENTINEL",
+                f"Ignored {rssi_invalid_count} invalid PX4 RC RSSI sentinel sample(s) (rssi == -1).",
+                "Verify RC receiver telemetry RSSI reporting if -1 persists throughout the flight.",
                 "docs/roadmap-melhorias.md Phase 6a",
             ))
-        elif rssi_min < c_thr:
-            status = _max_severity(status, "CAUTION")
-            diagnostics.append(_diag(
-                "MEDIUM", "rc", "CAUTION", "RC_RSSI_LOW",
-                f"RC RSSI dropped to {rssi_min:.1f} {unit_lbl} (< {c_thr:.1f} {unit_lbl}).",
-                "Perform range check and review link margin via rf_link_calc.py.",
-                "docs/roadmap-melhorias.md Phase 6a",
-            ))
+
+        if valid_rssi:
+            rssi_min = min(valid_rssi)
+            if rssi_mode_req == "auto":
+                rssi_mode = "dbm" if rssi_min < 0.0 else "pct"
+            else:
+                rssi_mode = rssi_mode_req
+
+            if rssi_mode == "dbm":
+                c_thr = float(opts["rc_rssi_dbm_caution"])
+                f_thr = float(opts["rc_rssi_dbm_fail"])
+                unit_lbl = "dBm"
+            else:
+                c_thr = float(opts["rc_rssi_pct_caution"])
+                f_thr = float(opts["rc_rssi_pct_fail"])
+                unit_lbl = "%"
+
+            if rssi_min < f_thr:
+                status = "FAIL"
+                diagnostics.append(_diag(
+                    "HIGH", "rc", "FAIL", "RC_RSSI_CRITICAL",
+                    f"RC RSSI dropped to {rssi_min:.1f} {unit_lbl} (< {f_thr:.1f} {unit_lbl}).",
+                    "Inspect RX antenna routing, carbon occlusion, TX power, and range margin.",
+                    "docs/roadmap-melhorias.md Phase 6a",
+                ))
+            elif rssi_min < c_thr:
+                status = _max_severity(status, "CAUTION")
+                diagnostics.append(_diag(
+                    "MEDIUM", "rc", "CAUTION", "RC_RSSI_LOW",
+                    f"RC RSSI dropped to {rssi_min:.1f} {unit_lbl} (< {c_thr:.1f} {unit_lbl}).",
+                    "Perform range check and review link margin via rf_link_calc.py.",
+                    "docs/roadmap-melhorias.md Phase 6a",
+                ))
+        elif fs_vals is None:
+            return {
+                "status": "NOT_PRESENT",
+                "reason": "rssi_invalid_only",
+                "failsafe_count": 0,
+                "rssi_mode": None,
+                "rssi_min": None,
+                "rssi_invalid_count": rssi_invalid_count,
+            }
 
     return {
         "status": status,
         "failsafe_count": failsafe_count,
         "rssi_mode": rssi_mode,
         "rssi_min": _round_clean(rssi_min, 3) if rssi_min is not None else None,
+        "rssi_invalid_count": rssi_invalid_count,
     }
 
 
@@ -2775,6 +3125,42 @@ def _build_and_validate_opts(args: argparse.Namespace, cfg: dict[str, Any]) -> d
     if not (0.0 < opts["mot_sat_threshold"] <= 1.0):
         raise LogError("--mot-sat-threshold must be in (0, 1].")
 
+    for nn_key in (
+        "vibe_caution_ms2",
+        "ekf_caution_ratio",
+        "sag_caution_pct",
+        "mot_sat_caution_pct",
+        "mot_sat_fail_pct",
+        "mot_spread_caution",
+        "mot_spread_fail",
+        "gnss_sats_caution",
+        "gnss_sats_fail",
+        "min_active_curr_a",
+        "fft_min_snr_db",
+        "fft_caution_snr_db",
+        "fft_fail_snr_db",
+        "fft_caution_amp_rads",
+        "fft_fail_amp_rads",
+        "rc_rssi_pct_caution",
+        "rc_rssi_pct_fail",
+    ):
+        if opts[nn_key] < 0:
+            raise LogError(f"Option '{nn_key}' must be >= 0, got {opts[nn_key]}.")
+    for pos_key in (
+        "vibe_fail_ms2",
+        "ekf_fail_ratio",
+        "sag_fail_pct",
+        "gnss_hdop_p95_caution",
+        "gnss_hdop_p95_fail",
+        "gnss_hdop_max_fail",
+    ):
+        if opts[pos_key] <= 0:
+            raise LogError(f"Option '{pos_key}' must be > 0, got {opts[pos_key]}.")
+    if opts["v_cell_caution_v"] is not None and opts["v_cell_caution_v"] <= 0.0:
+        raise LogError("--v-cell-caution-v must be > 0.")
+    if opts["v_cell_fail_v"] is not None and opts["v_cell_fail_v"] <= 0.0:
+        raise LogError("--v-cell-fail-v must be > 0.")
+
     # Inverted threshold checks
     for c_key, f_key in (
         ("vibe_caution_ms2", "vibe_fail_ms2"),
@@ -2788,6 +3174,12 @@ def _build_and_validate_opts(args: argparse.Namespace, cfg: dict[str, Any]) -> d
     ):
         if opts[c_key] > opts[f_key]:
             raise LogError(f"Inverted thresholds: {c_key} ({opts[c_key]}) > {f_key} ({opts[f_key]}).")
+
+    if opts["gnss_hdop_max_fail"] < opts["gnss_hdop_p95_fail"]:
+        raise LogError(
+            f"Inverted thresholds: gnss_hdop_max_fail ({opts['gnss_hdop_max_fail']}) < "
+            f"gnss_hdop_p95_fail ({opts['gnss_hdop_p95_fail']})."
+        )
 
     if opts["gnss_sats_caution"] < opts["gnss_sats_fail"]:
         raise LogError(

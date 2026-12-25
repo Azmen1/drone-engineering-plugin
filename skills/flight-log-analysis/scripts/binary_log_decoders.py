@@ -26,6 +26,8 @@ MAX_ULOG_ARRAY_LEN = 4096
 MAX_NEST_DEPTH = 16
 MAX_FLAT_FIELDS = 2048
 MAX_STRUCT_BYTES = 65535
+MAX_INSTANCES_PER_MSG = 32
+MAX_TOTAL_TARGET_ROWS_MULTIPLIER = 16
 
 _ULOG_FIELD_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[(\d+)\])?\s+([A-Za-z_][A-Za-z0-9_]*)$")
 _ULOG_PRIMITIVES: dict[str, tuple[str, int, bool]] = {
@@ -218,6 +220,131 @@ def _bump_rows(row_counts: dict[Any, int], stream_key: Any, max_rows: int, label
             "Increase --max-rows or filter with --t-start/--t-end."
         )
     row_counts[stream_key] = cnt
+
+
+def _track_stream_limits(
+    row_counts: dict[tuple[str, int], int],
+    msg_row_counts: dict[str, int],
+    seen_instances: dict[str, set[int]],
+    mname: str,
+    inst_id: int,
+    max_rows: int,
+    total_target_rows: int,
+    label: str,
+) -> int:
+    insts = seen_instances.setdefault(mname, set())
+    if inst_id not in insts:
+        if len(insts) >= MAX_INSTANCES_PER_MSG:
+            raise BinaryDecodeError(
+                f"Message '{mname}' exceeds maximum distinct instances ({MAX_INSTANCES_PER_MSG})."
+            )
+        insts.add(inst_id)
+    _bump_rows(row_counts, (mname, inst_id), max_rows, label)
+    mcnt = msg_row_counts.get(mname, 0) + 1
+    if mcnt > max_rows:
+        raise BinaryDecodeError(
+            f"Stream {mname} exceeds --max-rows limit ({max_rows}) across instances. "
+            "Increase --max-rows or filter with --t-start/--t-end."
+        )
+    msg_row_counts[mname] = mcnt
+    new_total = total_target_rows + 1
+    global_cap = max_rows * MAX_TOTAL_TARGET_ROWS_MULTIPLIER
+    if new_total > global_cap:
+        raise BinaryDecodeError(
+            f"Total decoded target rows exceed --max-rows global cap ({global_cap})."
+        )
+    return new_total
+
+
+def _finalize_optional_nan_buf(
+    times: list[float],
+    cols: dict[str, list[float]],
+    optional_cols: set[str] | frozenset[str],
+    nan_skipped: dict[str, int],
+    label_prefix: str,
+    *,
+    preserve_nonzero_cols: tuple[str, ...] = ("fault_flags",),
+) -> tuple[list[float], dict[str, list[float]]] | None:
+    """Sanitize legitimate NaN sentinels in optional columns while preserving primary series."""
+    total_rows = len(times)
+    for k, v in cols.items():
+        if len(v) != total_rows:
+            raise BinaryDecodeError(
+                f"Column length mismatch in {label_prefix}.{k}: {len(v)} != {total_rows}."
+            )
+    if total_rows == 0 or not cols:
+        return None
+
+    cur_times = list(times)
+    cur_cols = {k: list(v) for k, v in cols.items()}
+
+    for k in list(cur_cols.keys()):
+        n_nan = sum(1 for v in cur_cols[k] if math.isnan(v))
+        if n_nan > 0:
+            if k not in optional_cols:
+                raise BinaryDecodeError(
+                    f"Non-finite floating-point value (nan) in {label_prefix}.{k}."
+                )
+            skey = f"{label_prefix}.{k}"
+            nan_skipped[skey] = nan_skipped.get(skey, 0) + n_nan
+            if n_nan == total_rows:
+                cur_cols.pop(k)
+
+    if not cur_cols:
+        return None
+
+    while True:
+        partial_cols = [k for k in cur_cols if any(math.isnan(v) for v in cur_cols[k])]
+        if not partial_cols:
+            break
+        keep_idx = [
+            i for i in range(len(cur_times))
+            if all(not math.isnan(cur_cols[k][i]) for k in cur_cols)
+        ]
+        keep_set = set(keep_idx)
+        enough_rows = len(keep_idx) >= max(2, int(0.5 * total_rows))
+        pos_dur = len(keep_idx) >= 2 and (cur_times[keep_idx[-1]] > cur_times[keep_idx[0]])
+        preserves_faults = True
+        for pk in preserve_nonzero_cols:
+            if pk in cur_cols:
+                for i in range(len(cur_times)):
+                    if i not in keep_set:
+                        pv = cur_cols[pk][i]
+                        if math.isnan(pv) or int(round(pv)) != 0:
+                            preserves_faults = False
+                            break
+            if not preserves_faults:
+                break
+        if enough_rows and pos_dur and preserves_faults:
+            cur_times = [cur_times[i] for i in keep_idx]
+            cur_cols = {k: [v[i] for i in keep_idx] for k, v in cur_cols.items()}
+            break
+        worst_col = max(
+            partial_cols,
+            key=lambda k: (sum(1 for v in cur_cols[k] if math.isnan(v)), k),
+        )
+        cur_cols.pop(worst_col)
+        if not cur_cols:
+            return None
+
+    return cur_times, cur_cols
+
+
+def _validate_series_lengths(subsystems: dict[str, DecodedSeries], source_label: str) -> None:
+    """Enforce uniform column length and finiteness invariant across all decoded subsystems."""
+    for sub_name, ds in subsystems.items():
+        n = len(ds.time_s)
+        for col_name, vals in ds.columns.items():
+            if len(vals) != n:
+                raise BinaryDecodeError(
+                    f"Column length mismatch in '{source_label}' subsystem '{sub_name}.{col_name}': "
+                    f"{len(vals)} != {n}."
+                )
+            for v in vals:
+                if not math.isfinite(v):
+                    raise BinaryDecodeError(
+                        f"Non-finite value leaked into '{source_label}' subsystem '{sub_name}.{col_name}'."
+                    )
 
 
 def _ensure_positive_duration(subsystems: dict[str, DecodedSeries], source_label: str) -> None:
@@ -650,6 +777,10 @@ def decode_ulog_stream(
 
     prev_times: dict[tuple[str, int], float] = {}
     row_counts: dict[tuple[str, int], int] = {}
+    msg_row_counts: dict[str, int] = {}
+    seen_instances: dict[str, set[int]] = {}
+    total_target_rows = 0
+    nan_skipped: dict[str, int] = {}
 
     # Per-topic, per-multi_id buffers
     gyro_bufs: dict[int, tuple[list[float], dict[str, list[float]]]] = {}
@@ -841,7 +972,16 @@ def decode_ulog_stream(
             ts_us = plan["ts"].unpacker.unpack_from(data, plan["ts"].offset)[0]
             t_s = ts_us * 1e-6
             _check_monotonic(prev_times, skey, t_s, label)
-            _bump_rows(row_counts, skey, max_rows, label)
+            total_target_rows = _track_stream_limits(
+                row_counts,
+                msg_row_counts,
+                seen_instances,
+                mname,
+                mid,
+                max_rows,
+                total_target_rows,
+                label,
+            )
 
             if mname == "sensor_gyro" and "gyro" in plan:
                 gx, gy, gz = (_unpack_ulog_val(sp, data, label) for sp in plan["gyro"])
@@ -887,12 +1027,21 @@ def decode_ulog_stream(
                     _append_row(rpm_topic_bufs.setdefault(mid, _new_buf()), t_s, {"rpm": rv})
 
             elif mname == "vehicle_thrust_setpoint" and plan.get("thrust_z") is not None:
-                tz = _unpack_ulog_val(plan["thrust_z"], data, label)
+                tz = _unpack_ulog_val(plan["thrust_z"], data, label, allow_nan=True)
+                if math.isnan(tz):
+                    skey_nan = "vehicle_thrust_setpoint.throttle"
+                    nan_skipped[skey_nan] = nan_skipped.get(skey_nan, 0) + 1
+                    continue
                 thr = max(0.0, min(1.0, -tz))
                 _append_row(thrust_bufs.setdefault(mid, _new_buf()), t_s, {"throttle": thr})
 
             elif mname == "actuator_controls_0" and plan.get("ctrl_thr") is not None:
-                thr = max(0.0, min(1.0, _unpack_ulog_val(plan["ctrl_thr"], data, label)))
+                raw_thr = _unpack_ulog_val(plan["ctrl_thr"], data, label, allow_nan=True)
+                if math.isnan(raw_thr):
+                    skey_nan = "actuator_controls_0.throttle"
+                    nan_skipped[skey_nan] = nan_skipped.get(skey_nan, 0) + 1
+                    continue
+                thr = max(0.0, min(1.0, raw_thr))
                 _append_row(act_ctrl0_bufs.setdefault(mid, _new_buf()), t_s, {"throttle": thr})
 
             elif mname == "vehicle_imu_status":
@@ -914,15 +1063,17 @@ def decode_ulog_stream(
                 if plan.get("volt") is not None:
                     vals["volt"] = _unpack_ulog_val(plan["volt"], data, label)
                 if plan.get("curr") is not None:
-                    vals["curr"] = _unpack_ulog_val(plan["curr"], data, label)
+                    vals["curr"] = _unpack_ulog_val(plan["curr"], data, label, allow_nan=True)
                 if vals:
                     _append_row(bat_bufs.setdefault(mid, _new_buf()), t_s, vals)
 
             elif mname == "estimator_status":
                 vals = {}
-                for k in ("vel_ratio", "pos_ratio", "hgt_ratio", "mag_ratio", "fault_flags"):
+                for k in ("vel_ratio", "pos_ratio", "hgt_ratio", "mag_ratio"):
                     if plan.get(k) is not None:
-                        vals[k] = _unpack_ulog_val(plan[k], data, label)
+                        vals[k] = _unpack_ulog_val(plan[k], data, label, allow_nan=True)
+                if plan.get("fault_flags") is not None:
+                    vals["fault_flags"] = _unpack_ulog_val(plan["fault_flags"], data, label)
                 if vals:
                     _append_row(ekf_bufs.setdefault(mid, _new_buf()), t_s, vals)
 
@@ -935,7 +1086,13 @@ def decode_ulog_stream(
                     ("mag_ratio", plan.get("mag_items", [])),
                 ):
                     if specs:
-                        vals[key] = max(abs(_unpack_ulog_val(sp, data, label)) for sp in specs)
+                        raw_vals = [_unpack_ulog_val(sp, data, label, allow_nan=True) for sp in specs]
+                        n_nan = sum(1 for v in raw_vals if math.isnan(v))
+                        if n_nan > 0:
+                            skey_nan = f"estimator_innovation_test_ratios.{key}"
+                            nan_skipped[skey_nan] = nan_skipped.get(skey_nan, 0) + n_nan
+                        finite_abs = [abs(v) for v in raw_vals if not math.isnan(v)]
+                        vals[key] = max(finite_abs) if finite_abs else float("nan")
                 if vals:
                     _append_row(ekf_innov_bufs.setdefault(mid, _new_buf()), t_s, vals)
 
@@ -966,6 +1123,10 @@ def decode_ulog_stream(
                     _unpack_ulog_val(sp, data, f"{label}.control[{i}]", allow_nan=True)
                     for i, sp in enumerate(ctrl_specs)
                 ]
+                if all(math.isnan(v) for v in row_vals):
+                    skey_nan = "actuator_motors.disarmed_rows"
+                    nan_skipped[skey_nan] = nan_skipped.get(skey_nan, 0) + 1
+                    continue
                 buf_am = act_mot_bufs.setdefault(mid, ([], []))
                 buf_am[0].append(t_s)
                 buf_am[1].append(row_vals)
@@ -973,7 +1134,7 @@ def decode_ulog_stream(
             elif mname in ("vehicle_gps_position", "sensor_gps"):
                 vals = {}
                 if plan.get("hdop") is not None:
-                    vals["hdop"] = _unpack_ulog_val(plan["hdop"], data, label)
+                    vals["hdop"] = _unpack_ulog_val(plan["hdop"], data, label, allow_nan=True)
                 if plan.get("nsats") is not None:
                     vals["nsats"] = _unpack_ulog_val(plan["nsats"], data, label)
                 if plan.get("fix_type") is not None:
@@ -1099,27 +1260,52 @@ def decode_ulog_stream(
         avail_bat = sorted(bat_bufs.keys())
         sel_bat = _select_instance(avail_bat, bat_instance, "battery")
         bt, bcols = bat_bufs[sel_bat]
-        instances_available["battery"] = avail_bat
-        instances_selected["battery"] = sel_bat
-        subsystems["battery"] = DecodedSeries(
-            time_s=bt,
-            columns=bcols,
-            source=f"{source_label}:battery_status[{sel_bat}]",
-            meta={"time_unit_used": "us", "instance": sel_bat},
+        fin_bat = _finalize_optional_nan_buf(
+            bt,
+            bcols,
+            {"curr"},
+            nan_skipped,
+            f"battery_status[{sel_bat}]",
         )
+        if fin_bat is not None:
+            instances_available["battery"] = avail_bat
+            instances_selected["battery"] = sel_bat
+            subsystems["battery"] = DecodedSeries(
+                time_s=fin_bat[0],
+                columns=fin_bat[1],
+                source=f"{source_label}:battery_status[{sel_bat}]",
+                meta={"time_unit_used": "us", "instance": sel_bat},
+            )
 
     # 4. EKF
-    ekf_src_map = ekf_bufs if ekf_bufs else ekf_innov_bufs
-    ekf_topic_lbl = "estimator_status" if ekf_bufs else "estimator_innovation_test_ratios"
-    if ekf_src_map:
+    ekf_selected_data: tuple[str, int, list[int], list[float], dict[str, list[float]]] | None = None
+    for ekf_topic_lbl, ekf_src_map in (
+        ("estimator_status", ekf_bufs),
+        ("estimator_innovation_test_ratios", ekf_innov_bufs),
+    ):
+        if not ekf_src_map:
+            continue
         avail_ekf = sorted(ekf_src_map.keys())
         sel_ekf = _select_instance(avail_ekf, ekf_instance, "ekf")
         et, ecols = ekf_src_map[sel_ekf]
+        fin_ekf = _finalize_optional_nan_buf(
+            et,
+            ecols,
+            {"vel_ratio", "pos_ratio", "hgt_ratio", "mag_ratio"},
+            nan_skipped,
+            f"{ekf_topic_lbl}[{sel_ekf}]",
+            preserve_nonzero_cols=("fault_flags",),
+        )
+        if fin_ekf is not None:
+            ekf_selected_data = (ekf_topic_lbl, sel_ekf, avail_ekf, fin_ekf[0], fin_ekf[1])
+            break
+    if ekf_selected_data is not None:
+        ekf_topic_lbl, sel_ekf, avail_ekf, et_f, ecols_f = ekf_selected_data
         instances_available["ekf"] = avail_ekf
         instances_selected["ekf"] = sel_ekf
         subsystems["ekf"] = DecodedSeries(
-            time_s=et,
-            columns=ecols,
+            time_s=et_f,
+            columns=ecols_f,
             source=f"{source_label}:{ekf_topic_lbl}[{sel_ekf}]",
             meta={"time_unit_used": "us", "instance": sel_ekf},
         )
@@ -1135,6 +1321,11 @@ def decode_ulog_stream(
             if k_max > 0:
                 mot_cols: dict[str, list[float]] = {f"mot_{j + 1}": [] for j in range(k_max)}
                 for r_idx, row_vals in enumerate(ao_rows):
+                    if len(row_vals) < k_max:
+                        raise BinaryDecodeError(
+                            f"Inconsistent actuator_outputs[{sel_ao}] width at row {r_idx}: "
+                            f"got {len(row_vals)}, expected >= {k_max}."
+                        )
                     for j in range(k_max):
                         v = row_vals[j]
                         if not math.isfinite(v):
@@ -1158,6 +1349,12 @@ def decode_ulog_stream(
         am_t, am_rows = act_mot_bufs[sel_am]
         if am_t:
             n_slots = len(am_rows[0])
+            for r_idx, r in enumerate(am_rows):
+                if len(r) != n_slots:
+                    raise BinaryDecodeError(
+                        f"Inconsistent actuator_motors[{sel_am}] width at row {r_idx}: "
+                        f"got {len(r)}, expected {n_slots}."
+                    )
             mot_cols = {}
             for j in range(n_slots):
                 col_vals = [r[j] for r in am_rows]
@@ -1189,14 +1386,22 @@ def decode_ulog_stream(
         avail_gnss = sorted(gps_src_map.keys())
         sel_gnss = _select_instance(avail_gnss, gnss_instance, "gnss")
         gt, gcols = gps_src_map[sel_gnss]
-        instances_available["gnss"] = avail_gnss
-        instances_selected["gnss"] = sel_gnss
-        subsystems["gnss"] = DecodedSeries(
-            time_s=gt,
-            columns=gcols,
-            source=f"{source_label}:{gps_topic_lbl}[{sel_gnss}]",
-            meta={"time_unit_used": "us", "instance": sel_gnss},
+        fin_gnss = _finalize_optional_nan_buf(
+            gt,
+            gcols,
+            {"hdop"},
+            nan_skipped,
+            f"{gps_topic_lbl}[{sel_gnss}]",
         )
+        if fin_gnss is not None:
+            instances_available["gnss"] = avail_gnss
+            instances_selected["gnss"] = sel_gnss
+            subsystems["gnss"] = DecodedSeries(
+                time_s=fin_gnss[0],
+                columns=fin_gnss[1],
+                source=f"{source_label}:{gps_topic_lbl}[{sel_gnss}]",
+                meta={"time_unit_used": "us", "instance": sel_gnss},
+            )
 
     # 7. RC
     if rc_bufs:
@@ -1212,6 +1417,7 @@ def decode_ulog_stream(
             meta={"time_unit_used": "us", "instance": sel_rc},
         )
 
+    _validate_series_lengths(subsystems, source_label)
     _ensure_positive_duration(subsystems, source_label)
 
     binary_meta: dict[str, Any] = {
@@ -1227,6 +1433,7 @@ def decode_ulog_stream(
         "unknown_msg_types": sorted(unknown_msg_types),
         "truncated_eof_salvaged": truncated_eof_salvaged,
         "truncated_eof_bytes_discarded": truncated_eof_bytes_discarded,
+        "nan_sentinels_skipped": dict(sorted(nan_skipped.items())),
     }
     return DecodedBinaryLog(
         mode="px4_ulog",
@@ -1310,6 +1517,8 @@ def _df_unpack_num(
     col_name: str,
     payload: bytes,
     label: str,
+    *,
+    allow_nan: bool = False,
 ) -> float:
     off, unpacker, scale, ch = fmt.col_specs[col_name]
     if scale is None:
@@ -1318,7 +1527,12 @@ def _df_unpack_num(
         )
     raw = unpacker.unpack_from(payload, off)[0]
     if ch in ("f", "d"):
-        return _check_finite(float(raw) * scale, f"{label}.{col_name}")
+        fval = float(raw) * scale
+        if allow_nan:
+            if math.isinf(fval):
+                raise BinaryDecodeError(f"Non-finite Inf value ({fval!r}) in {label}.{col_name}.")
+            return 0.0 if fval == 0.0 else fval
+        return _check_finite(fval, f"{label}.{col_name}")
     val = float(raw) * scale
     return 0.0 if val == 0.0 else val
 
@@ -1359,6 +1573,7 @@ def decode_dataflash_stream(
             ("Type", "Length", "Name", "Format", "Columns"),
         )
     }
+    formats_by_name: dict[str, _DFFormat] = {"FMT": formats[DATAFLASH_FMT_TYPE]}
     fmt_defs_seen = 0
     messages_seen = 0
     skipped_messages = 0
@@ -1370,6 +1585,10 @@ def decode_dataflash_stream(
 
     prev_times: dict[tuple[str, int], float] = {}
     row_counts: dict[tuple[str, int], int] = {}
+    msg_row_counts: dict[str, int] = {}
+    seen_instances: dict[str, set[int]] = {}
+    total_target_rows = 0
+    nan_skipped: dict[str, int] = {}
 
     imu_bufs: dict[int, tuple[list[float], dict[str, list[float]]]] = {}
     gyr_bufs: dict[int, tuple[list[float], dict[str, list[float]]]] = {}
@@ -1466,6 +1685,20 @@ def decode_dataflash_stream(
                         f"new ('{compiled.name}', len={compiled.length}, fmt='{compiled.fmt}')."
                     )
             else:
+                existing_by_name = formats_by_name.get(def_name)
+                if existing_by_name is not None and existing_by_name.msg_type != def_type:
+                    if (
+                        existing_by_name.length != compiled.length
+                        or existing_by_name.fmt != compiled.fmt
+                        or existing_by_name.columns != compiled.columns
+                    ):
+                        raise BinaryDecodeError(
+                            f"Conflicting DataFlash FMT definition for Name '{def_name}' at offset {hdr_off}: "
+                            f"Type {existing_by_name.msg_type} (len={existing_by_name.length}, fmt='{existing_by_name.fmt}') vs "
+                            f"Type {def_type} (len={compiled.length}, fmt='{compiled.fmt}')."
+                        )
+                elif existing_by_name is None:
+                    formats_by_name[def_name] = compiled
                 formats[def_type] = compiled
             fmt_defs_seen += 1
             continue
@@ -1535,7 +1768,16 @@ def decode_dataflash_stream(
         skey = (mname, inst_id)
         label = f"{mname}[{inst_id}]"
         _check_monotonic(prev_times, skey, t_s, label)
-        _bump_rows(row_counts, skey, max_rows, label)
+        total_target_rows = _track_stream_limits(
+            row_counts,
+            msg_row_counts,
+            seen_instances,
+            mname,
+            inst_id,
+            max_rows,
+            total_target_rows,
+            label,
+        )
 
         if mname == "IMU":
             vals: dict[str, float] = {}
@@ -1573,9 +1815,9 @@ def decode_dataflash_stream(
 
         elif mname in ("BAT", "CURR"):
             vals = {}
-            for src, dst in (("Volt", "volt"), ("Curr", "curr"), ("VoltR", "volt_r")):
+            for src, dst, is_opt in (("Volt", "volt", False), ("Curr", "curr", True), ("VoltR", "volt_r", True)):
                 if src in fmt.col_specs and fmt.col_specs[src][2] is not None:
-                    vals[dst] = _df_unpack_num(fmt, src, payload, label)
+                    vals[dst] = _df_unpack_num(fmt, src, payload, label, allow_nan=is_opt)
             if vals:
                 tdict = bat_bufs if mname == "BAT" else curr_bufs
                 _append_row(tdict.setdefault(inst_id, _new_buf()), t_s, vals)
@@ -1730,14 +1972,22 @@ def decode_dataflash_stream(
         avail_bat = sorted(bat_src_map.keys())
         sel_bat = _select_instance(avail_bat, bat_instance, "battery")
         bt, bcols = bat_src_map[sel_bat]
-        instances_available["battery"] = avail_bat
-        instances_selected["battery"] = sel_bat
-        subsystems["battery"] = DecodedSeries(
-            time_s=bt,
-            columns=bcols,
-            source=f"{source_label}:{bat_lbl}[{sel_bat}]",
-            meta={"time_unit_used": "us" if "us" in time_units_seen else "ms", "instance": sel_bat},
+        fin_bat = _finalize_optional_nan_buf(
+            bt,
+            bcols,
+            {"curr", "volt_r"},
+            nan_skipped,
+            f"{bat_lbl}[{sel_bat}]",
         )
+        if fin_bat is not None:
+            instances_available["battery"] = avail_bat
+            instances_selected["battery"] = sel_bat
+            subsystems["battery"] = DecodedSeries(
+                time_s=fin_bat[0],
+                columns=fin_bat[1],
+                source=f"{source_label}:{bat_lbl}[{sel_bat}]",
+                meta={"time_unit_used": "us" if "us" in time_units_seen else "ms", "instance": sel_bat},
+            )
 
     # 4. EKF (XKF4 primary, NKF4 fallback)
     ekf_src_map = xkf4_bufs if xkf4_bufs else nkf4_bufs
@@ -1820,6 +2070,7 @@ def decode_dataflash_stream(
             meta={"time_unit_used": "us" if "us" in time_units_seen else "ms"},
         )
 
+    _validate_series_lengths(subsystems, source_label)
     _ensure_positive_duration(subsystems, source_label)
 
     time_unit_used = "us" if "us" in time_units_seen else ("ms" if "ms" in time_units_seen else "us")
@@ -1832,6 +2083,7 @@ def decode_dataflash_stream(
         "skipped_unknown_fmt_types": sorted(skipped_unknown_fmt_types),
         "truncated_eof_salvaged": truncated_eof_salvaged,
         "truncated_eof_bytes_discarded": truncated_eof_bytes_discarded,
+        "nan_sentinels_skipped": dict(sorted(nan_skipped.items())),
     }
     return DecodedBinaryLog(
         mode="ardupilot_dataflash",
