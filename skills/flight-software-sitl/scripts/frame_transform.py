@@ -21,11 +21,21 @@ def matmul(a: tuple[tuple[float, ...], ...], b: tuple[tuple[float, ...], ...]) -
     )
 
 
-def quat_wxyz_to_rot(w: float, x: float, y: float, z: float) -> tuple[tuple[float, ...], ...]:
-    n = math.sqrt(w * w + x * x + y * y + z * z)
-    if n < 1e-12:
+def _normalize_quat_wxyz(w: float, x: float, y: float, z: float) -> tuple[float, float, float, float]:
+    if not all(math.isfinite(c) for c in (w, x, y, z)):
+        raise ValueError("Quaternion components must be finite")
+    scale = max(abs(w), abs(x), abs(y), abs(z))
+    if scale == 0.0:
         raise ValueError("Quaternion norm cannot be zero")
-    w, x, y, z = w / n, x / n, y / n, z / n
+    ws, xs, ys, zs = w / scale, x / scale, y / scale, z / scale
+    n_s = math.hypot(ws, xs, ys, zs)
+    if not (math.isfinite(n_s) and n_s > 0.0):
+        raise ValueError("Quaternion norm must be finite and non-zero")
+    return (ws / n_s, xs / n_s, ys / n_s, zs / n_s)
+
+
+def quat_wxyz_to_rot(w: float, x: float, y: float, z: float) -> tuple[tuple[float, ...], ...]:
+    w, x, y, z = _normalize_quat_wxyz(w, x, y, z)
     return (
         (1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)),
         (2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)),

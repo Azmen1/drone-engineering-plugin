@@ -1459,6 +1459,7 @@ def run_range_sweep(
         pt_cfg["path"]["distance_km"] = d
         if base_obs is not None and base_obs >= d:
             pt_cfg["path"]["obstacle_distance_km"] = None
+            pt_cfg["path"]["obstacle_height_m"] = 0.0
         res = analyze_link(pt_cfg)
         lb = res["link_budget"]
         fr = res["fresnel"]

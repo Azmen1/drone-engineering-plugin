@@ -15,6 +15,8 @@ G_ACCEL = 9.80665
 P0_PA = 101325.0
 T0_K = 288.15
 LAPSE_K_PER_M = 0.0065
+ISA_PRESSURE_EXP = 5.25588
+ISA_TEMP_MIN_K = 180.0
 R_AIR = 287.058
 RHO_SL = 1.225
 MU_REF = 1.716e-5
@@ -451,21 +453,29 @@ def _resolve_wing_geometry(af: dict[str, Any]) -> tuple[float, float, float, flo
     return b, s, ar, mac_m
 
 
-def _compute_isa(altitude_m: float, temp_c: float) -> dict[str, float]:
+def _compute_isa(altitude_m: float, temp_c: float) -> dict[str, Any]:
+    """Compute ISA troposphere properties using sea-level reference temp_c.
+
+    Matches uav_physics_sim.py, battery_opt.py, and powertrain_calc.py:
+    T_local = max(180.0, (273.15 + temp_c) - 0.0065 * h),
+    P = 101325.0 * (1.0 - 0.0065 * h / 288.15) ** 5.25588.
+    """
     if not (-500.0 <= altitude_m <= 11000.0):
         raise ValueError(f"environment.altitude_m must be in [-500, 11000] m, got {altitude_m}.")
     if not (-60.0 <= temp_c <= 60.0):
         raise ValueError(f"environment.temp_c must be in [-60, 60] C, got {temp_c}.")
-    temp_k = temp_c + 273.15
+    temp_k = max(ISA_TEMP_MIN_K, (273.15 + temp_c) - LAPSE_K_PER_M * altitude_m)
     base = 1.0 - (LAPSE_K_PER_M * altitude_m) / T0_K
     if base <= 0.0:
         raise ValueError(f"Invalid ISA base for altitude_m={altitude_m}.")
-    pressure_pa = P0_PA * (base ** (G_ACCEL / (R_AIR * LAPSE_K_PER_M)))
+    pressure_pa = P0_PA * (base ** ISA_PRESSURE_EXP)
     rho_kg_m3 = pressure_pa / (R_AIR * temp_k)
     mu_pa_s = MU_REF * ((temp_k / T_REF_SUTH) ** 1.5) * ((T_REF_SUTH + S_SUTH) / (temp_k + S_SUTH))
     return {
         "altitude_m": altitude_m,
         "temp_c": temp_c,
+        "temp_local_c": temp_k - 273.15,
+        "temp_c_convention": "sea_level_reference_isa_lapse",
         "pressure_pa": pressure_pa,
         "rho_kg_m3": rho_kg_m3,
         "mu_pa_s": mu_pa_s,
@@ -641,6 +651,16 @@ def _validate_and_analyze(cfg: dict[str, Any]) -> dict[str, Any]:
             if qp_cfg.get("transition_power_elec_override_w") is not None
             else None
         )
+        if hover_power_override is not None and hover_power_override < avionics_power_w:
+            raise ValueError(
+                f"quadplane.hover_power_elec_override_w ({hover_power_override}) must be >= "
+                f"airframe.avionics_power_w ({avionics_power_w}) because it represents total electrical power."
+            )
+        if trans_power_override is not None and trans_power_override < avionics_power_w:
+            raise ValueError(
+                f"quadplane.transition_power_elec_override_w ({trans_power_override}) must be >= "
+                f"airframe.avionics_power_w ({avionics_power_w}) because it represents total electrical power."
+            )
         lift_hover_rpm = (
             _as_pos_float(qp_cfg["lift_hover_rpm"], "quadplane.lift_hover_rpm")
             if qp_cfg.get("lift_hover_rpm") is not None
@@ -1549,7 +1569,8 @@ def _format_analyze_text(res: dict[str, Any]) -> str:
     lines = [
         f"=== Fixed-Wing / VTOL Analysis ({res['architecture']}) — Verdict: {res['verdict']} ===",
         f"Config: {res['name']}",
-        f"Env: alt={res['environment']['altitude_m']:.0f} m | temp={res['environment']['temp_c']:.1f} C | "
+        f"Env: alt={res['environment']['altitude_m']:.0f} m | temp_sl={res['environment']['temp_c']:.1f} C "
+        f"(OAT={res['environment']['temp_local_c']:.1f} C) | "
         f"rho={res['environment']['rho_kg_m3']:.4f} kg/m3 | headwind={res['environment']['headwind_ms']:.2f} m/s",
         f"Wing: m={g['mass_kg']:.2f} kg ({g['weight_n']:.2f} N) | b={g['wingspan_m']:.3f} m | "
         f"S={g['wing_area_m2']:.3f} m2 | AR={g['aspect_ratio']:.2f} | W/S={g['wing_loading_n_m2']:.2f} N/m2",
@@ -1646,7 +1667,12 @@ def _add_shared_input_args(p: argparse.ArgumentParser, include_arch: bool = True
     p.add_argument("--cruise-mode", choices=CRUISE_SPEED_MODES, default=None)
     p.add_argument("--headwind-ms", type=float, default=None)
     p.add_argument("--altitude-m", type=float, default=None)
-    p.add_argument("--temp-c", type=float, default=None)
+    p.add_argument(
+        "--temp-c",
+        type=float,
+        default=None,
+        help="Sea-level reference temperature in C (ISA lapse -6.5 C/km applied with altitude).",
+    )
     p.add_argument("--delta-cd0-boom", type=float, default=None)
     p.add_argument("--delta-cd0-lift-rotors", type=float, default=None)
     p.add_argument("--lift-rotor-state", choices=LIFT_ROTOR_STATES, default=None)

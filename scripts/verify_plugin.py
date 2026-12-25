@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -592,10 +593,47 @@ def run_calculator_smoke_tests() -> None:
         ["lla", "--lat0", "95", "--lon0", "0", "--alt0", "0", "--frame", "ned", "--to-local", "--lat", "95", "--lon", "0", "--alt", "0"],
         ["quat", "--from", "ned_frd", "--to", "enu_flu", "--q", "0", "0", "0", "0"],
         ["quat", "--from", "ned_frd", "--to", "enu_flu", "--q", "nan", "0", "0", "0"],
+        ["quat", "--from", "ned_frd", "--to", "enu_flu", "--q", "inf", "0", "0", "0"],
         ["vec", "--from", "ned", "--to", "enu", "--x", "nan", "--y", "0", "--z", "0"],
     ]:
         bp = run_cmd([*py, ft_script, *bad_ft])
         assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (bad_ft, bp.returncode, bp.stderr)
+
+    # Wave 2 regression (P1-06): overflow/underflow-safe quaternion normalization
+    # Also test -inf directly (CLI argparse treats '-inf' as a flag token before reaching handler)
+    spec_ft = importlib.util.spec_from_file_location("_w2_ft", ft_script)
+    assert spec_ft is not None and spec_ft.loader is not None
+    mod_ft = importlib.util.module_from_spec(spec_ft)
+    spec_ft.loader.exec_module(mod_ft)
+    for bad_q in (
+        (0.0, 0.0, 0.0, 0.0),
+        (math.inf, 0.0, 0.0, 0.0),
+        (-math.inf, 0.0, 0.0, 0.0),
+        (math.nan, 0.0, 0.0, 0.0),
+    ):
+        raised_q = False
+        try:
+            mod_ft.quat_wxyz_to_rot(*bad_q)
+        except ValueError:
+            raised_q = True
+        assert raised_q, f"quat_wxyz_to_rot failed to reject {bad_q}"
+    bp_neg_inf = run_cmd([*py, ft_script, "quat", "--from", "ned_frd", "--to", "enu_flu", "--q", "-inf", "0", "0", "0"])
+    assert bp_neg_inf.returncode == 2 and "Traceback" not in bp_neg_inf.stderr, bp_neg_inf.stderr
+    q_ref_res = json.loads(q1.stdout)
+    for scale_str in ("1e200", "1e-200"):
+        q_scaled = [f"{v}{scale_str.lstrip('1')}" for v in q_in]
+        qs_proc = run_cmd([*py, ft_script, "quat", "--from", "ned_frd", "--to", "enu_flu", "--q", *q_scaled, "--json"])
+        assert qs_proc.returncode == 0, (scale_str, qs_proc.stderr)
+        qs_res = json.loads(qs_proc.stdout)
+        for a, b in zip(q_ref_res["quaternion"], qs_res["quaternion"]):
+            assert abs(a - b) < 1e-6, (scale_str, q_ref_res, qs_res)
+        es_proc = run_cmd([*py, ft_script, "euler", "--frame", "ned_frd", "--q", *q_scaled, "--json"])
+        assert es_proc.returncode == 0, (scale_str, es_proc.stderr)
+        es_rpy = json.loads(es_proc.stdout)["euler_deg_zyx"]
+        assert abs(es_rpy["yaw"] - 45.0) < 0.05, (scale_str, es_rpy)
+    q_max_proc = run_cmd([*py, ft_script, "euler", "--frame", "ned_frd", "--q", "1e308", "0", "0", "1e308", "--json"])
+    assert q_max_proc.returncode == 0, q_max_proc.stderr
+    assert abs(json.loads(q_max_proc.stdout)["euler_deg_zyx"]["yaw"] - 90.0) < 0.05, q_max_proc.stdout
     # Antimeridian wrap check (+179.999 -> -179.999 = ~+222.6 m East)
     am1 = json.loads(run_cmd([
         *py, ft_script, "lla",
@@ -873,6 +911,40 @@ def run_calculator_smoke_tests() -> None:
     ):
         bp = run_cmd([*py, pcb_script, *bad_args])
         assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (bad_args, bp.returncode, bp.stderr)
+
+    # Wave 2 regressions (P1-01, P1-02): 6-DOF inflow sign & quadratic/ellipsoidal drag invariance
+    hw12_proc = run_cmd([*py, sim_script, "sim", "--preset", "quad", "--duration-s", "5.0", "--wind-ms", "12.0", "--gust-ms", "0.0", "--json"])
+    assert hw12_proc.returncode == 0, hw12_proc.stderr
+    hw12_res = json.loads(hw12_proc.stdout)
+    assert hw12_res["stable"] is True, hw12_res
+    assert hw12_res["peak_motor_current_a"] < 4.50, hw12_res
+    assert hw12_res["peak_motor_torque_nm"] < 0.0275, hw12_res
+
+    spec_sim = importlib.util.spec_from_file_location("_w2_uav_sim", sim_script)
+    assert spec_sim is not None and spec_sim.loader is not None
+    mod_sim = importlib.util.module_from_spec(spec_sim)
+    spec_sim.loader.exec_module(mod_sim)
+    rot_pitch_down = mod_sim.euler_zyx_to_rot(0.0, math.radians(-11.5), 0.0)
+    v_rel_b = mod_sim.mat_t_vec(rot_pitch_down, (12.0, 0.0, 0.0))
+    assert v_rel_b[2] < 0.0, v_rel_b
+    alpha_pos = math.atan2(max(0.0, -v_rel_b[2]), max(1e-3, math.hypot(v_rel_b[0], v_rel_b[1])))
+    assert mod_sim.solve_glauert_vi(5.0, 12.0, alpha_pos) < mod_sim.solve_glauert_vi(5.0, 12.0, 0.0)
+
+    hex_drags = {}
+    for wdir in ("0", "45", "90"):
+        hp = run_cmd([*py, sim_script, "trim", "--preset", "hex", "--wind-ms", "10", "--wind-dir-deg", wdir, "--json"])
+        assert hp.returncode == 0, hp.stderr
+        hex_drags[wdir] = json.loads(hp.stdout)["aero"]
+    assert hex_drags["0"]["drag_n"] == hex_drags["45"]["drag_n"] == hex_drags["90"]["drag_n"] == 3.04, hex_drags
+    assert hex_drags["0"]["tilt_deg"] == hex_drags["45"]["tilt_deg"] == hex_drags["90"]["tilt_deg"] == 6.6, hex_drags
+
+    quad_drags = {}
+    for wdir in ("0", "45", "90"):
+        qp = run_cmd([*py, sim_script, "trim", "--preset", "quad", "--wind-ms", "15", "--wind-dir-deg", wdir, "--json"])
+        assert qp.returncode == 0, qp.stderr
+        quad_drags[wdir] = json.loads(qp.stdout)["aero"]
+    assert quad_drags["0"]["drag_n"] < quad_drags["45"]["drag_n"] < quad_drags["90"]["drag_n"], quad_drags
+    assert quad_drags["0"]["tilt_deg"] < quad_drags["45"]["tilt_deg"] < quad_drags["90"]["tilt_deg"], quad_drags
 
 
 def check_uav_exporter() -> None:
@@ -1217,6 +1289,63 @@ def check_uav_exporter() -> None:
     qjson = run_cmd([*py, exp_script, "--preset", "quad", "--format", "parm", "--json"])
     assert qjson.returncode == 0, qjson.stderr
     assert not re.search(r"(?<!\d)-0\.0+(?!\d)", qjson.stdout), f"Found -0.0 in uav_export JSON:\n{qjson.stdout[:400]}"
+
+    # Wave 2 regression (P1-07): non-finite-like names allowed, newline injection neutralized, strict XML token checks
+    for ok_name, ok_model, ok_rotor_id in (
+        ("Infinity X4 Drone", None, None),
+        ("Banana Quad", None, None),
+        ("Infinity", "infinity", "Inf-1"),
+    ):
+        ncfg = json.loads(quad_ex)
+        ncfg["name"] = ok_name
+        if ok_rotor_id is not None:
+            ncfg["rotors"][0]["id"] = ok_rotor_id
+        cmd = [*py, exp_script, "--config", "-", "--format", "all", "--json"]
+        if ok_model is not None:
+            cmd.extend(["--model-name", ok_model])
+        np_ = run_cmd(cmd, stdin_text=json.dumps(ncfg))
+        assert np_.returncode == 0, (ok_name, np_.stderr)
+        narts = parse_json_strict(np_.stdout)["artifacts"]
+        ET.fromstring(narts["sdf"])
+        ET.fromstring(narts["urdf"])
+
+    for inj_name, inj_rotor in (
+        ("Quad\nARMING_CHECK 0", None),
+        ("Quad\r\nCBRK_SUPPLY_CHK 894281", None),
+        ("Quad", "M1_FR\nARMING_CHECK 0"),
+    ):
+        icfg = json.loads(quad_ex)
+        icfg["name"] = inj_name
+        if inj_rotor is not None:
+            icfg["rotors"][0]["id"] = inj_rotor
+        ip = run_cmd([*py, exp_script, "--config", "-", "--format", "all", "--json"], stdin_text=json.dumps(icfg))
+        assert ip.returncode == 0, (inj_name, inj_rotor, ip.stderr)
+        iarts = parse_json_strict(ip.stdout)["artifacts"]
+        iparm = parse_ardupilot_parm(iarts["parm"])
+        assert iparm["ARMING_CHECK"] == 1.0, iparm
+        parse_px4_params(iarts["px4"])
+        for fname, content in (("inj.parm", iarts["parm"]), ("inj.px4params", iarts["px4"])):
+            payload = json.dumps({"toolCall": {"id": "w2", "name": "write_file", "args": {"Path": f"/tmp/{fname}", "Content": content}}})
+            hp = run_cmd([*py, hook_script], stdin_text=payload)
+            assert hp.returncode == 0 and parse_json_strict(hp.stdout)["decision"] == "allow", (fname, hp.stdout, hp.stderr)
+
+    spec_exp = importlib.util.spec_from_file_location("_w2_uav_export", exp_script)
+    assert spec_exp is not None and spec_exp.loader is not None
+    mod_exp = importlib.util.module_from_spec(spec_exp)
+    spec_exp.loader.exec_module(mod_exp)
+    for bad_xml in (
+        "<sdf><mass>nan</mass></sdf>",
+        "<sdf><mass>inf</mass></sdf>",
+        "<sdf><pose>-0 0 0 0 0 0</pose></sdf>",
+        "<sdf><pose>-0.000000 0 0 0 0 0</pose></sdf>",
+        '<robot><mass value="inf"/></robot>',
+    ):
+        raised = False
+        try:
+            mod_exp._check_xml_clean(bad_xml, "unit")
+        except ValueError:
+            raised = True
+        assert raised, f"_check_xml_clean failed to reject: {bad_xml}"
 
 
 def check_battery_optimizer() -> None:
@@ -1790,6 +1919,77 @@ def check_fixed_wing_vtol() -> None:
             bad_args, bp.returncode, bp.stderr
         )
 
+    # Wave 2 regression (P1-03): unified ISA density across all 4 engines at (0, 15C), (3000, 15C), (3000, 35C)
+    def _load_mod(name: str, path: str) -> Any:
+        sp = importlib.util.spec_from_file_location(name, path)
+        assert sp is not None and sp.loader is not None
+        m = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(m)
+        return m
+
+    sim_s = str(ROOT / "skills/uav-flight-physics-sim/scripts/uav_physics_sim.py")
+    bo_s = str(ROOT / "skills/powertrain-budget/scripts/battery_opt.py")
+    pt_s = str(ROOT / "skills/powertrain-budget/scripts/powertrain_calc.py")
+    m_fw = _load_mod("_w2_fw", fw_script)
+    m_sim = _load_mod("_w2_sim", sim_s)
+    m_bo = _load_mod("_w2_bo", bo_s)
+    m_pt = _load_mod("_w2_pt", pt_s)
+
+    for alt_m, temp_c, exp_local_c in (
+        (0.0, 15.0, 15.0),
+        (3000.0, 15.0, -4.5),
+        (3000.0, 35.0, 15.5),
+    ):
+        fw_isa = m_fw._compute_isa(alt_m, temp_c)
+        r_fw = fw_isa["rho_kg_m3"]
+        r_sim = m_sim.isa_air_density(alt_m, temp_c)
+        r_bo = m_bo.isa_air_density(alt_m, temp_c)
+        r_pt, _ = m_pt.isa_atmosphere(alt_m, temp_c)
+        for label_r, val_r in (("sim", r_sim), ("bo", r_bo), ("pt", r_pt)):
+            assert abs(r_fw - val_r) < 1e-12, (alt_m, temp_c, label_r, r_fw, val_r)
+        assert abs(fw_isa["temp_local_c"] - exp_local_c) < 1e-9, (alt_m, temp_c, fw_isa)
+        assert fw_isa["temp_c_convention"] == "sea_level_reference_isa_lapse", fw_isa
+
+        # CLI JSON cross-check across all 4 scripts
+        fw_cli = parse_strict(
+            run_cmd([*py, fw_script, "analyze", "--preset", "fixed_wing_mapping", "--altitude-m", str(alt_m), "--temp-c", str(temp_c), "--json"]).stdout,
+            f"W2_fw_{alt_m}_{temp_c}",
+        )["environment"]
+        assert abs(fw_cli["temp_local_c"] - exp_local_c) < 1e-9, fw_cli
+        assert fw_cli["temp_c_convention"] == "sea_level_reference_isa_lapse", fw_cli
+
+        sim_cfg_isa = m_sim.get_preset("quad")
+        sim_cfg_isa["environment"].update({"altitude_m": alt_m, "temp_c": temp_c})
+        sim_cli_rho = json.loads(run_cmd([*py, sim_s, "trim", "--config", "-", "--json"], stdin_text=json.dumps(sim_cfg_isa)).stdout)["environment"]["rho_kg_m3"]
+
+        bo_cfg_isa = json.loads(run_cmd([*py, bo_s, "example"]).stdout)
+        bo_cfg_isa["environment"].update({"altitude_m": alt_m, "temp_c": temp_c})
+        bo_cli_rho = json.loads(run_cmd([*py, bo_s, "evaluate", "--config", "-", "--json"], stdin_text=json.dumps(bo_cfg_isa)).stdout)["environment"]["rho_kg_m3"]
+
+        pt_cfg_isa = json.loads(run_cmd([*py, pt_s, "--example"]).stdout)
+        pt_cfg_isa.setdefault("environment", {}).update({"altitude_m": alt_m, "temp_c": temp_c})
+        pt_cli_rho = json.loads(run_cmd([*py, pt_s, "--config", "-", "--json"], stdin_text=json.dumps(pt_cfg_isa)).stdout)["environment"]["rho_kg_m3"]
+
+        for label_c, cli_rho in (("sim", sim_cli_rho), ("bo", bo_cli_rho), ("pt", pt_cli_rho)):
+            assert abs(fw_cli["rho_kg_m3"] - cli_rho) < 1e-4, (alt_m, temp_c, label_c, fw_cli["rho_kg_m3"], cli_rho)
+
+    # Wave 2 regression (P1-04): reject hover/transition override < avionics_power_w
+    for ov_key in ("hover_power_elec_override_w", "transition_power_elec_override_w"):
+        ov_bad = json.loads(qp_ex_raw)
+        ov_bad["quadplane"][ov_key] = 5.0
+        bp = run_cmd([*py, fw_script, "analyze", "--config", "-", "--json"], stdin_text=json.dumps(ov_bad))
+        assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (ov_key, bp.returncode, bp.stderr)
+
+    for ov_val in (15.0, 600.0):
+        ov_ok = json.loads(qp_ex_raw)
+        ov_ok["quadplane"]["hover_power_elec_override_w"] = ov_val
+        op = run_cmd([*py, fw_script, "analyze", "--config", "-", "--json"], stdin_text=json.dumps(ov_ok))
+        assert op.returncode == 0, (ov_val, op.stderr)
+        ores = parse_strict(op.stdout, f"W2_ov_{ov_val}")
+        assert ores["quadplane"]["p_elec_transition_w"] >= 0.0, ores["quadplane"]
+        assert ores["energy_budget"]["phases_wh"]["transition_wh"] >= 0.0, ores["energy_budget"]
+        assert ores["energy_budget"]["currents_a"]["transition_a"] >= 0.0, ores["energy_budget"]
+
 
 def check_rf_link_budget() -> None:
     py = [sys.executable, "-B"]
@@ -1973,6 +2173,26 @@ def check_rf_link_budget() -> None:
         assert rows[i]["rx_power_dbm"] < rows[i - 1]["rx_power_dbm"]
         assert rows[i]["fade_margin_db"] < rows[i - 1]["fade_margin_db"]
         assert rows[i]["f1_mid_m"] > rows[i - 1]["f1_mid_m"]
+
+    # Wave 2 regression (P1-05): obstacle beyond current sweep distance must not block short links
+    sw_obs = run_json(
+        [
+            "range-sweep", "--preset", "pmddl2450_4mhz_bpsk",
+            "--distance-km", "10", "--obstacle-distance-km", "5", "--obstacle-height-m", "150",
+            "--d-min-km", "1", "--d-max-km", "10", "--steps", "10", "--json",
+        ],
+        "W2_RF_obs",
+    )
+    obs_rows = sw_obs["rows"]
+    assert obs_rows[0]["distance_km"] == 1.0 and obs_rows[0]["verdict"] == "PASS", obs_rows[0]
+    for row in obs_rows:
+        if row["distance_km"] <= 5.0:
+            assert row["clearance_eval_fraction"] > 0.6, row
+            assert row["clearance_status"] == "OK", row
+            assert row["verdict"] != "REDESIGN", row
+        else:
+            assert row["clearance_status"] == "BLOCKED", row
+            assert row["verdict"] == "REDESIGN", row
 
     ex_proc = run_cmd([*py, rf_script, "example", "--preset", "dji_o3_5800"])
     assert ex_proc.returncode == 0, ex_proc.stderr

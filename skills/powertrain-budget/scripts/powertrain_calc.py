@@ -71,7 +71,12 @@ CONNECTOR_TABLE = [
 
 
 def isa_atmosphere(altitude_m: float, temp_c: float) -> tuple[float, float]:
-    """Return (air_density_kg_m3, speed_of_sound_ms) for ISA troposphere."""
+    """Return (air_density_kg_m3, speed_of_sound_ms) for ISA troposphere.
+
+    Convention: temp_c is the sea-level reference temperature (deg C); local
+    static temperature applies the -0.0065 K/m lapse rate (clamped at >= 180.0 K)
+    with barometric base (1.0 - 0.0065 * h / 288.15) ** 5.25588.
+    """
     lapse = 0.0065
     h = max(-500.0, min(11000.0, altitude_m))
     t_h = max(180.0, (273.15 + temp_c) - lapse * h)

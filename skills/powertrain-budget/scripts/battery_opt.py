@@ -346,7 +346,12 @@ def _dump_json(obj: Any) -> str:
 
 
 def isa_air_density(altitude_m: float, temp_c: float) -> float:
-    """Return ISA troposphere air density (kg/m^3), matching uav_physics_sim.py."""
+    """Return ISA troposphere air density (kg/m^3), matching uav_physics_sim.py.
+
+    Convention: temp_c is the sea-level reference temperature (deg C); local
+    static temperature applies the -0.0065 K/m lapse rate (clamped at >= 180.0 K)
+    with barometric base (1.0 - 0.0065 * h / 288.15) ** 5.25588.
+    """
     lapse = 0.0065
     h = max(-500.0, min(11000.0, altitude_m))
     t_sl = 273.15 + temp_c
@@ -1690,7 +1695,12 @@ def _add_common_source_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--uav-sim-config", help="Path to uav_physics_sim JSON config, or '-' for stdin.")
     p.add_argument("--battery-component-name", help="Exact component name of the battery to exclude from --uav-sim-config.")
     p.add_argument("--cell-json", help="Path to custom cell JSON file (object or list).")
-    p.add_argument("--temp-c", type=float, default=None, help="Ambient temperature override (C).")
+    p.add_argument(
+        "--temp-c",
+        type=float,
+        default=None,
+        help="Ambient temperature override (C); used as sea-level reference temperature with ISA lapse for air density.",
+    )
     p.add_argument("--dod", type=float, default=None, help="Nominal Depth of Discharge override in (0, 1].")
     p.add_argument("--structural-mass-fraction", type=float, default=None, help="Coupled structural mass fraction alpha in [0, 0.9).")
     p.add_argument("--json", action="store_true", help="Output deterministic JSON (allow_nan=False).")

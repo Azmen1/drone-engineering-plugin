@@ -172,6 +172,12 @@ def get_preset(name: str) -> dict[str, Any]:
 
 
 def isa_air_density(altitude_m: float, temp_c: float) -> float:
+    """Return ISA troposphere air density (kg/m^3).
+
+    Convention: temp_c is the sea-level reference temperature (deg C); local
+    static temperature applies the -0.0065 K/m lapse rate (clamped at >= 180.0 K)
+    with barometric base (1.0 - 0.0065 * h / 288.15) ** 5.25588.
+    """
     lapse = 0.0065
     h = max(-500.0, min(11000.0, altitude_m))
     t_sl = 273.15 + temp_c
@@ -774,8 +780,12 @@ def solve_static_trim(
     for _ in range(8):
         sin_tilt = min(0.95, drag_n / max(t_total_req, 1.0))
         tilt_rad = math.asin(sin_tilt)
-        # Effective drag area blends frontal/side with top area as drone pitches into wind
-        cda_horiz = ((cda_f * abs(vx_air) + cda_s * abs(vy_air)) / v_air_xy) if v_air_xy > 1e-6 else cda_f
+        # Effective drag area blends frontal/side quadratically (ellipsoidal) with top area as drone pitches into wind
+        cda_horiz = (
+            (cda_f * (vx_air * vx_air) + cda_s * (vy_air * vy_air)) / (v_air_xy * v_air_xy)
+            if v_air_xy > 1e-6
+            else cda_f
+        )
         cda_eff = cda_horiz * math.cos(tilt_rad) + cda_t * abs(math.sin(tilt_rad))
         drag_n = 0.5 * rho * cda_eff * (v_air_xy**2)
         t_total_req = math.hypot(weight_n, drag_n)
@@ -1391,7 +1401,8 @@ def run_6dof_sim(
         v_rel_body_inst = mat_t_vec(rot_inst, v_rel_ned_inst)
         v_air_inst = math.sqrt(sum(u * u for u in v_rel_body_inst))
         v_par_inst = math.hypot(v_rel_body_inst[0], v_rel_body_inst[1])
-        alpha_inst = math.atan2(max(0.0, v_rel_body_inst[2]), max(1e-3, v_par_inst)) if v_air_inst > 1e-3 else 0.0
+        # NED/FRD (+Z Down): downward flow through the tilted disk in pitch-down/climb is -v_rel_body_inst[2]
+        alpha_inst = math.atan2(max(0.0, -v_rel_body_inst[2]), max(1e-3, v_par_inst)) if v_air_inst > 1e-3 else 0.0
 
         p_elec_step = p_av_w
         v_sat_now = False
