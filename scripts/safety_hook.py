@@ -10,14 +10,23 @@ import sys
 from pathlib import Path
 from typing import Any
 
-PARAM_EXTENSIONS = {".parm", ".params", ".px4params"}
-TARGET_TOOLS = {"write_file", "edit_file"}
+PARAM_EXTENSIONS = {".parm", ".param", ".params", ".px4params"}
+TARGET_TOOLS = {"write_file", "edit_file", "run_command"}
 
 PROPS_OFF_RE = re.compile(r"(?:#|//)\s*PROPS[-\s]+OFF\b", re.IGNORECASE)
 CBRK_NAME_RE = re.compile(r"^CBRK_[A-Z0-9_]+$")
 INLINE_COMMENT_RE = re.compile(r"(?:#|//).*$")
 QGC_5COL_RE = re.compile(r"^\s*\d+\s+\d+\s+([A-Za-z_][A-Za-z0-9_]*)\s+(\S+)\s+\d+\s*$")
-KV_SEP_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|,|\s)\s*(\S+)\s*$")
+KV_SEP_RE = re.compile(r"""^\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1\s*(?:=|,|\s)\s*(\S+)\s*$""")
+TARGET_PARAM_RE = re.compile(r"""^\s*(?:param\s+set(?:-default)?\s+(?:-\S+\s+)*)?(?:["']?)(ARMING_CHECK|CBRK_[A-Z0-9_]+)(?:["']?)(?:\s*=|\s*,|\s+)""", re.IGNORECASE)
+PARAM_EXT_CMD_RE = re.compile(r"\.(?:parm|param|params|px4params)\b", re.IGNORECASE)
+WRITE_OR_CHAIN_RE = re.compile(
+    r"(?:>>?|<<|\btee\b|;|&&|\|\||\||\bsed\s+[^\n]*-i\b|\bperl\b|\bpython3?\b|\bcp\b|\bmv\b|\bdd\b|\binstall\b|\btruncate\b|`|\$\()",
+    re.IGNORECASE,
+)
+SCRIPT_MUTATE_RE = re.compile(r"(?:\bsed\s+[^\n]*-i\b|\bperl\b|\bpython3?\b)", re.IGNORECASE)
+SAFETY_PARAM_NAME_RE = re.compile(r"\b(ARMING_CHECK|CBRK_[A-Z0-9_]+)\b", re.IGNORECASE)
+MAX_CONTEXT_READ_BYTES = 512 * 1024
 
 
 def _emit(payload: dict[str, Any]) -> int:
@@ -80,9 +89,153 @@ def _parse_param_line(line: str) -> tuple[str, str] | None:
 
     kv_match = KV_SEP_RE.match(code)
     if kv_match:
-        return kv_match.group(1).upper(), kv_match.group(2)
+        return kv_match.group(2).upper(), kv_match.group(3)
 
     return None
+
+
+def _is_param_path(path_str: str) -> tuple[bool, Path]:
+    cleaned = path_str.strip()
+    raw_p = Path(cleaned)
+    try:
+        resolved_p = raw_p.resolve(strict=False)
+    except OSError:
+        resolved_p = raw_p
+    is_param = (
+        raw_p.suffix.lower() in PARAM_EXTENSIONS
+        or resolved_p.suffix.lower() in PARAM_EXTENSIONS
+    )
+    return is_param, resolved_p
+
+
+def _extract_edit_pairs(tool_name: str, args: dict[str, Any]) -> tuple[list[tuple[str | None, str]] | None, str | None]:
+    if tool_name == "write_file":
+        has_content, content = _get_arg(args, "Content", "content")
+        if not has_content or not isinstance(content, str):
+            return None, "safety_hook invalid write_file payload: 'Content' must be a string (fail-closed)."
+        return [(None, content)], None
+
+    has_rep, rep = _get_arg(args, "Replacement", "replacement")
+    has_edits, edits = _get_arg(args, "Edits", "edits")
+    if not has_rep and not has_edits:
+        return None, "safety_hook invalid edit_file payload: missing 'Replacement' and 'Edits' (fail-closed)."
+
+    pairs: list[tuple[str | None, str]] = []
+    if has_rep:
+        if not isinstance(rep, str):
+            return None, "safety_hook invalid edit_file payload: 'Replacement' must be a string (fail-closed)."
+        has_tgt, tgt = _get_arg(args, "Target", "target")
+        if not has_tgt:
+            has_tgt, tgt = _get_arg(args, "TargetContent", "target_content")
+        tgt_str = tgt if (has_tgt and isinstance(tgt, str)) else None
+        pairs.append((tgt_str, rep))
+
+    if has_edits:
+        if not isinstance(edits, list):
+            return None, "safety_hook invalid edit_file payload: 'Edits' must be a list (fail-closed)."
+        for idx, item in enumerate(edits):
+            if not isinstance(item, dict):
+                return None, f"safety_hook invalid edit_file payload: 'Edits[{idx}]' must be an object (fail-closed)."
+            has_item_rep, item_rep = _get_arg(item, "Replacement", "replacement")
+            if not has_item_rep or not isinstance(item_rep, str):
+                return (
+                    None,
+                    f"safety_hook invalid edit_file payload: 'Edits[{idx}].Replacement' must be a string (fail-closed).",
+                )
+            has_itgt, itgt = _get_arg(item, "Target", "target")
+            if not has_itgt:
+                has_itgt, itgt = _get_arg(item, "TargetContent", "target_content")
+            itgt_str = itgt if (has_itgt and isinstance(itgt, str)) else None
+            pairs.append((itgt_str, item_rep))
+
+    return pairs, None
+
+
+def _read_existing_text(path_obj: Path) -> str | None:
+    try:
+        if not path_obj.is_file():
+            return None
+        if path_obj.stat().st_size > MAX_CONTEXT_READ_BYTES:
+            return None
+        return path_obj.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _scan_edit_pair(target: str | None, rep: str, base_text: str | None) -> list[str]:
+    findings = _scan_snippet(rep)
+    if findings or not rep.strip():
+        return findings
+
+    # Context-aware check when target exists on disk (read-only simulation in memory)
+    if base_text is not None and target:
+        idx = base_text.find(target)
+        while idx != -1:
+            line_start = base_text.rfind("\n", 0, idx) + 1
+            end_pos = idx + len(target)
+            line_end = base_text.find("\n", end_pos)
+            if line_end == -1:
+                line_end = len(base_text)
+            resulting_slice = base_text[line_start:idx] + rep + base_text[end_pos:line_end]
+            findings.extend(_scan_snippet(resulting_slice))
+            idx = base_text.find(target, end_pos)
+        if findings:
+            return findings
+
+    # Fallback when file is unavailable: synthesize NAME + Replacement if Target starts with critical param
+    if target and "\n" not in rep:
+        m = TARGET_PARAM_RE.match(target)
+        if m:
+            synth = f"{m.group(1).upper()} {rep.strip()}"
+            findings.extend(_scan_snippet(synth))
+    return findings
+
+
+def _evaluate_run_command(args: dict[str, Any]) -> int:
+    has_cmd, cmd_val = _get_arg(args, "CommandLine", "command")
+    if not has_cmd or not isinstance(cmd_val, str):
+        return _deny("safety_hook invalid run_command payload: 'CommandLine' must be a string (fail-closed).")
+
+    if not PARAM_EXT_CMD_RE.search(cmd_val):
+        return _allow()
+
+    # Never apply read-only fast-path when write or chaining operators appear.
+    if not WRITE_OR_CHAIN_RE.search(cmd_val):
+        return _allow()
+
+    if PROPS_OFF_RE.search(cmd_val):
+        return _allow()
+
+    findings: list[str] = []
+    normalized_text = cmd_val.replace("\\n", "\n").replace("\\r", "\n")
+    candidates: list[str] = [normalized_text]
+    for seg in re.split(r"[;&|`]+|\$\(", normalized_text):
+        candidates.append(seg)
+    for m in re.finditer(r"""'([^']*)'|"([^"]*)" """, normalized_text, re.VERBOSE):
+        inner = m.group(1) if m.group(1) is not None else m.group(2)
+        if inner:
+            candidates.append(inner)
+    for cand in candidates:
+        findings.extend(_scan_snippet(cand))
+
+    if not findings and SCRIPT_MUTATE_RE.search(cmd_val):
+        sm = SAFETY_PARAM_NAME_RE.search(cmd_val)
+        if sm:
+            findings.append(f"{sm.group(1).upper()}=<scripted-mutation>")
+
+    if findings:
+        unique_findings = ", ".join(dict.fromkeys(findings))
+        return _emit(
+            {
+                "decision": "force_ask",
+                "reason": (
+                    f"Safety gate (flight-param-safety-gate): shell command may modify flight parameters "
+                    f"({unique_findings}) without a dedicated '# PROPS-OFF' comment. "
+                    "Confirm explicitly, or add '# PROPS-OFF' for props-off bench testing only."
+                ),
+            }
+        )
+    return _allow()
 
 
 def _scan_snippet(snippet: str) -> list[str]:
@@ -164,21 +317,25 @@ def _evaluate(raw_stdin: str) -> int:
     if not isinstance(args, dict):
         return _deny("safety_hook missing or invalid 'toolCall.args' object (fail-closed).")
 
+    if tool_name == "run_command":
+        return _evaluate_run_command(args)
+
     has_path, path_val = _get_arg(args, "Path", "path")
     if not has_path or not isinstance(path_val, str) or not path_val.strip():
         return _deny("safety_hook missing or invalid 'Path' argument (fail-closed).")
 
-    target_path = Path(path_val)
-    if target_path.suffix.lower() not in PARAM_EXTENSIONS:
+    is_param, target_path = _is_param_path(path_val)
+    if not is_param:
         return _allow()
 
-    snippets, err = _extract_snippets(tool_name, args)
-    if err is not None or snippets is None:
+    pairs, err = _extract_edit_pairs(tool_name, args)
+    if err is not None or pairs is None:
         return _deny(err or "safety_hook failed to extract edit snippets (fail-closed).")
 
+    base_text = _read_existing_text(target_path) if tool_name == "edit_file" else None
     unwaived: list[str] = []
-    for snippet in snippets:
-        findings = _scan_snippet(snippet)
+    for target, snippet in pairs:
+        findings = _scan_snippet(snippet) if tool_name == "write_file" else _scan_edit_pair(target, snippet, base_text)
         if findings and not PROPS_OFF_RE.search(snippet):
             unwaived.extend(findings)
 

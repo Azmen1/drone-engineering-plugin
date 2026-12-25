@@ -165,7 +165,7 @@ def check_hooks_and_safety_gate() -> None:
     pre_tool = gate.get("PreToolUse")
     assert isinstance(pre_tool, list) and len(pre_tool) == 1, "Expected 1 PreToolUse entry"
     entry = pre_tool[0]
-    assert entry.get("matcher") == "edit_file|write_file", f"Unexpected matcher: {entry.get('matcher')!r}"
+    assert entry.get("matcher") == "edit_file|write_file|run_command", f"Unexpected matcher: {entry.get('matcher')!r}"
     handlers = entry.get("hooks")
     assert isinstance(handlers, list) and len(handlers) == 1, "Expected 1 hook handler"
     handler = handlers[0]
@@ -244,6 +244,38 @@ def check_hooks_and_safety_gate() -> None:
             assert isinstance(res.get("reason"), str) and res["reason"].strip(), (
                 f"Hook case '{label}' missing non-empty reason: {res!r}"
             )
+
+    # Pre-v2.0.0 hardening regressions (extensions, trailing space, symlink, quotes, partial edit, run_command)
+    with tempfile.TemporaryDirectory() as htd:
+        htd_p = Path(htd)
+        real_parm = htd_p / "real.parm"
+        real_parm.write_text("ARMING_CHECK 1\nMOT_SPIN_ARM 0.10\n", encoding="utf-8")
+        sym_txt = htd_p / "notes.txt"
+        sym_txt.symlink_to(real_parm)
+        bin_parm = htd_p / "corrupt.parm"
+        bin_parm.write_bytes(b"\xff\xfe\x00\x80")
+
+        hardening_cases: list[tuple[str, str, str]] = [
+            ("ext_dot_param", call_payload("write_file", {"Path": str(htd_p / "mp.param"), "Content": "ARMING_CHECK 0\n"}), "force_ask"),
+            ("trailing_space_parm", call_payload("write_file", {"Path": str(htd_p / "sp.parm") + " ", "Content": "ARMING_CHECK 0\n"}), "force_ask"),
+            ("symlink_txt_to_parm", call_payload("write_file", {"Path": str(sym_txt), "Content": "ARMING_CHECK 0\n"}), "force_ask"),
+            ("quoted_param_name", call_payload("write_file", {"Path": str(htd_p / "q.parm"), "Content": '"ARMING_CHECK" 0\n'}), "force_ask"),
+            ("partial_edit_disk_ctx", call_payload("edit_file", {"Path": str(real_parm), "Target": "1", "Replacement": "0"}), "force_ask"),
+            ("partial_edit_synth", call_payload("edit_file", {"Path": str(htd_p / "missing.parm"), "Target": "ARMING_CHECK 1", "Replacement": "0"}), "force_ask"),
+            ("partial_edit_binary_file", call_payload("edit_file", {"Path": str(bin_parm), "Target": "a", "Replacement": "MOT_SPIN_ARM 0.1"}), "allow"),
+            ("run_cmd_heredoc_parm", call_payload("run_command", {"CommandLine": "cat <<EOF > flight.parm\nARMING_CHECK 0\nEOF"}), "force_ask"),
+            ("run_cmd_sed_inplace", call_payload("run_command", {"CommandLine": "sed -i 's/ARMING_CHECK 1/ARMING_CHECK 0/' flight.parm"}), "force_ask"),
+            ("run_cmd_python_write", call_payload("run_command", {"CommandLine": "python3 -c \"open('flight.parm','w').write('ARMING_CHECK 0\\n')\""}), "force_ask"),
+            ("run_cmd_chained_write", call_payload("run_command", {"CommandLine": "cat flight.parm && echo 'ARMING_CHECK 0' > flight.parm"}), "force_ask"),
+            ("run_cmd_read_only_cat", call_payload("run_command", {"CommandLine": "cat flight.parm"}), "allow"),
+            ("run_cmd_read_only_grep", call_payload("run_command", {"CommandLine": "grep ARMING_CHECK flight.parm"}), "allow"),
+            ("run_cmd_safe_write", call_payload("run_command", {"CommandLine": "echo 'MOT_THST_HOVER 0.35' >> flight.parm"}), "allow"),
+            ("run_cmd_non_param_md", call_payload("run_command", {"CommandLine": "echo 'ARMING_CHECK 0' > README.md"}), "allow"),
+            ("run_cmd_bad_type", call_payload("run_command", {"CommandLine": 123}), "deny"),
+        ]
+        for label, raw, expected in hardening_cases:
+            res = invoke_hook(raw)
+            assert res["decision"] == expected, f"Hook hardening '{label}': expected {expected!r}, got {res!r}"
 
 
 def run_calculator_smoke_tests() -> None:
@@ -1064,6 +1096,16 @@ def check_uav_exporter() -> None:
     ET.fromstring(dash_arts["sdf"])
     ET.fromstring(dash_arts["urdf"])
 
+    # Pre-v2.0.0 hardening: reject bool & out-of-range altitude_m, zero -0.0 in JSON
+    for bad_alt in (True, False, 1e308, -1e308, 60000.0, -1000.0):
+        bcfg = json.loads(quad_ex)
+        bcfg["environment"]["altitude_m"] = bad_alt
+        bp = run_cmd([*py, exp_script, "--config", "-", "--format", "parm", "--json"], stdin_text=json.dumps(bcfg))
+        assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (bad_alt, bp.returncode, bp.stderr)
+    qjson = run_cmd([*py, exp_script, "--preset", "quad", "--format", "parm", "--json"])
+    assert qjson.returncode == 0, qjson.stderr
+    assert not re.search(r"(?<!\d)-0\.0+(?!\d)", qjson.stdout), f"Found -0.0 in uav_export JSON:\n{qjson.stdout[:400]}"
+
 
 def check_battery_optimizer() -> None:
     py = [sys.executable, "-B"]
@@ -1879,6 +1921,8 @@ def check_rf_link_budget() -> None:
         (["coexistence", "--filter-rejection-db", "-1"], None),
         (["coexistence", "--harmonic-guard-mhz", "0"], None),
         (["coexistence", "--max-ant-dim-m", "0"], None),
+        (["analyze", "--freq-mhz", "1e308", "--distance-km", "5", "--json"], None),
+        (["coexistence", "--tx-freq-mhz", "1e308", "--separation-m", "0.05", "--json"], None),
     ]
     for bad_args, stdin_data in bad_cases:
         bp = run_cmd([*py, rf_script, *bad_args], stdin_text=stdin_data)
@@ -2648,7 +2692,7 @@ def check_flight_log_analysis() -> None:
             (["analyze", "--log", wb("b_dflen0.bin", df_fmt(10, 0, "BAD", "", ""))], "Length", None),
             (["analyze", "--log", wb("b_dflen2.bin", df_fmt(10, 2, "BAD", "", ""))], "Length", None),
             (["analyze", "--log", wb("b_dflenmm.bin", df_fmt(10, 20, "BAD", "Q", "TimeUS"))], "mismatch", None),
-            (["analyze", "--log", wb("b_dfchar.bin", df_fmt(10, 12, "BAD", "Q?", "TimeUS,X"))], "Unknown DataFlash format char", None),
+            (["analyze", "--log", wb("b_dfchar.bin", df_fmt(1, 15, "IMU", "Q?", "TimeUS,X"))], "Unknown DataFlash format char", None),
             (["analyze", "--log", wb("b_dfcolmm.bin", df_fmt(10, 15, "BAD", "Qf", "TimeUS"))], "column count mismatch", None),
             (["analyze", "--log", wb("b_dffmtconf.bin", df_fmt(4, 19, "BAT", "Qff", "TimeUS,Volt,Curr") + df_fmt(4, 15, "BAT", "Qf", "TimeUS,Volt"))], "Conflicting", None),
             (["analyze", "--log", wb("b_dfundef.bin", df_msg(77, b"\x00" * 8))], "Undefined DataFlash", None),
@@ -2668,6 +2712,71 @@ def check_flight_log_analysis() -> None:
         ]
         for bargs, hint, sbytes in bad_bin_cases:
             assert_bad_bin(bargs, hint, stdin_bytes=sbytes)
+
+        # Pre-v2.0.0 hardening regressions (help %, BOM+quoted CSV, DF non-target skip, --allow-truncated-eof, cell_r_ohm)
+        for hcmd in ("analyze", "fft", "battery"):
+            hp = run_cmd([*py, la_script, hcmd, "--help"])
+            assert hp.returncode == 0 and "Traceback" not in hp.stderr, (hcmd, hp.returncode, hp.stderr)
+
+        bom_csv_bytes = (
+            b'\xef\xbb\xbf" time_s ";" gyro_x ";" gyro_y ";" gyro_z ";" extra "\r\n'
+            + b"".join(f'{i * 0.005:.4f};0.1;-0.1;0.05;"a;b"\r\n'.encode() for i in range(80))
+            + b"\r\n\r\n"
+        )
+        bom_csv_path = td / "bom_quoted.csv"
+        bom_csv_path.write_bytes(bom_csv_bytes)
+        bom_res = run_cmd([*py, la_script, "analyze", "--log", str(bom_csv_path), "--delimiter", ";", "--json"])
+        assert bom_res.returncode == 0, bom_res.stderr
+        bom_dir = td / "bom_dir"
+        bom_dir.mkdir(exist_ok=True)
+        (bom_dir / "imu.csv").write_bytes(bom_csv_bytes)
+        bom_dir_res = run_cmd([*py, la_script, "analyze", "--csv-dir", str(bom_dir), "--delimiter", ";", "--json"])
+        assert bom_dir_res.returncode == 0, bom_dir_res.stderr
+
+        # Decimal comma hint (no auto-conversion)
+        dc_csv = td / "dec_comma.csv"
+        dc_csv.write_text("time_s;gyro_x;gyro_y;gyro_z\n0,0;0,1;0,0;0,0\n0,1;0,1;0,0;0,0\n", encoding="utf-8")
+        dc_res = run_cmd([*py, la_script, "analyze", "--log", str(dc_csv), "--delimiter", ";", "--json"])
+        assert dc_res.returncode == 2 and "decimal comma" in dc_res.stderr.lower(), dc_res.stderr
+
+        # DataFlash non-target FMT with unknown char skipped via Length
+        df_skip_bytes = (
+            df_fmt(1, 36, "IMU", "QBffffff", "TimeUS,I,GyrX,GyrY,GyrZ,AccX,AccY,AccZ")
+            + df_fmt(12, 15, "CUST", "Qg", "TimeUS,Val")
+            + df_msg(1, struct.pack("<QBffffff", 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, -9.81))
+            + df_msg(12, struct.pack("<QI", 1000, 42))
+            + df_msg(1, struct.pack("<QBffffff", 10000, 0, 0.0, 0.0, 0.0, 0.0, 0.0, -9.81))
+        )
+        df_skip_p = wb("df_skip_unk.bin", df_skip_bytes)
+        df_skip_res = run_cmd([*py, la_script, "analyze", "--log", df_skip_p, "--json"])
+        assert df_skip_res.returncode == 0, df_skip_res.stderr
+        assert "CUST" in json.loads(df_skip_res.stdout)["input_summary"]["binary_meta"]["skipped_unknown_fmt_types"]
+
+        # --allow-truncated-eof: default fail-closed vs opt-in CAUTION, and FMT-only still rejected
+        ulg_trunc_p = wb("trunc_ok.ulg", u11_path.read_bytes()[:-5])
+        assert run_cmd([*py, la_script, "analyze", "--log", ulg_trunc_p, "--json"]).returncode == 2
+        ut_res = run_cmd([*py, la_script, "analyze", "--log", ulg_trunc_p, "--allow-truncated-eof", "--json"])
+        assert ut_res.returncode == 0, ut_res.stderr
+        ut_d = json.loads(ut_res.stdout)
+        assert ut_d["verdict"] in ("CAUTION", "FAIL")
+        assert ut_d["input_summary"]["binary_meta"]["truncated_eof_salvaged"] is True
+        assert any(d["code"] == "BINARY_TRUNCATED_EOF_SALVAGED" for d in ut_d["diagnostics"])
+
+        df_trunc_p = wb("trunc_ok.bin", df_path.read_bytes()[:-5])
+        assert run_cmd([*py, la_script, "analyze", "--log", df_trunc_p, "--json"]).returncode == 2
+        dt_res = run_cmd([*py, la_script, "analyze", "--log", df_trunc_p, "--allow-truncated-eof", "--json"])
+        assert dt_res.returncode == 0, dt_res.stderr
+        assert json.loads(dt_res.stdout)["input_summary"]["binary_meta"]["truncated_eof_salvaged"] is True
+
+        df_fmt_only_trunc = wb("fmt_only_trunc.bin", df_fmt(4, 19, "BAT", "Qff", "TimeUS,Volt,Curr") + b"\xa3\x95\x80\x01")
+        assert run_cmd([*py, la_script, "analyze", "--log", df_fmt_only_trunc, "--allow-truncated-eof", "--json"]).returncode == 2
+
+        # battery_opt_compat.cell_r_ohm matches cell_dcir_est_mohm / 1000
+        bat_res_p = run_cmd([*py, la_script, "battery", "--log", str(u11_path), "--cells-s", "6", "--cells-p", "2", "--json"])
+        assert bat_res_p.returncode == 0, bat_res_p.stderr
+        compat = json.loads(bat_res_p.stdout)["battery"]["battery_opt_compat"]
+        if compat["cell_dcir_est_mohm"] is not None:
+            assert abs(compat["cell_r_ohm"] - compat["cell_dcir_est_mohm"] / 1000.0) < 1e-6, compat
 
 
 def check_kicad_audit() -> None:
@@ -3303,6 +3412,58 @@ def check_kicad_audit() -> None:
         (td / "b_utf8.kicad_pcb").write_bytes(b"\xff\xfe(kicad_pcb)")
         for bargs, hint, stxt in bad_cases:
             assert_bad(bargs, hint, stdin_text=stxt)
+
+        # KA12 (Pre-v2.0.0 hardening): +BATT/BAT_MAIN/V_PACK power nets, hierarchical (sheet ...), spatial grid equivalence
+        pwr_ext_pcb = write_txt(
+            "pwr_ext.kicad_pcb",
+            make_pcb(
+                20240108,
+                [(0, ""), (1, "+BATT"), (2, "BAT_MAIN"), (3, "V_PACK"), (4, "GND")],
+                '  (segment (start 0 0) (end 10 0) (width 0.5) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 0 5) (end 10 5) (width 0.5) (layer "F.Cu") (net 2))\n'
+                '  (segment (start 0 10) (end 10 10) (width 0.5) (layer "F.Cu") (net 3))\n',
+            ),
+        )
+        ka12_pwr = run_json(["audit", "--pcb", pwr_ext_pcb, "--json"], "KA12_pwr")
+        by_net = ka12_pwr["categories"]["power_traces_vias"]["metrics"]["by_net"]
+        hv_nets = set(ka12_pwr["categories"]["hv_clearance_mounting"]["metrics"]["hv_nets"])
+        for n in ("+BATT", "BAT_MAIN", "V_PACK"):
+            assert n in by_net, f"Missing {n} in power_traces_vias: {list(by_net)}"
+            assert n in hv_nets, f"Missing {n} in hv_nets: {hv_nets}"
+
+        hier_sch = write_txt(
+            "hier.kicad_sch",
+            '(kicad_sch (version 20240108) (generator eeschema)\n'
+            '  (sheet (at 20 20) (size 30 20)\n'
+            '    (property "Sheetname" "PowerStage")\n'
+            '    (property "Sheetfile" "power_stage.kicad_sch"))\n)\n',
+        )
+        ka12_ins = run_json(["inspect", "--sch", hier_sch, "--json"], "KA12_ins")
+        assert ka12_ins["sch"]["sheet_count"] == 1
+        assert ka12_ins["sch"]["child_sheets"] == [{"name": "PowerStage", "file": "power_stage.kicad_sch"}]
+        ka12_aud = run_json(["audit", "--sch", hier_sch, "--json"], "KA12_aud")
+        assert ka12_aud["verdict"] == "CAUTION", ka12_aud["verdict"]
+        assert ka12_aud["summary"]["caution_count"] == 1
+        assert any(f["rule_id"] == "SCH_HIERARCHICAL_SHEETS_UNAUDITED" for f in ka12_aud["findings"])
+        assert set(ka12_aud["summary"]["by_category"].keys()) == set(ka_mod.CATEGORY_ORDER)
+
+        # Spatial grid exact equivalence check on RF far-field metric + HV distance
+        far_rf_pcb = write_txt(
+            "far_rf.kicad_pcb",
+            make_pcb(
+                20240108,
+                [(0, ""), (1, "GNSS_RF"), (2, "BUCK_SW"), (3, "GND")],
+                '  (segment (start 0 0) (end 10 0) (width 0.35) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 0 25) (end 10 25) (width 0.4) (layer "F.Cu") (net 2))\n',
+            ),
+        )
+        ka12_far = run_json(["audit", "--pcb", far_rf_pcb, "--json"], "KA12_far")
+        assert ka12_far["categories"]["rf_gnss_esd_impedance"]["status"] == "CAUTION" or ka12_far["categories"]["rf_gnss_esd_impedance"]["status"] == "PASS"
+        boxes_t = [(0.0, 0.0, 2.0, 2.0), (10.0, 10.0, 12.0, 12.0), (4.0, 4.0, 5.0, 5.0)]
+        g_t = ka_mod._SpatialGrid(boxes_t, cell_size=5.0)
+        q_hits = set(g_t.query_radius((0.0, 0.0, 2.0, 2.0), 3.0))
+        bf_hits = {i for i, b in enumerate(boxes_t) if ka_mod._aabb_min_dist((0.0, 0.0, 2.0, 2.0), b) <= 3.0 + 1e-9}
+        assert q_hits == bf_hits, (q_hits, bf_hits)
 
 
 def main() -> int:

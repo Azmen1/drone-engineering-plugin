@@ -707,7 +707,12 @@ def _parse_finite_float(raw: str, label: str) -> float:
     try:
         val = float(s)
     except ValueError as exc:
-        raise LogError(f"Invalid numeric value {raw!r} at {label}.") from exc
+        hint = (
+            " (hint: decimal comma detected; use '.' as decimal separator)"
+            if re.fullmatch(r"[+-]?\d+,\d+", s)
+            else ""
+        )
+        raise LogError(f"Invalid numeric value {raw!r} at {label}.{hint}") from exc
     if not math.isfinite(val):
         raise LogError(f"Non-finite numeric value {raw!r} at {label}.")
     return val
@@ -774,6 +779,8 @@ def _read_csv_stream(
     if not header or all(not h.strip() for h in header):
         raise LogError(f"CSV file '{source_label}' has an empty header row.")
 
+    if header[0].startswith("\ufeff"):
+        header[0] = header[0].lstrip("\ufeff")
     norm_headers = [h.strip().lstrip("\ufeff").lower() for h in header]
     if len(set(norm_headers)) != len(norm_headers):
         seen: set[str] = set()
@@ -910,7 +917,7 @@ def _load_single_csv_source(
         if b"\x00" in raw:
             raise LogError("Binary NUL byte detected in stdin CSV stream.")
         try:
-            text = raw.decode("utf-8")
+            text = raw.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
             raise LogError(f"Invalid UTF-8 encoding in stdin CSV: {exc}") from exc
         return _read_csv_stream(
@@ -952,7 +959,7 @@ def _load_single_csv_source(
                     break
                 if b"\x00" in chunk:
                     raise LogError(f"Binary NUL byte detected in '{path_str}'.")
-        with p.open("r", encoding="utf-8", newline="") as ft:
+        with p.open("r", encoding="utf-8-sig", newline="") as ft:
             return _read_csv_stream(
                 ft,
                 p.name,
@@ -1096,6 +1103,7 @@ def _load_auto_log_source(
     bat_instance: int | None,
     ekf_instance: int | None,
     gnss_instance: int | None,
+    allow_truncated_eof: bool = False,
 ) -> ParsedFlightLog:
     max_bytes = int(max_file_mb * 1024 * 1024)
     if path_str == "-":
@@ -1116,6 +1124,7 @@ def _load_auto_log_source(
                     bat_instance=bat_instance,
                     ekf_instance=ekf_instance,
                     gnss_instance=gnss_instance,
+                    allow_truncated_eof=allow_truncated_eof,
                 )
             except BinaryDecodeError as exc:
                 raise LogError(str(exc)) from exc
@@ -1131,6 +1140,7 @@ def _load_auto_log_source(
                     bat_instance=bat_instance,
                     ekf_instance=ekf_instance,
                     gnss_instance=gnss_instance,
+                    allow_truncated_eof=allow_truncated_eof,
                 )
             except BinaryDecodeError as exc:
                 raise LogError(str(exc)) from exc
@@ -1138,7 +1148,7 @@ def _load_auto_log_source(
         if b"\x00" in raw:
             raise LogError("Unrecognized binary format in stdin stream (missing ULog/DataFlash magic bytes).")
         try:
-            text = raw.decode("utf-8")
+            text = raw.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
             raise LogError(f"Invalid UTF-8 encoding in stdin log: {exc}") from exc
         subs, unit_used = _read_csv_stream(
@@ -1189,6 +1199,7 @@ def _load_auto_log_source(
                     bat_instance=bat_instance,
                     ekf_instance=ekf_instance,
                     gnss_instance=gnss_instance,
+                    allow_truncated_eof=allow_truncated_eof,
                 )
         except BinaryDecodeError as exc:
             raise LogError(str(exc)) from exc
@@ -1208,6 +1219,7 @@ def _load_auto_log_source(
                     bat_instance=bat_instance,
                     ekf_instance=ekf_instance,
                     gnss_instance=gnss_instance,
+                    allow_truncated_eof=allow_truncated_eof,
                 )
         except BinaryDecodeError as exc:
             raise LogError(str(exc)) from exc
@@ -1307,6 +1319,7 @@ def _load_flight_log(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[Par
             bat_instance=bat_instance,
             ekf_instance=ekf_instance,
             gnss_instance=gnss_instance,
+            allow_truncated_eof=bool(getattr(args, "allow_truncated_eof", False)),
         )
     elif csv_path is not None:
         subs, unit_used = _load_single_csv_source(
@@ -2258,6 +2271,7 @@ def _analyze_battery(
         "battery_opt_compat": {
             "pack_ir_ohm": compat_pack_ir,
             "cell_dcir_est_mohm": compat_cell_dcir,
+            "cell_r_ohm": _round_clean(compat_cell_dcir / 1000.0, 6) if compat_cell_dcir is not None else None,
             "cells_s_used": cells_s,
             "cells_p_used": cells_p,
         },
@@ -2797,6 +2811,14 @@ def _run_analyze(args: argparse.Namespace) -> dict[str, Any]:
     log, alignment = _load_flight_log(args, cfg)
 
     diagnostics: list[dict[str, str]] = []
+    if log.binary_meta.get("truncated_eof_salvaged"):
+        disc = log.binary_meta.get("truncated_eof_bytes_discarded", 0)
+        diagnostics.append(_diag(
+            "MEDIUM", "input", "CAUTION", "BINARY_TRUNCATED_EOF_SALVAGED",
+            f"Salvaged truncated binary log at EOF (discarded {disc} incomplete trailing byte(s)).",
+            "Inspect flight battery brownout, power rail integrity, and SD card health.",
+            "Binary decoder --allow-truncated-eof",
+        ))
     for w in alignment["warnings"]:
         diagnostics.append(_diag(
             "MEDIUM", "alignment", "CAUTION", "TIME_ALIGNMENT_PARTIAL",
@@ -2817,6 +2839,8 @@ def _run_analyze(args: argparse.Namespace) -> dict[str, Any]:
     sub_summary = {k: subsystems_out[k]["status"] for k in SUBSYSTEM_ORDER}
     overall_raw = _max_severity(*sub_summary.values())
     verdict = "PASS" if overall_raw == "NOT_PRESENT" else overall_raw
+    if log.binary_meta.get("truncated_eof_salvaged"):
+        verdict = _max_severity(verdict, "CAUTION")
     diagnostics.sort(key=lambda d: (PRIORITY_RANK.get(d["priority"], 9), d["subsystem"], d["code"]))
 
     result = {
@@ -2843,8 +2867,18 @@ def _run_fft(args: argparse.Namespace) -> dict[str, Any]:
         if not cols_override:
             raise LogError("--columns must contain at least one column name.")
     diagnostics: list[dict[str, str]] = []
+    if log.binary_meta.get("truncated_eof_salvaged"):
+        disc = log.binary_meta.get("truncated_eof_bytes_discarded", 0)
+        diagnostics.append(_diag(
+            "MEDIUM", "input", "CAUTION", "BINARY_TRUNCATED_EOF_SALVAGED",
+            f"Salvaged truncated binary log at EOF (discarded {disc} incomplete trailing byte(s)).",
+            "Inspect flight battery brownout, power rail integrity, and SD card health.",
+            "Binary decoder --allow-truncated-eof",
+        ))
     fft_res = _analyze_fft(log, opts, diagnostics, columns_override=cols_override)
     verdict = "PASS" if fft_res["status"] == "NOT_PRESENT" else fft_res["status"]
+    if log.binary_meta.get("truncated_eof_salvaged"):
+        verdict = _max_severity(verdict, "CAUTION")
     return _clean_zero({
         "schema_version": SCHEMA_VERSION,
         "phase_scope": PHASE_SCOPE,
@@ -2864,8 +2898,18 @@ def _run_battery(args: argparse.Namespace) -> dict[str, Any]:
     opts = _build_and_validate_opts(args, cfg)
     log, alignment = _load_flight_log(args, cfg)
     diagnostics: list[dict[str, str]] = []
+    if log.binary_meta.get("truncated_eof_salvaged"):
+        disc = log.binary_meta.get("truncated_eof_bytes_discarded", 0)
+        diagnostics.append(_diag(
+            "MEDIUM", "input", "CAUTION", "BINARY_TRUNCATED_EOF_SALVAGED",
+            f"Salvaged truncated binary log at EOF (discarded {disc} incomplete trailing byte(s)).",
+            "Inspect flight battery brownout, power rail integrity, and SD card health.",
+            "Binary decoder --allow-truncated-eof",
+        ))
     bat_res = _analyze_battery(log, opts, diagnostics)
     verdict = "PASS" if bat_res["status"] == "NOT_PRESENT" else bat_res["status"]
+    if log.binary_meta.get("truncated_eof_salvaged"):
+        verdict = _max_severity(verdict, "CAUTION")
     return _clean_zero({
         "schema_version": SCHEMA_VERSION,
         "phase_scope": PHASE_SCOPE,
@@ -3085,21 +3129,22 @@ def _add_input_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--t-end", type=float, help="Relative window end time in seconds.")
     p.add_argument("--max-file-mb", type=float, help="Maximum log file size in MB (default: 50).")
     p.add_argument("--max-rows", type=int, help="Maximum data rows per stream (default: 250000).")
+    p.add_argument("--allow-truncated-eof", action="store_true", help="Allow salvaging truncated final frame at EOF in .ulg/.bin logs (raises CAUTION).")
     p.add_argument("--json", action="store_true", help="Emit deterministic JSON output.")
 
 
 def _add_fft_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--fft-size", type=int, help="Requested FFT size (power of 2 in [64, 8192], default: 1024).")
-    p.add_argument("--max-fft-windows", type=int, help="Max Welch 50%-overlap windows averaged (default: 64).")
+    p.add_argument("--max-fft-windows", type=int, help="Max Welch 50%%-overlap windows averaged (default: 64).")
     p.add_argument("--fft-min-freq-hz", type=float, help="Minimum frequency for peak/noise floor evaluation (Hz).")
     p.add_argument("--fft-min-snr-db", type=float, help="Minimum spectral peak SNR (dB).")
     p.add_argument("--fft-caution-snr-db", type=float, help="FFT CAUTION SNR threshold (dB).")
     p.add_argument("--fft-fail-snr-db", type=float, help="FFT FAIL SNR threshold (dB).")
     p.add_argument("--fft-caution-amp-rads", type=float, help="FFT CAUTION amplitude threshold (rad/s).")
     p.add_argument("--fft-fail-amp-rads", type=float, help="FFT FAIL amplitude threshold (rad/s).")
-    p.add_argument("--harmonic-tol-pct", type=float, help="Relative tolerance for harmonic matching (%).")
+    p.add_argument("--harmonic-tol-pct", type=float, help="Relative tolerance for harmonic matching (%%).")
     p.add_argument("--notch-bw-ratio", type=float, help="Notch bandwidth ratio relative to INS_HNTCH_FREQ.")
-    p.add_argument("--dt-jitter-caution-pct", type=float, help="IMU dt jitter caution threshold (%).")
+    p.add_argument("--dt-jitter-caution-pct", type=float, help="IMU dt jitter caution threshold (%%).")
     p.add_argument("--hover-rpm", type=float, help="Nominal hover motor RPM if RPM column is absent.")
     p.add_argument("--blades", type=int, help="Propeller blade count (default: 2).")
     p.add_argument("--hover-throttle", type=float, help="Nominal hover throttle in (0, 1].")
@@ -3113,8 +3158,8 @@ def _add_battery_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--expected-pack-ir-ohm", type=float, help="Expected nominal pack IR in ohm.")
     p.add_argument("--min-active-curr-a", type=float, help="Minimum current for active pack_ir regression (A).")
     p.add_argument("--min-current-std-a", type=float, help="Minimum current std for pack_ir observability (A).")
-    p.add_argument("--sag-caution-pct", type=float, help="Relative voltage sag CAUTION threshold (%).")
-    p.add_argument("--sag-fail-pct", type=float, help="Relative voltage sag FAIL threshold (%).")
+    p.add_argument("--sag-caution-pct", type=float, help="Relative voltage sag CAUTION threshold (%%).")
+    p.add_argument("--sag-fail-pct", type=float, help="Relative voltage sag FAIL threshold (%%).")
     p.add_argument("--v-cell-caution-v", type=float, help="Minimum per-cell CAUTION voltage (V).")
     p.add_argument("--v-cell-fail-v", type=float, help="Minimum per-cell FAIL voltage (V).")
 

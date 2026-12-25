@@ -529,8 +529,7 @@ def _validate_and_normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
 
     freq_mhz = _require_num(radio_in.get("freq_mhz"), "radio.freq_mhz")
     assert freq_mhz is not None
-    if freq_mhz <= 0.0:
-        raise InputError("radio.freq_mhz must be > 0.")
+    freq_mhz = _validate_freq_mhz(freq_mhz, "radio.freq_mhz")
 
     tx_power_dbm = _require_num(radio_in.get("tx_power_dbm"), "radio.tx_power_dbm")
     rx_sensitivity_dbm = _require_num(radio_in.get("rx_sensitivity_dbm"), "radio.rx_sensitivity_dbm")
@@ -711,8 +710,21 @@ def _validate_and_normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+MAX_FREQ_MHZ = 1.0e6
+
+
+def _validate_freq_mhz(freq_mhz: float, label: str = "freq_mhz") -> float:
+    if not math.isfinite(freq_mhz) or freq_mhz <= 0.0 or freq_mhz > MAX_FREQ_MHZ:
+        raise InputError(f"{label} must be in (0, {MAX_FREQ_MHZ:g}] MHz, got {freq_mhz!r}.")
+    wavelength_m = C_LIGHT / (freq_mhz * 1.0e6)
+    if not math.isfinite(wavelength_m) or wavelength_m <= 0.0:
+        raise InputError(f"{label} produces invalid wavelength ({wavelength_m!r} m), got {freq_mhz!r}.")
+    return float(freq_mhz)
+
+
 def compute_fspl_db(distance_km: float, freq_mhz: float) -> float:
     """Exact Friis / ITU-R P.525 Free-Space Path Loss in dB."""
+    _validate_freq_mhz(freq_mhz, "freq_mhz")
     wavelength_m = C_LIGHT / (freq_mhz * 1.0e6)
     return 20.0 * math.log10(4.0 * math.pi * (distance_km * 1000.0) / wavelength_m)
 
@@ -800,6 +812,7 @@ def compute_fresnel(
     clearance_fraction: float,
     earth_k_factor: float,
 ) -> dict[str, Any]:
+    _validate_freq_mhz(freq_mhz, "freq_mhz")
     wavelength_m = C_LIGHT / (freq_mhz * 1.0e6)
     d_total_m = distance_km * 1000.0
     r_eff_m = earth_k_factor * EARTH_RADIUS_M
@@ -1471,10 +1484,9 @@ def analyze_coexistence(
     max_ant_dim_m: float,
     profile_id: str | None = None,
 ) -> dict[str, Any]:
-    if tx_freq_mhz <= 0.0:
-        raise InputError("tx_freq_mhz must be > 0.")
-    if tx2_freq_mhz is not None and tx2_freq_mhz <= 0.0:
-        raise InputError("tx2_freq_mhz must be > 0 when provided.")
+    _validate_freq_mhz(tx_freq_mhz, "tx_freq_mhz")
+    if tx2_freq_mhz is not None:
+        _validate_freq_mhz(tx2_freq_mhz, "tx2_freq_mhz")
     if separation_m <= 0.0:
         raise InputError("separation_m must be > 0.")
     if filter_rejection_db < 0.0:
@@ -2030,7 +2042,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         raise InputError(f"Unknown command: {args.command}")
-    except InputError as exc:
+    except (InputError, ZeroDivisionError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

@@ -20,6 +20,8 @@ ROTOR_VISUAL_HEIGHT_M = 0.005
 MAX_ROTOR_LINK_MASS_KG = 0.001
 MAX_ROTOR_MASS_FRACTION = 0.01
 MIN_ROTOR_LINK_MASS_KG = 1e-6
+ALTITUDE_MIN_M = -500.0
+ALTITUDE_MAX_M = 50000.0
 
 _SIM_MODULE: Any = None
 
@@ -44,6 +46,69 @@ def _clean_zero(val: float, eps: float = 1e-12) -> float:
     if not math.isfinite(val):
         raise ValueError(f"Non-finite numeric value encountered: {val}")
     return 0.0 if abs(val) < eps else val
+
+
+def _sanitize_json(obj: Any) -> Any:
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite float in JSON output: {obj!r}")
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
+def _reject_bool_num(val: Any, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{label} must be a finite number (not bool/str), got {val!r}.")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{label} must be finite, got {val!r}.")
+    return 0.0 if fval == 0.0 else fval
+
+
+def _validate_cfg_strict(cfg: dict[str, Any], altitude_m: float | None) -> None:
+    if not isinstance(cfg, dict):
+        raise ValueError("Configuration root must be a JSON object.")
+
+    def _check_mapping_nums(sec_obj: Any, sec_name: str, skip_keys: frozenset[str] = frozenset()) -> None:
+        if not isinstance(sec_obj, dict):
+            return
+        for k, v in sec_obj.items():
+            if k in skip_keys or v is None or isinstance(v, (str, dict)):
+                continue
+            if isinstance(v, list):
+                for idx, item in enumerate(v):
+                    if isinstance(item, bool):
+                        raise ValueError(f"{sec_name}.{k}[{idx}] must be numeric, not bool ({item!r}).")
+                    if isinstance(item, float) and not math.isfinite(item):
+                        raise ValueError(f"{sec_name}.{k}[{idx}] must be finite, got {item!r}.")
+                continue
+            if isinstance(v, bool):
+                raise ValueError(f"{sec_name}.{k} must be numeric, not bool ({v!r}).")
+            if isinstance(v, float) and not math.isfinite(v):
+                raise ValueError(f"{sec_name}.{k} must be finite, got {v!r}.")
+
+    _check_mapping_nums(cfg.get("environment"), "environment")
+    _check_mapping_nums(cfg.get("airframe"), "airframe")
+    _check_mapping_nums(cfg.get("payload"), "payload", frozenset({"name"}))
+    _check_mapping_nums(cfg.get("propeller"), "propeller", frozenset({"name"}))
+    _check_mapping_nums(cfg.get("motor"), "motor", frozenset({"name"}))
+    _check_mapping_nums(cfg.get("battery"), "battery", frozenset({"name", "chemistry"}))
+    for i, comp in enumerate(cfg.get("components") or []):
+        _check_mapping_nums(comp, f"components[{i}]", frozenset({"name"}))
+    for i, rot in enumerate(cfg.get("rotors") or []):
+        _check_mapping_nums(rot, f"rotors[{i}]", frozenset({"id", "name", "enabled", "turning_direction"}))
+
+    env = cfg.get("environment", {})
+    raw_alt = altitude_m if altitude_m is not None else (env.get("altitude_m", 0.0) if isinstance(env, dict) else 0.0)
+    alt = _reject_bool_num(raw_alt, "environment.altitude_m" if altitude_m is None else "--altitude-m")
+    if not (ALTITUDE_MIN_M <= alt <= ALTITUDE_MAX_M):
+        raise ValueError(f"altitude_m must be in [{ALTITUDE_MIN_M:g}, {ALTITUDE_MAX_M:g}] m, got {alt!r}.")
 
 
 def _fmt_f(val: float, digits: int = 6) -> str:
@@ -335,6 +400,7 @@ def derive_export_model(
     require_ardupilot_frame: bool = False,
 ) -> dict[str, Any]:
     sim = _load_sim_module()
+    _validate_cfg_strict(cfg, altitude_m)
     sim.validate_cfg(cfg)
 
     if hover_only and (rotor_drag_coeff is not None or rolling_moment_coeff is not None):
@@ -1142,7 +1208,7 @@ def main() -> int:
             }
             if written_files:
                 payload["written_files"] = written_files
-            print(json.dumps(payload, indent=2, allow_nan=False))
+            print(json.dumps(_sanitize_json(payload), indent=2, allow_nan=False))
             return 0
 
         if written_files and args.format == "all":

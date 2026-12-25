@@ -239,11 +239,11 @@ VALID_MCU_VALUES = ("auto", "stm32f4", "stm32h7", "imxrt", "generic")
 VALID_BUS_STANDARDS = ("auto", "ds009", "ds010", "ds012", "ds020", "generic")
 
 POWER_NET_RE = re.compile(
-    r"^(?:VBAT|V_BAT|BAT\+|BATT\+|PWR_IN|VIN|VSYS|VCC_BAT|ESC_PWR|\+VBAT)(?:$|[_/\-\d+].*)",
+    r"^(?:\+?(?:VBATT?|V_BATT?|BATT?\+?|BAT_MAIN|BATT_MAIN|V_?PACK|PACK\+?|PWR_IN|VIN|VSYS|VCC_BAT|ESC_PWR))(?:$|[_/\-\d+].*)",
     re.IGNORECASE,
 )
 NOISY_NET_RE = re.compile(
-    r"^(?:BUCK_SW|SW|SW\d*|LX|LX\d*|PHASE|PHASE\d*|PH\d*|VBAT|V_BAT|BAT\+|BATT\+|\+VBAT|ESC_.*|PWM_MOT.*|MOT_PWR.*)$",
+    r"^(?:BUCK_SW|SW|SW\d*|LX|LX\d*|PHASE|PHASE\d*|PH\d*|\+?(?:VBATT?|V_BATT?|BATT?\+?|BAT_MAIN|BATT_MAIN|V_?PACK|PACK\+?)|ESC_.*|PWM_MOT.*|MOT_PWR.*)$",
     re.IGNORECASE,
 )
 RF_NET_RE = re.compile(
@@ -270,7 +270,7 @@ JST_GH_RE = re.compile(
     re.IGNORECASE,
 )
 GND_NET_RE = re.compile(r"^(?:[/+]?)(?:GND|AGND|DGND|PGND|VSS|VSSA|GNDD|GNDA|GND_PWR|EARTH)(?:$|[_/\-])", re.IGNORECASE)
-SUPPLY_NAME_RE = re.compile(r"^(?:[/+]?)(?:[0-9]+(?:\.[0-9]+)?V[0-9]*|VDD\w*|VCC\w*|VBUS|VBAT\w*|BAT\+|BATT\+|VSYS|VIN)$", re.IGNORECASE)
+SUPPLY_NAME_RE = re.compile(r"^(?:[/+]?)(?:[0-9]+(?:\.[0-9]+)?V[0-9]*|VDD\w*|VCC\w*|VBUS|VBATT?\w*|V_BATT?\w*|BATT?\+|BAT_MAIN\w*|BATT_MAIN\w*|V_?PACK\w*|PACK\+|VSYS|VIN)$", re.IGNORECASE)
 NF_UPPER_RE = re.compile(r"(?<!\d)\bNF\b")
 DIGIT_SPACE_NF_RE = re.compile(r"\d\s+NF\b")
 DNP_DNI_RE = re.compile(r"\b(?:DNP|DNI)\b", re.IGNORECASE)
@@ -339,7 +339,7 @@ def _supply_voltage_v(name: str, vbat_max_v: float) -> float | None:
     s = name.strip().lstrip("/").upper()
     if not s or _is_gnd_net(s):
         return None
-    if re.match(r"^(?:\+)?(?:VBAT|V_BAT|BAT\+|BATT\+|PWR_IN|VIN|VSYS)", s):
+    if re.match(r"^(?:\+)?(?:VBATT?|V_BATT?|BATT?\+?|BAT_MAIN|BATT_MAIN|V_?PACK|PACK\+?|PWR_IN|VIN|VSYS)", s):
         return vbat_max_v
     if re.match(r"^(?:\+)?5(?:\.0+)?V\b|^(?:\+)?5V0\b|^VBUS\b|^USB_5V\b", s):
         return 5.0
@@ -1313,6 +1313,12 @@ class SchLabel:
 
 
 @dataclasses.dataclass
+class SchSheet:
+    name: str
+    file: str
+
+
+@dataclasses.dataclass
 class Schematic:
     version: int
     symbols: list[SchSymbol]
@@ -1322,6 +1328,7 @@ class Schematic:
     nets: dict[str, list[tuple[SchSymbol, SchPinInstance]]]
     unlinked_symbols: list[str]
     dnp_symbols: list[str]
+    sheets: list[SchSheet] = dataclasses.field(default_factory=list)
 
 
 class _DSU:
@@ -1599,6 +1606,13 @@ def parse_sch(tree: list[Any]) -> Schematic:
             pin.net = nname
             nets.setdefault(nname, []).append((sym, pin))
 
+    sheets: list[SchSheet] = []
+    for sh_node in _children(tree, "sheet"):
+        sh_props = _extract_sch_props(sh_node)
+        sh_name = sh_props.get("Sheetname") or sh_props.get("Sheet name") or ""
+        sh_file = sh_props.get("Sheetfile") or sh_props.get("Sheet file") or ""
+        sheets.append(SchSheet(name=sh_name, file=sh_file))
+
     return Schematic(
         version=version,
         symbols=symbols,
@@ -1608,6 +1622,7 @@ def parse_sch(tree: list[Any]) -> Schematic:
         nets=nets,
         unlinked_symbols=sorted(unlinked_symbols),
         dnp_symbols=sorted(dnp_symbols),
+        sheets=sheets,
     )
 
 
@@ -1758,6 +1773,82 @@ def _feature_distance_to_pt(feat_kind: str, feat: Any, px: float, py: float, pr:
         return (max(0.0, d - pr), mx, my)
     r = 0.5 * max(pad.size_x, pad.size_y)
     return (max(0.0, _dist_pt_pt(px, py, pad.x, pad.y) - r - pr), 0.5 * (px + pad.x), 0.5 * (py + pad.y))
+
+
+def _feature_aabb(kind: str, feat: Any) -> tuple[float, float, float, float]:
+    """Conservative axis-aligned bounding box (guaranteed enclosing)."""
+    if kind == "seg":
+        hw = 0.5 * feat.width
+        return (
+            (feat.x1 if feat.x1 < feat.x2 else feat.x2) - hw,
+            (feat.y1 if feat.y1 < feat.y2 else feat.y2) - hw,
+            (feat.x1 if feat.x1 > feat.x2 else feat.x2) + hw,
+            (feat.y1 if feat.y1 > feat.y2 else feat.y2) + hw,
+        )
+    if kind == "via":
+        r = 0.5 * feat.size
+        return (feat.x - r, feat.y - r, feat.x + r, feat.y + r)
+    # pad: enclosing circle radius covers arbitrary rotation
+    r = 0.5 * math.hypot(feat.size_x, feat.size_y)
+    return (feat.x - r, feat.y - r, feat.x + r, feat.y + r)
+
+
+def _aabb_min_dist(b1: tuple[float, float, float, float], b2: tuple[float, float, float, float]) -> float:
+    dx = b1[0] - b2[2]
+    if b2[0] - b1[2] > dx:
+        dx = b2[0] - b1[2]
+    dy = b1[1] - b2[3]
+    if b2[1] - b1[3] > dy:
+        dy = b2[1] - b1[3]
+    if dx <= 0.0 and dy <= 0.0:
+        return 0.0
+    if dx <= 0.0:
+        return dy
+    if dy <= 0.0:
+        return dx
+    return math.hypot(dx, dy)
+
+
+class _SpatialGrid:
+    """Pure-stdlib 2D uniform spatial grid for exact radius/lower-bound queries."""
+
+    def __init__(self, boxes: list[tuple[float, float, float, float]], cell_size: float) -> None:
+        self.boxes = boxes
+        self.cell_size = max(1.0, float(cell_size))
+        inv = 1.0 / self.cell_size
+        self.cells: dict[tuple[int, int], list[int]] = {}
+        for idx, b in enumerate(boxes):
+            ix0 = math.floor(b[0] * inv)
+            ix1 = math.floor(b[2] * inv)
+            iy0 = math.floor(b[1] * inv)
+            iy1 = math.floor(b[3] * inv)
+            for ix in range(ix0, ix1 + 1):
+                for iy in range(iy0, iy1 + 1):
+                    self.cells.setdefault((ix, iy), []).append(idx)
+
+    def query_radius(self, box: tuple[float, float, float, float], radius: float) -> list[int]:
+        inv = 1.0 / self.cell_size
+        ix0 = math.floor((box[0] - radius) * inv)
+        ix1 = math.floor((box[2] + radius) * inv)
+        iy0 = math.floor((box[1] - radius) * inv)
+        iy1 = math.floor((box[3] + radius) * inv)
+        seen: set[int] = set()
+        out: list[int] = []
+        lim = radius + 1e-9
+        boxes = self.boxes
+        cells = self.cells
+        for ix in range(ix0, ix1 + 1):
+            for iy in range(iy0, iy1 + 1):
+                bucket = cells.get((ix, iy))
+                if not bucket:
+                    continue
+                for idx in bucket:
+                    if idx in seen:
+                        continue
+                    seen.add(idx)
+                    if _aabb_min_dist(box, boxes[idx]) <= lim:
+                        out.append(idx)
+        return out
 
 
 def _pair_edge_distance(k1: str, f1: Any, k2: str, f2: Any) -> tuple[float, float, float]:
@@ -2140,25 +2231,46 @@ def _audit_hv_clearance_mounting(
             clr_cache[c_unc_key] = float(res_u["clearance_uncoated_mm"])
         return clr_cache[key], clr_cache[c_unc_key]
 
+    hv_boxes_by_layer: dict[str, list[tuple[tuple[float, float, float, float], str, str, Any]]] = {}
     for lyr in sorted(features_by_layer):
         items = features_by_layer[lyr]
         hv_items = [(n, k, f) for n, k, f in items if n in hv_nets]
         other_items = [(n, k, f) for n, k, f in items if n not in hv_nets]
-        for hn, hk, hf in hv_items:
-            ncfg = power_nets_cfg.get(hn, {}) if isinstance(power_nets_cfg.get(hn), dict) else {}
-            vmax = float(ncfg.get("v_max_v", default_v))
-            c_req, _ = required_clearance(vmax, lyr)
-            # Find minimum distance per (hv_net, other_net, layer) to stay deterministic & concise
+        if not hv_items:
+            continue
+        hv_boxes_by_layer[lyr] = [(_feature_aabb(hk, hf), hn, hk, hf) for hn, hk, hf in hv_items]
+        if not other_items:
+            continue
+        other_boxes = [_feature_aabb(ok, of) for _, ok, of in other_items]
+        hv_net_limits: dict[str, tuple[float, float, float]] = {}
+        max_layer_lim = 0.0
+        for hn, _, _ in hv_items:
+            if hn not in hv_net_limits:
+                ncfg = power_nets_cfg.get(hn, {}) if isinstance(power_nets_cfg.get(hn), dict) else {}
+                vmax = float(ncfg.get("v_max_v", default_v))
+                c_req, _ = required_clearance(vmax, lyr)
+                alert_lim = tight_factor * c_req if vmax > 30.0 else c_req
+                hv_net_limits[hn] = (vmax, c_req, alert_lim)
+                if alert_lim > max_layer_lim:
+                    max_layer_lim = alert_lim
+        grid = _SpatialGrid(other_boxes, cell_size=max(2.0, max_layer_lim))
+        other_net_set = {on for on, _, _ in other_items}
+        for hn, (vmax, c_req, alert_lim) in hv_net_limits.items():
+            checks += sum(1 for on in other_net_set if on != hn)
+        for hv_box, hn, hk, hf in hv_boxes_by_layer[lyr]:
+            vmax, c_req, alert_lim = hv_net_limits[hn]
             best_by_other: dict[str, tuple[float, float, float]] = {}
-            for on, ok, of in other_items:
+            for idx in grid.query_radius(hv_box, alert_lim):
+                on, ok, of = other_items[idx]
                 if on == hn:
                     continue
                 d, mx, my = _pair_edge_distance(hk, hf, ok, of)
+                if d >= alert_lim - 1e-9:
+                    continue
                 prev = best_by_other.get(on)
                 if prev is None or d < prev[0]:
                     best_by_other[on] = (d, mx, my)
             for on, (d, mx, my) in best_by_other.items():
-                checks += 1
                 if d < c_req - 1e-9:
                     pkey = (lyr, hn, on, "FAIL")
                     if pkey in reported_pairs:
@@ -2210,7 +2322,10 @@ def _audit_hv_clearance_mounting(
                         )
                     )
 
-    # MountingHole CFRP / HV checks
+    # MountingHole CFRP / HV checks (AABB-pruned exact minimum distance)
+    all_hv_with_boxes: list[tuple[tuple[float, float, float, float], str, str, Any]] = [
+        entry for entries in hv_boxes_by_layer.values() for entry in entries
+    ]
     for mh in mounting_holes:
         mh_pads = mh.pads if mh.pads else []
         for mp in mh_pads:
@@ -2240,22 +2355,21 @@ def _audit_hv_clearance_mounting(
         r_hole = max((max(mp.size_x, mp.size_y, mp.drill) * 0.5 for mp in mh_pads), default=1.6)
         hx = mh_pads[0].x if mh_pads else mh.x
         hy = mh_pads[0].y if mh_pads else mh.y
+        mh_box = (hx - r_hole, hy - r_hole, hx + r_hole, hy + r_hole)
         best_dist = float("inf")
         best_loc: tuple[float, float] = (hx, hy)
         best_net = ""
         best_vmax = default_v
-        for lyr, items in features_by_layer.items():
-            for hn, hk, hf in items:
-                if hn not in hv_nets:
-                    continue
+        for hv_box, hn, hk, hf in all_hv_with_boxes:
+            if _aabb_min_dist(mh_box, hv_box) >= best_dist:
+                continue
+            d, mx, my = _feature_distance_to_pt(hk, hf, hx, hy, r_hole)
+            if d < best_dist:
                 ncfg = power_nets_cfg.get(hn, {}) if isinstance(power_nets_cfg.get(hn), dict) else {}
-                vmax = float(ncfg.get("v_max_v", default_v))
-                d, mx, my = _feature_distance_to_pt(hk, hf, hx, hy, r_hole)
-                if d < best_dist:
-                    best_dist = d
-                    best_loc = (mx, my)
-                    best_net = hn
-                    best_vmax = vmax
+                best_dist = d
+                best_loc = (mx, my)
+                best_net = hn
+                best_vmax = float(ncfg.get("v_max_v", default_v))
         if best_net:
             checks += 1
             _, c_uncoated = required_clearance(best_vmax, "F.Cu")
@@ -2893,11 +3007,22 @@ def _audit_rf_gnss_esd_impedance(
 
     # PCB noise separation & impedance / skew checks
     if pcb is not None:
-        noisy_segs = [s for s in pcb.segments if _is_copper_layer(s.layer) and NOISY_NET_RE.match(s.net)]
-        noisy_pads = [
-            p for fp in pcb.footprints for p in fp.pads
-            if NOISY_NET_RE.match(p.net) and any(_is_copper_layer(l) for l in p.layers)
-        ]
+        noisy_by_layer: dict[str, list[tuple[str, Any, tuple[float, float, float, float]]]] = {}
+        for s in pcb.segments:
+            if _is_copper_layer(s.layer) and NOISY_NET_RE.match(s.net):
+                noisy_by_layer.setdefault(s.layer, []).append(("seg", s, _feature_aabb("seg", s)))
+        for fp in pcb.footprints:
+            for p in fp.pads:
+                if not NOISY_NET_RE.match(p.net):
+                    continue
+                pbox = _feature_aabb("pad", p)
+                for lyr in p.layers:
+                    if _is_copper_layer(lyr):
+                        noisy_by_layer.setdefault(lyr, []).append(("pad", p, pbox))
+        noisy_grids: dict[str, _SpatialGrid] = {
+            lyr: _SpatialGrid([item[2] for item in items], cell_size=max(5.0, rf_caution_mm))
+            for lyr, items in noisy_by_layer.items()
+        }
         for rnet in sorted(pcb_rf_nets):
             rf_segs = [s for s in pcb.segments if s.net == rnet and _is_copper_layer(s.layer)]
             if not rf_segs:
@@ -2906,19 +3031,31 @@ def _audit_rf_gnss_esd_impedance(
             best_loc = (0.5 * (rf_segs[0].x1 + rf_segs[0].x2), 0.5 * (rf_segs[0].y1 + rf_segs[0].y2))
             best_noise_net = ""
             best_lyr = rf_segs[0].layer
-            for rs in rf_segs:
-                for ns in noisy_segs:
-                    if ns.layer != rs.layer:
+            rf_with_boxes = [(rs, _feature_aabb("seg", rs)) for rs in rf_segs]
+            for rs, rbox in rf_with_boxes:
+                items = noisy_by_layer.get(rs.layer)
+                if not items:
+                    continue
+                grid = noisy_grids[rs.layer]
+                for idx in grid.query_radius(rbox, rf_caution_mm):
+                    nkind, nfeat, nbox = items[idx]
+                    if _aabb_min_dist(rbox, nbox) >= best_d:
                         continue
-                    d, mx, my = _pair_edge_distance("seg", rs, "seg", ns)
+                    d, mx, my = _pair_edge_distance("seg", rs, nkind, nfeat)
                     if d < best_d:
-                        best_d, best_loc, best_noise_net, best_lyr = d, (mx, my), ns.net, rs.layer
-                for np in noisy_pads:
-                    if rs.layer not in np.layers:
+                        best_d, best_loc, best_noise_net, best_lyr = d, (mx, my), nfeat.net, rs.layer
+            if not best_noise_net:
+                # Fallback: AABB-pruned exact minimum distance when all noisy nets lie beyond rf_caution_mm
+                for rs, rbox in rf_with_boxes:
+                    items = noisy_by_layer.get(rs.layer)
+                    if not items:
                         continue
-                    d, mx, my = _pair_edge_distance("seg", rs, "pad", np)
-                    if d < best_d:
-                        best_d, best_loc, best_noise_net, best_lyr = d, (mx, my), np.net, rs.layer
+                    for nkind, nfeat, nbox in items:
+                        if _aabb_min_dist(rbox, nbox) >= best_d:
+                            continue
+                        d, mx, my = _pair_edge_distance("seg", rs, nkind, nfeat)
+                        if d < best_d:
+                            best_d, best_loc, best_noise_net, best_lyr = d, (mx, my), nfeat.net, rs.layer
             if best_noise_net:
                 checks += 1
                 if best_d < rf_fail_mm - 1e-9:
@@ -3562,6 +3699,25 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
     ]
     if sch is not None and sch.unlinked_symbols:
         notes.append(f"Symbols missing lib_symbols definitions (no pins inferred): {', '.join(sch.unlinked_symbols)}")
+    if sch is not None and sch.sheets:
+        sheet_labels = [s.file or s.name or f"sheet_{i + 1}" for i, s in enumerate(sch.sheets)]
+        notes.append(
+            f"Schematic contains {len(sch.sheets)} hierarchical child sheet(s) ({', '.join(sheet_labels)}) "
+            "not traversed by single-file audit; audit each sub-sheet individually."
+        )
+        findings.append(
+            _make_finding(
+                "SCH_HIERARCHICAL_SHEETS_UNAUDITED",
+                "schematic_hierarchy",
+                "CAUTION",
+                "sch",
+                f"Schematic references {len(sch.sheets)} hierarchical child sheet(s) ({', '.join(sheet_labels)}) that were not audited in this single-file pass.",
+                "Run kicad_audit.py on each child .kicad_sch file (or flatten/export hierarchy) to avoid unverified sub-circuits.",
+                "verified_reference",
+                "KiCad hierarchical schematic format",
+                references=sheet_labels,
+            )
+        )
 
     categories: dict[str, Any] = {
         "power_traces_vias": _audit_power_traces_vias(pcb, copper_oz, thresholds, power_nets_cfg, findings),
@@ -3611,6 +3767,7 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
             "pcb_version": pcb.version if pcb else None,
             "sch_path": args.sch,
             "sch_version": sch.version if sch else None,
+            "sch_sheet_count": len(sch.sheets) if sch else 0,
             "mcu_requested": mcu_req,
             "mcu_detected": mcu_det,
             "mcu_effective": mcu_eff,
@@ -3677,6 +3834,8 @@ def run_inspect(args: argparse.Namespace) -> dict[str, Any]:
             "named_nets": named_nets,
             "dnp_symbols": sch.dnp_symbols,
             "unlinked_symbols": sch.unlinked_symbols,
+            "sheet_count": len(sch.sheets),
+            "child_sheets": [{"name": s.name, "file": s.file} for s in sch.sheets],
         }
     return _sanitize_json(out)
 
@@ -3743,7 +3902,7 @@ def format_inspect_report(res: dict[str, Any]) -> str:
         lines.extend([
             f"SCH Version   : {s['version']}",
             f"SCH MCU       : {s['mcu_detected']}",
-            f"SCH Elements  : {s['symbol_count']} symbols, {s['wire_count']} wires, {s['label_count']} labels, {s['named_net_count']} named nets",
+            f"SCH Elements  : {s['symbol_count']} symbols, {s['wire_count']} wires, {s['label_count']} labels, {s['named_net_count']} named nets, {s['sheet_count']} child sheets",
         ])
     return "\n".join(lines)
 

@@ -590,6 +590,7 @@ def decode_ulog_stream(
     bat_instance: int | None = None,
     ekf_instance: int | None = None,
     gnss_instance: int | None = None,
+    allow_truncated_eof: bool = False,
 ) -> DecodedBinaryLog:
     """Decode PX4 ULog v1 (.ulg) binary stream into normalized DecodedBinaryLog."""
     _validate_instance_arg(imu_instance, "imu")
@@ -623,6 +624,8 @@ def decode_ulog_stream(
     dropout_total_ms = 0
     unknown_msg_types: set[str] = set()
     data_messages_seen = 0
+    truncated_eof_salvaged = False
+    truncated_eof_bytes_discarded = 0
 
     prev_times: dict[tuple[str, int], float] = {}
     row_counts: dict[tuple[str, int], int] = {}
@@ -660,6 +663,10 @@ def decode_ulog_stream(
         if not hdr:
             break
         if len(hdr) < 3:
+            if allow_truncated_eof and data_messages_seen > 0:
+                truncated_eof_salvaged = True
+                truncated_eof_bytes_discarded = len(hdr)
+                break
             raise BinaryDecodeError(
                 f"Truncated ULog message header in '{source_label}' at offset {hdr_off}: got {len(hdr)} byte(s)."
             )
@@ -672,6 +679,10 @@ def decode_ulog_stream(
         msg_type = chr(msg_type_int)
         payload = _read_exact(stream, msg_size)
         if len(payload) < msg_size:
+            if allow_truncated_eof and data_messages_seen > 0:
+                truncated_eof_salvaged = True
+                truncated_eof_bytes_discarded = 3 + len(payload)
+                break
             raise BinaryDecodeError(
                 f"Truncated ULog message '{msg_type}' payload in '{source_label}' at offset {hdr_off}: "
                 f"expected {msg_size} bytes, got {len(payload)}."
@@ -1188,6 +1199,8 @@ def decode_ulog_stream(
         "dropout_count": dropout_count,
         "dropout_total_ms": dropout_total_ms,
         "unknown_msg_types": sorted(unknown_msg_types),
+        "truncated_eof_salvaged": truncated_eof_salvaged,
+        "truncated_eof_bytes_discarded": truncated_eof_bytes_discarded,
     }
     return DecodedBinaryLog(
         mode="px4_ulog",
@@ -1302,6 +1315,7 @@ def decode_dataflash_stream(
     bat_instance: int | None = None,
     ekf_instance: int | None = None,
     gnss_instance: int | None = None,
+    allow_truncated_eof: bool = False,
 ) -> DecodedBinaryLog:
     """Decode ArduPilot DataFlash (.bin) binary stream into normalized DecodedBinaryLog."""
     del total_size  # accepted for symmetric decoder API
@@ -1322,6 +1336,9 @@ def decode_dataflash_stream(
     fmt_defs_seen = 0
     messages_seen = 0
     skipped_messages = 0
+    skipped_unknown_fmt_types: set[str] = set()
+    truncated_eof_salvaged = False
+    truncated_eof_bytes_discarded = 0
     pos = 0
     first_msg = True
 
@@ -1354,6 +1371,10 @@ def decode_dataflash_stream(
         if not hdr:
             break
         if len(hdr) < 3:
+            if allow_truncated_eof and messages_seen > 0:
+                truncated_eof_salvaged = True
+                truncated_eof_bytes_discarded = len(hdr)
+                break
             raise BinaryDecodeError(
                 f"Truncated DataFlash message header in '{source_label}' at offset {hdr_off}: got {len(hdr)} byte(s)."
             )
@@ -1371,6 +1392,10 @@ def decode_dataflash_stream(
         if msg_type == DATAFLASH_FMT_TYPE:
             payload = _read_exact(stream, 86)
             if len(payload) < 86:
+                if allow_truncated_eof and messages_seen > 0:
+                    truncated_eof_salvaged = True
+                    truncated_eof_bytes_discarded = 3 + len(payload)
+                    break
                 raise BinaryDecodeError(
                     f"Truncated DataFlash FMT payload in '{source_label}' at offset {hdr_off}: "
                     f"expected 86 bytes, got {len(payload)}."
@@ -1385,7 +1410,22 @@ def decode_dataflash_stream(
                 raise BinaryDecodeError(
                     f"Empty DataFlash FMT Name for Type {def_type} at offset {hdr_off}."
                 )
-            compiled = _compile_df_format(def_type, def_len, def_name, def_fmt, def_cols)
+            if def_len < 3:
+                raise BinaryDecodeError(
+                    f"Invalid DataFlash FMT Length {def_len} for '{def_name}' (Type {def_type}); must be >= 3."
+                )
+            if def_name not in _DF_TARGET_MSGS and any(ch not in DATAFLASH_FMT_TABLE for ch in def_fmt):
+                compiled = _DFFormat(
+                    msg_type=def_type,
+                    length=def_len,
+                    name=def_name,
+                    fmt=def_fmt,
+                    columns=def_cols,
+                    col_specs={},
+                )
+                skipped_unknown_fmt_types.add(def_name)
+            else:
+                compiled = _compile_df_format(def_type, def_len, def_name, def_fmt, def_cols)
             existing = formats.get(def_type)
             if existing is not None:
                 if (
@@ -1412,6 +1452,10 @@ def decode_dataflash_stream(
         payload_len = fmt.length - 3
         payload = _read_exact(stream, payload_len)
         if len(payload) < payload_len:
+            if allow_truncated_eof and messages_seen > 0:
+                truncated_eof_salvaged = True
+                truncated_eof_bytes_discarded = 3 + len(payload)
+                break
             raise BinaryDecodeError(
                 f"Truncated DataFlash '{fmt.name}' payload in '{source_label}' at offset {hdr_off}: "
                 f"expected {payload_len} bytes, got {len(payload)}."
@@ -1759,6 +1803,9 @@ def decode_dataflash_stream(
         "registered_types_count": len(formats),
         "messages_count": messages_seen,
         "skipped_messages_count": skipped_messages,
+        "skipped_unknown_fmt_types": sorted(skipped_unknown_fmt_types),
+        "truncated_eof_salvaged": truncated_eof_salvaged,
+        "truncated_eof_bytes_discarded": truncated_eof_bytes_discarded,
     }
     return DecodedBinaryLog(
         mode="ardupilot_dataflash",
