@@ -94,12 +94,20 @@ def parse_frontmatter(md_path: Path) -> tuple[dict[str, Any], str]:
     return data, body
 
 
-def run_cmd(cmd: list[str], stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+def run_cmd(
+    cmd: list[str],
+    stdin_text: str | None = None,
+    *,
+    timeout: float = 30.0,
+    cwd: str | Path | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
         input=stdin_text,
         text=True,
         capture_output=True,
         check=False,
+        timeout=timeout,
+        cwd=str(cwd) if cwd is not None else None,
     )
 
