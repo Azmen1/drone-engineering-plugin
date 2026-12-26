@@ -185,10 +185,11 @@ def check_uav_exporter() -> None:
         assert abs(i_comp["izz"] - ref_i["Izz"]) < 1e-5, (preset, i_comp["izz"], ref_i["Izz"])
         assert max(abs(i_comp["ixy"]), abs(i_comp["ixz"]), abs(i_comp["iyz"])) < 1e-5, (preset, i_comp)
 
-        # T4: CW/CCW turning direction & PX4 KM sign + hover yaw balance
+        # T4: CW/CCW turning direction & PX4 KM sign + independent trim torque yaw balance
         px4_p = parse_px4_params(px4_txt)
         assert int(px4_p["CA_ROTOR_COUNT"]) == n
         yaw_sum = 0.0
+        yaw_trim_sum = 0.0
         for idx, (r, plug) in enumerate(zip(active_rotors, plugins)):
             tdir = plug.findtext("turningDirection")
             km_signed = px4_p[f"CA_ROTOR{idx}_KM"]
@@ -199,7 +200,9 @@ def check_uav_exporter() -> None:
                 assert tdir == "cw" and km_signed < 0.0, (preset, idx, tdir, km_signed)
             assert abs(abs(km_signed) - km_sdf) < 1e-6
             yaw_sum += km_signed * trim["rotors"][idx]["thrust_n"]
+            yaw_trim_sum += r["spin"] * trim["rotors"][idx]["torque_nm"]
         assert abs(yaw_sum) < 1e-3, f"{preset}: unbalanced yaw torque {yaw_sum}"
+        assert abs(yaw_trim_sum) < 1e-3, f"{preset}: unbalanced independent trim yaw {yaw_trim_sum}"
 
         # T5: Physical coherence (k_F, k_M, coax differential, PX4 V/cell, ArduPilot frame & MOT_THST_HOVER)
         p0 = plugins[0]
@@ -847,4 +850,103 @@ def check_battery_optimizer() -> None:
         assert d09_r["feasible"] is False, d09_r
         assert any("low soc" in r.lower() and "continuous rating" in r.lower() for r in d09_r["rejection_reasons"]), d09_r["rejection_reasons"]
         assert any("v_bus_min_v" in r.lower() for r in d09_r["rejection_reasons"]), d09_r["rejection_reasons"]
+
+    # Wave 4 regressions: G-04b/c, G-05b, G-07c, CLI overrides, MAX_PACK_CELLS, 50k sweep cap, 10 MB JSON cap
+    exp_script = str(ROOT / "skills/flight-software-sitl/scripts/uav_export.py")
+    sim_script = str(ROOT / "skills/uav-flight-physics-sim/scripts/uav_physics_sim.py")
+    spec_sim = importlib.util.spec_from_file_location("_w4_exp_sim", sim_script)
+    assert spec_sim is not None and spec_sim.loader is not None
+    sim_mod = importlib.util.module_from_spec(spec_sim)
+    spec_sim.loader.exec_module(sim_mod)
+
+    q_env_null = sim_mod.get_preset("quad")
+    q_env_null["environment"] = None
+    p_en = run_cmd([*py, exp_script, "--config", "-", "--format", "sdf"], stdin_text=json.dumps(q_env_null))
+    assert p_en.returncode == 0 and "<sdf" in p_en.stdout, p_en.stderr
+
+    q_bat_null = sim_mod.get_preset("quad")
+    q_bat_null["battery"] = None
+    p_bn = run_cmd([*py, exp_script, "--config", "-", "--format", "sdf"], stdin_text=json.dumps(q_bat_null))
+    assert p_bn.returncode == 2 and "Traceback" not in p_bn.stderr and "AttributeError" not in p_bn.stderr, p_bn.stderr
+
+    p_mc = run_cmd([*py, exp_script, "--preset", "quad", "--format", "sdf", "--moment-constant", "1e-7"])
+    assert p_mc.returncode == 0 and "<momentConstant>1.000000e-07</momentConstant>" in p_mc.stdout, p_mc.stderr
+    q_micro_004 = sim_mod.get_preset("quad")
+    q_micro_004["components"] = [{"name": "micro", "mass_g": 0.04, "x_mm": 0.0, "y_mm": 0.0, "z_mm": 0.0}]
+    q_micro_004["payload"] = {"mass_g": 0.0}
+    r_004 = sim_mod.solve_static_trim(q_micro_004)
+    assert r_004["mass"]["auw_kg"] > 0.0, r_004["mass"]
+
+    q_micro = sim_mod.get_preset("quad")
+    q_micro["components"] = [{"name": "micro", "mass_g": 5.0, "x_mm": 0.0, "y_mm": 0.0, "z_mm": 0.0, "dims_mm": [20.0, 20.0, 5.0]}]
+    q_micro["payload"] = {"mass_g": 0.0}
+    p_micro = run_cmd([*py, exp_script, "--config", "-", "--format", "sdf"], stdin_text=json.dumps(q_micro))
+    assert p_micro.returncode == 0, p_micro.stderr
+    micro_root = ET.fromstring(p_micro.stdout)
+    assert float(micro_root.find(".//link[@name='base_link']/inertial/mass").text) > 0.0
+    assert float(micro_root.find(".//link[@name='base_link']/inertial/inertia/ixx").text) > 0.0
+    r0_mass_txt = micro_root.find(".//link[@name='rotor_0']/inertial/mass").text
+    assert "e-" in r0_mass_txt and float(r0_mass_txt) > 0.0, r0_mass_txt
+
+    q_pl_null = sim_mod.get_preset("quad")
+    q_pl_null["payload"] = None
+    q_pl_null["battery"]["cells_s"] = 4
+    with tempfile.TemporaryDirectory() as w4_td:
+        sp_pl = Path(w4_td) / "pl_null.json"
+        sp_pl.write_text(json.dumps(q_pl_null), encoding="utf-8")
+        p_bpn = run_cmd([*py, bo_script, "evaluate", "--uav-sim-config", str(sp_pl), "--cell", "p45b", "--json"])
+        assert p_bpn.returncode == 0, p_bpn.stderr
+        d_bpn = parse_strict(p_bpn.stdout)["candidate"]
+        assert d_bpn["cells_s"] == 4, d_bpn
+
+    for dbl_args in (
+        ["sweep", "--config", "-", "--cell-json", "-"],
+        ["sweep", "--config", "-", "--from-log-json", "-"],
+    ):
+        p_2in = run_cmd([*py, bo_script, *dbl_args], stdin_text="{}")
+        assert p_2in.returncode == 2 and "only one" in p_2in.stderr.lower(), (dbl_args, p_2in.returncode, p_2in.stderr)
+
+    p_maxs = run_cmd([*py, bo_script, "evaluate", "--cell", "p45b", "--cells-s", "65", "--parallel-p", "1"])
+    assert p_maxs.returncode == 2 and "<= 64" in p_maxs.stderr, p_maxs.stderr
+
+    cont_cfg = json.loads(json.dumps(ex_cfg))
+    cont_cfg["airframe"]["dry_contingency_pct"] = 10.0
+    d_cont = parse_strict(run_cmd(
+        [*py, bo_script, "evaluate", "--config", "-", "--cell", "p45b", "--dry-mass-g", "1000", "--json"],
+        stdin_text=json.dumps(cont_cfg),
+    ).stdout)["candidate"]
+    exp_auw_10 = 1100.0 + cont_cfg["airframe"].get("payload_mass_g", 0.0) + d_cont["pack_mass_g"]
+    # coupled structural_mass_fraction applies to total AUW
+    alpha_c = cont_cfg["airframe"]["structural_mass_fraction"]
+    assert abs(d_cont["auw_g"] - (exp_auw_10 / (1.0 - alpha_c))) < 0.2, d_cont
+
+    # 50k sweep candidate cap (30 cells * 40 S * 50 P = 60,000 > 50,000)
+    many_cells = [
+        {**lipo_cell_d09, "id": f"c_{i}", "name": f"Cell {i}"}
+        for i in range(30)
+    ]
+    many_cfg = {
+        **ex_cfg,
+        "pack": {
+            "s_values": list(range(1, 41)),
+            "p_values": list(range(1, 51)),
+        },
+    }
+    with tempfile.TemporaryDirectory() as cap_td:
+        cp_cap = Path(cap_td) / "many.json"
+        cj_cap = Path(cap_td) / "cells.json"
+        cp_cap.write_text(json.dumps(many_cfg), encoding="utf-8")
+        cj_cap.write_text(json.dumps(many_cells), encoding="utf-8")
+        p_cap = run_cmd([*py, bo_script, "sweep", "--config", str(cp_cap), "--cell-json", str(cj_cap), "--cell", "all"])
+        assert p_cap.returncode == 2 and "50000" in p_cap.stderr, (p_cap.returncode, p_cap.stderr)
+
+        big_p = Path(cap_td) / "big.json"
+        big_p.write_bytes(b" " * (10 * 1024 * 1024 + 64) + b"{}")
+        for label, cmd in (
+            ("exp_big", [*py, exp_script, "--config", str(big_p), "--format", "sdf"]),
+            ("bo_big", [*py, bo_script, "sweep", "--config", str(big_p)]),
+        ):
+            bp = run_cmd(cmd)
+            assert bp.returncode == 2 and "maximum allowed size" in bp.stderr.lower(), (label, bp.returncode, bp.stderr)
+
 

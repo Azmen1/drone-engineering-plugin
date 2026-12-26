@@ -260,11 +260,14 @@ def run_calculator_smoke_tests() -> None:
     assert div_res["ardupilot_batt_volt_mult"] == 11.0
     assert div_res["px4_bat1_v_div"] == 11.0
     assert div_res["r_top_power_mw"] > 0.0
+    assert div_res["r_bot_power_mw"] > 0.0
+    div_hot = json.loads(run_cmd([*py, pcb_script, "divider", "--v-max", "50", "--r-top-ohm", "100", "--r-bot-ohm", "100", "--json"]).stdout)
+    assert div_hot["r_bot_power_mw"] > 62.5 and any("R_bot dissipation" in w for w in div_hot["warnings"]), div_hot
 
     sh = run_cmd([*py, pcb_script, "shunt", "--current-max-a", "80", "--shunt-mohm", "1.0", "--amp-gain", "20", "--json"])
     assert sh.returncode == 0, sh.stderr
     sh_res = json.loads(sh.stdout)
-    assert sh_res["v_adc_max_v"] == 1.6 and sh_res["ardupilot_batt_amp_pervlt"] == 50.0
+    assert sh_res["v_adc_max_v"] == 1.6 and sh_res["ardupilot_batt_amp_pervlt"] == 50.0 and sh_res["px4_bat1_a_per_v"] == 50.0
     sh_hot = json.loads(run_cmd([*py, pcb_script, "shunt", "--current-max-a", "120", "--shunt-mohm", "2.0", "--amp-gain", "10", "--json"]).stdout)
     assert any("3 W" in w for w in sh_hot["warnings"]), sh_hot
     tr_hot = json.loads(run_cmd([*py, pcb_script, "trace", "--current-a", "30", "--temp-rise-c", "120", "--json"]).stdout)
@@ -654,7 +657,6 @@ def run_calculator_smoke_tests() -> None:
         assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (bad_args, bp.returncode, bp.stderr)
 
     for mut in (
-        lambda c: c.__setitem__("environment", None),
         lambda c: c.__setitem__("wiring", None),
         lambda c: c.__setitem__("battery", None),
         lambda c: c.__setitem__("rotors", True),
@@ -877,4 +879,80 @@ def run_calculator_smoke_tests() -> None:
         ("sim6", sim6.stdout),
     ):
         parse_strict_json(raw_out, raw_label)
+
+    # Wave 4 regressions: G-04 (omitted/null sections), G-06 (Python API NaN/bool/enum), 1.2 (10 MB JSON cap)
+    spec_sim_w4 = importlib.util.spec_from_file_location("_w4_sim_mod", sim_script)
+    assert spec_sim_w4 is not None and spec_sim_w4.loader is not None
+    mod_sim_w4 = importlib.util.module_from_spec(spec_sim_w4)
+    spec_sim_w4.loader.exec_module(mod_sim_w4)
+    no_af = mod_sim_w4.get_preset("quad")
+    del no_af["airframe"]
+    mod_sim_w4.validate_cfg(no_af)
+    assert mod_sim_w4.solve_static_trim(no_af)["feasible"] is True
+    assert mod_sim_w4.run_6dof_sim(no_af, duration_s=0.05, dt=0.01, gust_ms=0.0, gust_dir_deg=0.0, gust_start_s=0.0, gust_duration_s=0.0, payload_drop_s=None, csv_path=None)["feasible"] is True
+    null_af = mod_sim_w4.get_preset("quad")
+    null_af["airframe"] = None
+    assert mod_sim_w4.solve_static_trim(null_af)["feasible"] is True
+
+    pt_null_env = json.loads(json.dumps(pt_tpl))
+    pt_null_env["environment"] = None
+    pt_ne = run_cmd([*py, pt_script, "--config", "-", "--json"], stdin_text=json.dumps(pt_null_env))
+    assert pt_ne.returncode == 0, pt_ne.stderr
+    parse_strict_json(pt_ne.stdout, "W4_pt_null_env")
+    pt_null_bat = json.loads(json.dumps(pt_tpl))
+    pt_null_bat["battery"] = None
+    pt_nb = run_cmd([*py, pt_script, "--config", "-", "--json"], stdin_text=json.dumps(pt_null_bat))
+    assert pt_nb.returncode == 2 and "Traceback" not in pt_nb.stderr and "AttributeError" not in pt_nb.stderr, pt_nb.stderr
+
+    spec_ft_w4 = importlib.util.spec_from_file_location("_w4_ft_mod", ft_script)
+    assert spec_ft_w4 is not None and spec_ft_w4.loader is not None
+    mod_ft_w4 = importlib.util.module_from_spec(spec_ft_w4)
+    spec_ft_w4.loader.exec_module(mod_ft_w4)
+    for fn_label, fn_call in (
+        ("vec_nan", lambda: mod_ft_w4.convert_vec("ned", "enu", float("nan"), 0.0, 0.0)),
+        ("quat_enum", lambda: mod_ft_w4.convert_quat("NED_FRD", "enu_flu", [1.0, 0.0, 0.0, 0.0])),
+        ("quat_nan", lambda: mod_ft_w4.convert_quat("ned_frd", "enu_flu", [float("nan"), 0.0, 0.0, 0.0])),
+        ("euler_enum", lambda: mod_ft_w4.convert_euler("NED", 0.0, 0.0, 0.0, None)),
+        ("euler_nan", lambda: mod_ft_w4.convert_euler("ned_frd", float("inf"), 0.0, 0.0, None)),
+        ("b_rot_bool", lambda: mod_ft_w4.lookup_board_rot(True, None)),
+        ("lla_nan", lambda: mod_ft_w4.convert_lla(0.0, 0.0, float("nan"), "ned", 0.0, 0.0, 0.0, None, None, None, "to_local")),
+        ("lla_mode", lambda: mod_ft_w4.convert_lla(0.0, 0.0, 0.0, "ned", 0.0, 0.0, 0.0, None, None, None, "bad")),
+        ("notch_nan", lambda: mod_ft_w4.calc_notch(10000.0, 2, 14, hover_rpm=float("nan"))),
+        ("notch_bool", lambda: mod_ft_w4.calc_notch(10000.0, True, 14)),
+    ):
+        try:
+            fn_call()
+            raise AssertionError(f"Expected ValueError for {fn_label}")
+        except ValueError:
+            pass
+
+    spec_arm_w4 = importlib.util.spec_from_file_location("_w4_arm_mod", arm_script)
+    assert spec_arm_w4 is not None and spec_arm_w4.loader is not None
+    mod_arm_w4 = importlib.util.module_from_spec(spec_arm_w4)
+    spec_arm_w4.loader.exec_module(mod_arm_w4)
+    for fn_label, fn_call in (
+        ("cg_wb_nan", lambda: mod_arm_w4.compute_cg([{"name": "f", "mass_g": 100.0, "x_mm": 0, "y_mm": 0, "z_mm": 0}], wheelbase_mm=float("nan"))),
+        ("arm_torque_nan", lambda: mod_arm_w4.compute_arm(150.0, 1500.0, 3.0, "tube", 16.0, 14.0, None, None, 70.0, 500.0, 80.0, 1.55, 10000.0, 2, motor_torque_nm=float("nan"))),
+        ("arm_len_nan", lambda: mod_arm_w4.compute_arm(float("nan"), 1500.0, 3.0, "tube", 16.0, 14.0, None, None, 70.0, 500.0, 80.0, 1.55, 10000.0, 2)),
+        ("arm_blades_bool", lambda: mod_arm_w4.compute_arm(150.0, 1500.0, 3.0, "tube", 16.0, 14.0, None, None, 70.0, 500.0, 80.0, 1.55, 10000.0, True)),
+    ):
+        try:
+            fn_call()
+            raise AssertionError(f"Expected ValueError for {fn_label}")
+        except ValueError:
+            pass
+
+    # 1.2: 10 MB JSON cap across uav_physics_sim, powertrain_calc, arm_cg_calc
+    big_json_bytes = b" " * (10 * 1024 * 1024 + 64) + b"{}"
+    with tempfile.TemporaryDirectory() as big_td:
+        big_p = Path(big_td) / "big.json"
+        big_p.write_bytes(big_json_bytes)
+        for label, cmd in (
+            ("sim_big", [*py, sim_script, "trim", "--config", str(big_p)]),
+            ("pt_big", [*py, pt_script, "--config", str(big_p)]),
+            ("arm_big", [*py, arm_script, "cg", "--config", str(big_p)]),
+        ):
+            bp = run_cmd(cmd)
+            assert bp.returncode == 2 and "maximum allowed size" in bp.stderr.lower(), (label, bp.returncode, bp.stderr)
+
 

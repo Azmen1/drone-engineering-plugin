@@ -7,7 +7,10 @@ import argparse
 import json
 import math
 import sys
+from pathlib import Path
 from typing import Any
+
+MAX_JSON_BYTES = 10 * 1024 * 1024
 
 EXAMPLE_CONFIG: dict[str, Any] = {
     "name": "7-inch Endurance Mapping Quad",
@@ -228,7 +231,8 @@ def evaluate_powertrain(cfg: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("AUW must be > 0")
     auw_kg = auw_g / 1000.0
 
-    env = _require_dict(cfg.get("environment", {}), "environment")
+    env_raw = cfg.get("environment")
+    env = _require_dict({} if env_raw is None else env_raw, "environment")
     alt_m = _as_num(env.get("altitude_m", 0.0), "environment.altitude_m")
     raw_temp = env.get("temp_c")
     temp_c = _as_num(raw_temp, "environment.temp_c") if raw_temp is not None else None
@@ -236,7 +240,7 @@ def evaluate_powertrain(cfg: dict[str, Any]) -> dict[str, Any]:
     rho, a_sound, temp_local_c, isa_deviation_c = _resolve_isa(alt_m, temp_c, temp_c_mode=temp_c_mode)
     rho_ratio = rho / RHO_SL
 
-    bat = _require_dict(cfg["battery"], "battery")
+    bat = _require_dict(cfg.get("battery"), "battery")
     chem = str(bat.get("chemistry", "lipo")).lower()
     if chem not in CELL_NOMINAL_V:
         raise ValueError(f"Unsupported battery chemistry '{chem}'. Use lipo, lihv, or liion.")
@@ -555,11 +559,30 @@ def main() -> int:
         parser.error("Provide --config <file.json|-> or --example")
 
     try:
+        def _reject_json_constant(tok: str) -> Any:
+            raise ValueError(f"Non-finite JSON constant rejected: {tok}")
+
         if args.config == "-":
-            cfg = json.load(sys.stdin)
+            buf = getattr(sys.stdin, "buffer", None)
+            if buf is not None:
+                raw_bytes = buf.read(MAX_JSON_BYTES + 1)
+                if len(raw_bytes) > MAX_JSON_BYTES:
+                    raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+                raw = raw_bytes.decode("utf-8")
+            else:
+                raw = sys.stdin.read(MAX_JSON_BYTES + 1)
+                if len(raw.encode("utf-8")) > MAX_JSON_BYTES:
+                    raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
         else:
-            with open(args.config, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
+            p = Path(args.config)
+            if p.stat().st_size > MAX_JSON_BYTES:
+                raise ValueError(f"JSON file '{args.config}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+            with p.open("rb") as f:
+                raw_bytes = f.read(MAX_JSON_BYTES + 1)
+            if len(raw_bytes) > MAX_JSON_BYTES:
+                raise ValueError(f"JSON file '{args.config}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+            raw = raw_bytes.decode("utf-8")
+        cfg = json.loads(raw, parse_constant=_reject_json_constant)
         _ensure_finite_json(cfg)
         res = _normalize_zero(evaluate_powertrain(cfg))
         _ensure_finite_json(res, "result")

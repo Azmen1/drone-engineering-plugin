@@ -225,6 +225,10 @@ def calc_divider(
     r_top_ohm = _check_finite_num(r_top_ohm, "r_top_ohm")
     r_bot_ohm = _check_finite_num(r_bot_ohm, "r_bot_ohm")
     adc_max_v = _check_finite_num(adc_max_v, "adc_max_v")
+    if isinstance(adc_bits, bool) or not isinstance(adc_bits, int):
+        raise ValueError(f"adc_bits must be an integer, got {adc_bits!r}")
+    if cells_s is not None and (isinstance(cells_s, bool) or not isinstance(cells_s, int)):
+        raise ValueError(f"cells_s must be an integer, got {cells_s!r}")
     if v_max is not None:
         v_max = _check_finite_num(v_max, "v_max")
     if r_top_ohm <= 0 or r_bot_ohm <= 0 or adc_max_v <= 0 or adc_bits <= 0:
@@ -246,6 +250,7 @@ def calc_divider(
     i_div_a = v_max / (r_top_ohm + r_bot_ohm)
     i_div_ma = i_div_a * 1000.0
     r_top_power_mw = (i_div_a**2) * r_top_ohm * 1000.0
+    r_bot_power_mw = (i_div_a**2) * r_bot_ohm * 1000.0
     r_thev_ohm = (r_top_ohm * r_bot_ohm) / (r_top_ohm + r_bot_ohm)
     margin_v = adc_max_v - v_adc_max
     adc_res_mv_per_lsb = (adc_max_v / (2**adc_bits - 1)) * 1000.0
@@ -259,6 +264,8 @@ def calc_divider(
         warnings.append(f"Thevenin source impedance ({r_thev_ohm:.0f} ohm) > 10 kOhm; add >= 10 nF ADC shunt cap.")
     if r_top_power_mw > 62.5:
         warnings.append(f"R_top dissipation ({r_top_power_mw:.1f} mW) exceeds 50% derating for 1/8 W (0603/0805) resistor.")
+    if r_bot_power_mw > 62.5:
+        warnings.append(f"R_bot dissipation ({r_bot_power_mw:.1f} mW) exceeds 50% derating for 1/8 W (0603/0805) resistor.")
 
     return {
         "v_max_v": round(v_max, 2),
@@ -272,6 +279,7 @@ def calc_divider(
         "adc_resolution_mv_per_lsb": round(adc_res_mv_per_lsb, 3),
         "divider_current_ma": round(i_div_ma, 3),
         "r_top_power_mw": round(r_top_power_mw, 2),
+        "r_bot_power_mw": round(r_bot_power_mw, 2),
         "r_thevenin_ohm": round(r_thev_ohm, 1),
         "warnings": warnings,
     }
@@ -321,6 +329,7 @@ def calc_shunt(
         "recommended_shunt_rating_w": round(rec_rating_w, 2),
         "v_adc_max_v": round(v_adc_max_v, 3),
         "ardupilot_batt_amp_pervlt": round(amp_per_volt, 4),
+        "px4_bat1_a_per_v": round(amp_per_volt, 4),
         "warnings": warnings,
     }
 
@@ -360,13 +369,13 @@ def format_pcb_report(cmd: str, res: dict[str, Any]) -> str:
             f"=== Battery ADC Divider (V_max={res['v_max_v']} V) ===",
             f"Ratio / Scale    : {res['scale_v_per_v']} (BATT_VOLT_MULT / BAT1_V_DIV = {res['ardupilot_batt_volt_mult']})",
             f"ADC Max / Margin : {res['v_adc_max_v']} V (headroom {res['adc_headroom_v']} V, {res['adc_resolution_mv_per_lsb']} mV/LSB)",
-            f"Impedance/Power  : R_th={res['r_thevenin_ohm']} ohm | I_div={res['divider_current_ma']} mA | P_top={res['r_top_power_mw']} mW",
+            f"Impedance/Power  : R_th={res['r_thevenin_ohm']} ohm | I_div={res['divider_current_ma']} mA | P_top={res['r_top_power_mw']} mW | P_bot={res['r_bot_power_mw']} mW",
         ]
     else:
         lines = [
             f"=== Current Shunt ({res['current_max_a']} A max, {res['shunt_mohm']} mOhm, gain={res['amp_gain']}x) ===",
             f"Shunt Drop/Power : {res['v_shunt_max_mv']} mV | {res['p_loss_max_w']} W (rate >= {res['recommended_shunt_rating_w']} W)",
-            f"ADC Out / Scale  : {res['v_adc_max_v']} V max | BATT_AMP_PERVLT = {res['ardupilot_batt_amp_pervlt']}",
+            f"ADC Out / Scale  : {res['v_adc_max_v']} V max | BATT_AMP_PERVLT / BAT1_A_PER_V = {res['ardupilot_batt_amp_pervlt']}",
         ]
     warnings = res.get("warnings", [])
     if warnings:

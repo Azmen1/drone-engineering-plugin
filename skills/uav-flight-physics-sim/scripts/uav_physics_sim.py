@@ -14,6 +14,7 @@ from typing import Any
 
 G_ACCEL = 9.80665
 RHO_SL = 1.225
+MAX_JSON_BYTES = 10 * 1024 * 1024
 
 CELL_SPECS = {
     "lipo": (3.70, 3.45, 4.20),
@@ -798,7 +799,8 @@ def validate_cfg(cfg: dict[str, Any]) -> None:
     if bat.get("c_rating_burst") is not None and _as_num(bat["c_rating_burst"], "battery.c_rating_burst") <= 0.0:
         raise ValueError("battery.c_rating_burst must be > 0.")
 
-    af = _require_dict(cfg.get("airframe", {}), "airframe")
+    af_raw = cfg.get("airframe")
+    af = _require_dict({} if af_raw is None else af_raw, "airframe")
     if af.get("wheelbase_mm") is not None and _as_num(af["wheelbase_mm"], "airframe.wheelbase_mm") <= 0.0:
         raise ValueError("airframe.wheelbase_mm must be > 0.")
     if _as_num(af.get("arm_blockage_factor", 0.03), "airframe.arm_blockage_factor") < 0.0:
@@ -887,7 +889,7 @@ def solve_static_trim(
         vy_air = wind_ms * math.sin(w_rad)
         v_air_xy = math.hypot(vx_air, vy_air)
 
-    af = cfg["airframe"]
+    af = cfg.get("airframe") or {}
     pl = cfg.get("payload") or {}
     cda_f = _opt_num(af, "cd_area_front_m2", 0.02) + (_opt_num(pl, "cd_area_front_m2", 0.0) if mass_props["payload_g"] > 0 else 0.0)
     cda_s = _opt_num(af, "cd_area_side_m2", 0.02) + (_opt_num(pl, "cd_area_front_m2", 0.0) if mass_props["payload_g"] > 0 else 0.0)
@@ -1437,7 +1439,7 @@ def run_6dof_sim(
     ]
     m_rot = len(active_rotors)
 
-    af = cfg["airframe"]
+    af = cfg.get("airframe") or {}
     pl = cfg.get("payload") or {}
     pl_has_mass = trim0["mass"]["payload_g"] > 0.0
     cda_f_base = _opt_num(af, "cd_area_front_m2", 0.02)
@@ -1756,13 +1758,37 @@ def run_6dof_sim(
     }
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {token}")
+
+
+def _read_bounded_json_text(config_arg: str) -> str:
+    if config_arg == "-":
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            raw_bytes = buf.read(MAX_JSON_BYTES + 1)
+            if len(raw_bytes) > MAX_JSON_BYTES:
+                raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+            return raw_bytes.decode("utf-8")
+        raw = sys.stdin.read(MAX_JSON_BYTES + 1)
+        if len(raw.encode("utf-8")) > MAX_JSON_BYTES:
+            raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+        return raw
+    p = Path(config_arg)
+    if p.stat().st_size > MAX_JSON_BYTES:
+        raise ValueError(f"JSON file '{config_arg}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+    with p.open("rb") as f:
+        raw_bytes = f.read(MAX_JSON_BYTES + 1)
+    if len(raw_bytes) > MAX_JSON_BYTES:
+        raise ValueError(f"JSON file '{config_arg}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+    return raw_bytes.decode("utf-8")
+
+
 def load_cfg(config_arg: str | None, preset: str) -> dict[str, Any]:
     if not config_arg:
         return get_preset(preset)
-    if config_arg == "-":
-        return json.load(sys.stdin)
-    with open(config_arg, "r", encoding="utf-8") as f:
-        return json.load(f)
+    raw = _read_bounded_json_text(config_arg)
+    return json.loads(raw, parse_constant=_reject_json_constant)
 
 
 def print_trim_report(res: dict[str, Any]) -> None:

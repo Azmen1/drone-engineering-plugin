@@ -1401,3 +1401,23 @@ def check_kicad_audit() -> None:
         dt_big = _time.perf_counter() - t0_b
         assert dt_big < 0.25 and (dt_big / max(dt_small, 1e-6)) < 10.0, (dt_small, dt_big)
 
+        # Wave 4: HV filled_polygon clearance checks (vs trace, vs HV zone, and per-filled_polygon layer scoping)
+        pcb_zn_clr = write_txt("w4_zone_hv.kicad_pcb", """(kicad_pcb (version 20240108) (generator pcbnew)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "") (net 1 "VBAT") (net 2 "SDA") (net 3 "ESC_PWR")
+  (zone (net 1) (net_name "VBAT") (layers "F.Cu" "B.Cu")
+    (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))
+    (filled_polygon (layer "F.Cu") (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10))))
+  (segment (start 10.1 2) (end 10.1 8) (width 0.2) (layer "F.Cu") (net 2))
+  (segment (start 10.1 2) (end 10.1 8) (width 0.2) (layer "B.Cu") (net 2))
+  (zone (net 3) (net_name "ESC_PWR") (layer "F.Cu")
+    (polygon (pts (xy 10.05 0) (xy 15 0) (xy 15 10) (xy 10.05 10)))
+    (filled_polygon (layer "F.Cu") (pts (xy 10.05 0) (xy 15 0) (xy 15 10) (xy 10.05 10))))
+)""")
+        r_zc = run_json(["audit", "--pcb", pcb_zn_clr, "--json"], "W4_hv_zone_clr")
+        hv_viols = [f for f in r_zc["findings"] if f["rule_id"] == "HV_CLEARANCE_VIOLATION"]
+        assert any(f.get("layer") == "F.Cu" and f.get("net") == "VBAT" and "SDA" in (f.get("references") or []) for f in hv_viols), hv_viols
+        assert any(f.get("layer") == "F.Cu" and {f.get("net"), *(f.get("references") or [])} == {"VBAT", "ESC_PWR"} for f in hv_viols), hv_viols
+        assert not any(f.get("layer") == "B.Cu" and "SDA" in (f.get("references") or []) for f in hv_viols), hv_viols
+
+

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "1.0"
+MAX_JSON_BYTES = 10 * 1024 * 1024
 
 # Fundamental exact physical & geodetic constants
 C_LIGHT = 299_792_458.0  # m/s (exact SI)
@@ -394,12 +395,27 @@ def _validate_json_finite(obj: Any, path: str = "$") -> None:
 def _load_json_config(source: str) -> dict[str, Any]:
     try:
         if source == "-":
-            raw = sys.stdin.read()
+            buf = getattr(sys.stdin, "buffer", None)
+            if buf is not None:
+                raw_bytes = buf.read(MAX_JSON_BYTES + 1)
+                if len(raw_bytes) > MAX_JSON_BYTES:
+                    raise InputError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+                raw = raw_bytes.decode("utf-8")
+            else:
+                raw = sys.stdin.read(MAX_JSON_BYTES + 1)
+                if len(raw.encode("utf-8")) > MAX_JSON_BYTES:
+                    raise InputError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
         else:
             p = Path(source)
             if not p.is_file():
                 raise InputError(f"Config file not found: {source}")
-            raw = p.read_text(encoding="utf-8")
+            if p.stat().st_size > MAX_JSON_BYTES:
+                raise InputError(f"JSON file '{source}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+            with p.open("rb") as f:
+                raw_bytes = f.read(MAX_JSON_BYTES + 1)
+            if len(raw_bytes) > MAX_JSON_BYTES:
+                raise InputError(f"JSON file '{source}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+            raw = raw_bytes.decode("utf-8")
     except InputError:
         raise
     except (OSError, UnicodeDecodeError) as exc:
@@ -1597,11 +1613,14 @@ def analyze_coexistence(
     if max_ant_dim_m <= 0.0:
         raise InputError("max_ant_dim_m must be > 0.")
 
-    # Near-field / Fraunhofer check
-    lambda_tx_m = C_LIGHT / (tx_freq_mhz * 1.0e6)
-    d_reactive_m = lambda_tx_m / (2.0 * math.pi)
-    d_fraunhofer_m = (2.0 * max_ant_dim_m * max_ant_dim_m) / lambda_tx_m
-    near_field_boundary_m = max(d_reactive_m, d_fraunhofer_m)
+    # Near-field / Fraunhofer check across TX and optional TX2 (worst-case boundary)
+    nf_freqs = [tx_freq_mhz] + ([tx2_freq_mhz] if tx2_freq_mhz is not None else [])
+    nf_lambdas = [C_LIGHT / (f * 1.0e6) for f in nf_freqs]
+    lambda_tx_m = nf_lambdas[0]
+    d_reactive_m = max(lam / (2.0 * math.pi) for lam in nf_lambdas)
+    d_fraunhofer_m = max((2.0 * max_ant_dim_m * max_ant_dim_m) / lam for lam in nf_lambdas)
+    d_far_field_2lambda_m = max(2.0 * lam for lam in nf_lambdas)
+    near_field_boundary_m = max(d_fraunhofer_m, d_far_field_2lambda_m)
     near_field_warning = separation_m < near_field_boundary_m
 
     # Isolation & coupled levels (far-field Friis approximation, clamped >= 0 dB to forbid passive gain)
@@ -1613,7 +1632,7 @@ def analyze_coexistence(
     )
     oob_blocking_margin_db = gnss_oob_blocking_dbm - p_oob_coupled_dbm
 
-    gnss_ref_freq_mhz = GNSS_BANDS_MHZ["L1"]
+    gnss_ref_freq_mhz = GNSS_BANDS_MHZ["L5"]
     raw_iso_gnss_db = compute_fspl_db(sep_km, gnss_ref_freq_mhz)
     iso_gnss_db = max(0.0, raw_iso_gnss_db)
     fspl_clamped_near_field = (raw_iso_tx_db < 0.0) or (raw_iso_gnss_db < 0.0)
@@ -1757,6 +1776,7 @@ def analyze_coexistence(
             "wavelength_tx_m": lambda_tx_m,
             "d_reactive_m": d_reactive_m,
             "d_fraunhofer_m": d_fraunhofer_m,
+            "d_far_field_2lambda_m": d_far_field_2lambda_m,
             "near_field_boundary_m": near_field_boundary_m,
             "near_field_warning": near_field_warning,
         },

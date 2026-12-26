@@ -1002,6 +1002,7 @@ class PcbZone:
     has_polygon: bool
     filled_polygon_count: int
     filled_polygons: list[list[tuple[float, float]]] = dataclasses.field(default_factory=list)
+    filled_polygon_layers: list[str | None] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -1330,7 +1331,7 @@ def parse_pcb(tree: list[Any]) -> PcbBoard:
                 discovered_cu.append(vl)
         vias.append(PcbVia(resolve_net(vn), vx, vy, size, drill, vlayers))
 
-    raw_zones: list[tuple[str, list[str], bool, int, list[list[tuple[float, float]]]]] = []
+    raw_zones: list[tuple[str, list[str], bool, int, list[list[tuple[float, float]]], list[str | None]]] = []
     for zn in _children(tree, "zone"):
         znet = resolve_net(zn)
         if not znet:
@@ -1352,14 +1353,20 @@ def parse_pcb(tree: list[Any]) -> PcbBoard:
         fp_nodes = _children(zn, "filled_polygon")
         filled_cnt = len(fp_nodes)
         filled_polys: list[list[tuple[float, float]]] = []
+        filled_poly_layers: list[str | None] = []
         for fpn in fp_nodes:
             pts_node = _first_child(fpn, "pts")
             if pts_node is None:
                 continue
             pts_xy = [_parse_xy(p, "filled_polygon.xy") for p in _children(pts_node, "xy")]
             if len(pts_xy) >= 3:
+                fp_lyn = _first_child(fpn, "layer")
+                fp_lyr = _atom_str(fp_lyn[1]) if fp_lyn and len(fp_lyn) >= 2 else None
+                if fp_lyr and _is_copper_layer(fp_lyr):
+                    discovered_cu.append(fp_lyr)
                 filled_polys.append(pts_xy)
-        raw_zones.append((znet, zlayers, has_poly, filled_cnt, filled_polys))
+                filled_poly_layers.append(fp_lyr)
+        raw_zones.append((znet, zlayers, has_poly, filled_cnt, filled_polys, filled_poly_layers))
 
     # Collect raw pad layer names before finalizing canonical copper stackup order
     for fn in _children(tree, "footprint"):
@@ -1374,8 +1381,15 @@ def parse_pcb(tree: list[Any]) -> PcbBoard:
     copper_names = _canonical_copper_layers(stackup.copper_layer_order, discovered_cu)
 
     zones: list[PcbZone] = [
-        PcbZone(znet, _extract_copper_layers_from_wildcard(zlayers, copper_names), has_poly, filled_cnt, filled_polys)
-        for znet, zlayers, has_poly, filled_cnt, filled_polys in raw_zones
+        PcbZone(
+            znet,
+            _extract_copper_layers_from_wildcard(zlayers, copper_names),
+            has_poly,
+            filled_cnt,
+            filled_polys,
+            filled_poly_layers,
+        )
+        for znet, zlayers, has_poly, filled_cnt, filled_polys, filled_poly_layers in raw_zones
     ]
 
     footprints: list[PcbFootprint] = []
@@ -2084,6 +2098,8 @@ def _pad_distance_to_pad(p1: PcbPad, p2: PcbPad) -> tuple[float, float, float]:
 
 
 def _feature_distance_to_pt(feat_kind: str, feat: Any, px: float, py: float, pr: float) -> tuple[float, float, float]:
+    if feat_kind == "zone_poly":
+        return _polygon_distance_to_circle(feat, px, py, pr)
     if feat_kind == "seg":
         cx, cy, d = _closest_pt_on_seg(px, py, feat.x1, feat.y1, feat.x2, feat.y2)
         return (max(0.0, d - 0.5 * feat.width - pr), 0.5 * (px + cx), 0.5 * (py + cy))
@@ -2102,6 +2118,10 @@ def _feature_distance_to_pt(feat_kind: str, feat: Any, px: float, py: float, pr:
 
 def _feature_aabb(kind: str, feat: Any) -> tuple[float, float, float, float]:
     """Conservative axis-aligned bounding box (guaranteed enclosing)."""
+    if kind == "zone_poly":
+        xs = [p[0] for p in feat]
+        ys = [p[1] for p in feat]
+        return (min(xs), min(ys), max(xs), max(ys))
     if kind == "seg":
         hw = 0.5 * feat.width
         return (
@@ -2201,7 +2221,104 @@ class _SpatialGrid:
         return out
 
 
+def _polygon_distance_to_seg(poly: list[tuple[float, float]], seg: PcbSegment) -> tuple[float, float, float]:
+    hw = 0.5 * seg.width
+    if _point_in_polygon(seg.x1, seg.y1, poly) or _point_in_polygon(seg.x2, seg.y2, poly):
+        mx, my = (seg.x1, seg.y1) if _point_in_polygon(seg.x1, seg.y1, poly) else (seg.x2, seg.y2)
+        return (0.0, mx, my)
+    best_d = float("inf")
+    best_loc = (0.5 * (seg.x1 + seg.x2), 0.5 * (seg.y1 + seg.y2))
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        d, mx, my = _dist_seg_seg(seg.x1, seg.y1, seg.x2, seg.y2, x1, y1, x2, y2)
+        if d < best_d:
+            best_d = d
+            best_loc = (mx, my)
+            if best_d == 0.0:
+                break
+    return (max(0.0, best_d - hw), best_loc[0], best_loc[1])
+
+
+def _polygon_distance_to_via(poly: list[tuple[float, float]], via: PcbVia) -> tuple[float, float, float]:
+    return _polygon_distance_to_circle(poly, via.x, via.y, 0.5 * via.size)
+
+
+def _polygon_distance_to_pad(poly: list[tuple[float, float]], pad: PcbPad) -> tuple[float, float, float]:
+    is_box = pad.shape in ("rect", "roundrect", "trapezoid", "custom") or (
+        pad.shape == "oval" and abs(pad.size_x - pad.size_y) > 1e-6
+    )
+    if not is_box:
+        return _polygon_distance_to_circle(poly, pad.x, pad.y, 0.5 * max(pad.size_x, pad.size_y))
+    if _point_in_polygon(pad.x, pad.y, poly):
+        return (0.0, pad.x, pad.y)
+    # Check if any polygon vertex falls inside the pad OBB
+    rad = math.radians(-pad.rot_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    hx, hy = 0.5 * pad.size_x, 0.5 * pad.size_y
+    for px, py in poly:
+        lx = (px - pad.x) * ca - (py - pad.y) * sa
+        ly = (px - pad.x) * sa + (py - pad.y) * ca
+        if abs(lx) <= hx and abs(ly) <= hy:
+            return (0.0, px, py)
+    best_d = float("inf")
+    best_loc = (pad.x, pad.y)
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        d, mx, my = _dist_seg_obb(x1, y1, x2, y2, pad.x, pad.y, pad.size_x, pad.size_y, pad.rot_deg)
+        if d < best_d:
+            best_d = d
+            best_loc = (mx, my)
+            if best_d == 0.0:
+                break
+    return (max(0.0, best_d), best_loc[0], best_loc[1])
+
+
+def _polygon_distance_to_polygon(
+    poly1: list[tuple[float, float]], poly2: list[tuple[float, float]]
+) -> tuple[float, float, float]:
+    for px, py in poly1:
+        if _point_in_polygon(px, py, poly2):
+            return (0.0, px, py)
+    for px, py in poly2:
+        if _point_in_polygon(px, py, poly1):
+            return (0.0, px, py)
+    best_d = float("inf")
+    best_loc = (poly1[0][0], poly1[0][1])
+    n1, n2 = len(poly1), len(poly2)
+    for i in range(n1):
+        ax1, ay1 = poly1[i]
+        ax2, ay2 = poly1[(i + 1) % n1]
+        for j in range(n2):
+            bx1, by1 = poly2[j]
+            bx2, by2 = poly2[(j + 1) % n2]
+            d, mx, my = _dist_seg_seg(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2)
+            if d < best_d:
+                best_d = d
+                best_loc = (mx, my)
+                if best_d == 0.0:
+                    return (0.0, mx, my)
+    return (max(0.0, best_d), best_loc[0], best_loc[1])
+
+
 def _pair_edge_distance(k1: str, f1: Any, k2: str, f2: Any) -> tuple[float, float, float]:
+    if k1 == "zone_poly" and k2 == "zone_poly":
+        return _polygon_distance_to_polygon(f1, f2)
+    if k1 == "zone_poly" and k2 == "seg":
+        return _polygon_distance_to_seg(f1, f2)
+    if k1 == "seg" and k2 == "zone_poly":
+        return _polygon_distance_to_seg(f2, f1)
+    if k1 == "zone_poly" and k2 == "via":
+        return _polygon_distance_to_via(f1, f2)
+    if k1 == "via" and k2 == "zone_poly":
+        return _polygon_distance_to_via(f2, f1)
+    if k1 == "zone_poly" and k2 == "pad":
+        return _polygon_distance_to_pad(f1, f2)
+    if k1 == "pad" and k2 == "zone_poly":
+        return _polygon_distance_to_pad(f2, f1)
     if k1 == "seg" and k2 == "seg":
         d, mx, my = _dist_seg_seg(f1.x1, f1.y1, f1.x2, f1.y2, f2.x1, f2.y1, f2.x2, f2.y2)
         return (max(0.0, d - 0.5 * (f1.width + f2.width)), mx, my)
@@ -2641,6 +2758,17 @@ def _audit_hv_clearance_mounting(
                 continue
             for lyr in _pad_effective_copper_layers(pad, pcb.copper_layers):
                 features_by_layer.setdefault(lyr, []).append((pad.net, "pad", pad))
+    for z in pcb.zones:
+        if not z.net or not z.filled_polygons or not _is_power_net_name(z.net, power_nets_cfg):
+            continue
+        fallback_layers = [l for l in z.layers if _is_copper_layer(l)]
+        for idx, poly in enumerate(z.filled_polygons):
+            if len(poly) < 3:
+                continue
+            fp_lyr = z.filled_polygon_layers[idx] if idx < len(z.filled_polygon_layers) else None
+            target_layers = [fp_lyr] if (fp_lyr and _is_copper_layer(fp_lyr)) else fallback_layers
+            for lyr in target_layers:
+                features_by_layer.setdefault(lyr, []).append((z.net, "zone_poly", poly))
 
     hv_nets = {
         n for items in features_by_layer.values() for n, _, _ in items if _is_power_net_name(n, power_nets_cfg)
@@ -2816,22 +2944,6 @@ def _audit_hv_clearance_mounting(
                 best_loc = (mx, my)
                 best_net = hn
                 best_vmax = float(ncfg.get("v_max_v", default_v))
-        for z in pcb.zones:
-            if z.net not in hv_nets or not z.filled_polygons:
-                continue
-            for poly in z.filled_polygons:
-                xs = [p[0] for p in poly]
-                ys = [p[1] for p in poly]
-                pbox = (min(xs), min(ys), max(xs), max(ys))
-                if _aabb_min_dist(mh_box, pbox) >= best_dist:
-                    continue
-                d, mx, my = _polygon_distance_to_circle(poly, hx, hy, r_hole)
-                if d < best_dist:
-                    ncfg = _lookup_power_net_cfg(z.net, power_nets_cfg)
-                    best_dist = d
-                    best_loc = (mx, my)
-                    best_net = z.net
-                    best_vmax = float(ncfg.get("v_max_v", default_v))
         if best_net:
             checks += 1
             _, c_uncoated = required_clearance(best_vmax, "F.Cu")

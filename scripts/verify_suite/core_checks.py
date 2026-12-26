@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import py_compile
@@ -411,4 +412,19 @@ def check_hooks_and_safety_gate() -> None:
 
         fw_rule_fm, _ = parse_frontmatter(ROOT / "rules" / "flight-firmware-safety.md")
         assert "**/*.param" in fw_rule_fm["globs"], fw_rule_fm["globs"]
+
+        # Wave 4: AST standalone import check across skills/*/scripts/*.py (stdlib or same-dir sibling only)
+        stdlib_names = set(getattr(sys, "stdlib_module_names", ()))
+        for sp in sorted((ROOT / "skills").glob("*/scripts/*.py")):
+            siblings = {p.stem for p in sp.parent.glob("*.py")}
+            tree = ast.parse(sp.read_text(encoding="utf-8"), filename=str(sp))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        assert top in stdlib_names or top in siblings, (sp, top)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top = node.module.split(".", 1)[0]
+                    assert top in stdlib_names or top in siblings, (sp, top)
+
 

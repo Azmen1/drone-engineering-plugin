@@ -28,7 +28,7 @@ $$r_1(d_1) = \sqrt{\frac{\lambda\, d_{1,\text{m}}\, d_{2,\text{m}}}{D_{\text{m}}
 $$d_{\text{horizon,m}} = \sqrt{2 k R_E h_{\text{tx}}} + \sqrt{2 k R_E h_{\text{rx}}}\ [\text{m}]$$
 
 - Required clearance defaults to `60%` of $r_1$ (`min_fresnel_clearance_fraction = 0.60`).
-- Flat-earth **ground grazing check** evaluates $u^* = h_{\text{tx}} / (h_{\text{tx}} + h_{\text{rx}})$ when both heights are $> 0$. If either antenna is at `0.0 m AGL`, `clearance_fraction` is assigned `0.0` directly (without dividing by $r_1 = 0$) and `grazing_warning = true`.
+- Curved-Earth ($k = 4/3$) **ground grazing check** solves for the minimum normalized clearance fraction along the link via bisection when both antennas are $> 0\text{ m AGL}$. If either antenna is at `0.0 m AGL`, `clearance_fraction` is assigned `0.0` directly (without dividing by $r_1 = 0$) and `grazing_warning = true`.
 
 ## 2. Preset Provenance & Initial Estimates
 
@@ -62,9 +62,9 @@ Checks compare **effective `eirp_dbm`** (reporting `tx_plus_gain_dbm` separately
 
 ## 5. Onboard RF / GNSS Coexistence & EMI Checklist
 - **Reference sources:** `u-blox ZED-F9P Integration Manual (UBX-18010802, R02)` §8.9, `Spanghero et al. (arXiv:2405.07611)`, and `Pixhawk Radio Interface Standard (DS-017)` (`10–20 V` Ethernet radio envelope context).
-- **Spectral checks:** TX harmonics (`1st–5th`), **IMD2** ($|f_1 \pm f_2|$), and **IMD3** ($|2f_1 - f_2|$, $|2f_2 - f_1|$) against GNSS L1 (`1575.42 MHz`), L2 (`1227.60 MHz`), and L5 (`1176.45 MHz`).
+- **Spectral checks:** TX harmonics (`1st–5th`), **IMD2** ($|f_1 \pm f_2|$), and **IMD3** difference and sum products ($|2f_1 - f_2|$, $|2f_2 - f_1|$, $2f_1 + f_2$, $2f_2 + f_1$) against GNSS L1 (`1575.42 MHz`), L2 (`1227.60 MHz`), and L5 (`1176.45 MHz`).
 - **Coupling & thresholds:**
-  - Near-field boundary: $d_{\text{nf}} = \max(\lambda / (2\pi), 2 D_{\text{ant}}^2 / \lambda)$.
+  - Near-field / far-field boundary: $d_{\text{nf}} = \max(2 D_{\text{ant}}^2 / \lambda, 2\lambda)$, evaluated as the worst case across TX and optional TX2 (far-field FSPL is clamped $\ge 0\text{ dB}$ inside the near field to forbid passive gain).
   - OOB blocking estimate vs. `--gnss-oob-blocking-dbm` (default `-20.0 dBm`, initial estimate `[-30, 0] dBm`).
-  - In-band GNSS spurious power at L1 (`1575.42 MHz`) vs. `--gnss-jam-threshold-dbm` (default `-130.0 dBm`, initial estimate `[-140, -110] dBm`), using explicit `--spurious-rejection-db`, `--tx-spur-gain-dbi`, and `--gnss-inband-gain-dbi`.
+  - In-band GNSS spurious power at worst-case L5 (`1176.45 MHz`, lowest FSPL) vs. `--gnss-jam-threshold-dbm` (default `-130.0 dBm`, initial estimate `[-140, -110] dBm`), using explicit `--spurious-rejection-db`, `--tx-spur-gain-dbi`, and `--gnss-inband-gain-dbi`.
 - **Hardware mitigations:** monitor `UBX-MON-RF` during bench TX sweeps; fit low-capacitance RF ESD (`PESD0402-140`, `0.25 pF`); keep 50 Ω controlled-impedance RF traces; maximize separation from VTX/ESC/DC-DC/USB3 noise sources.

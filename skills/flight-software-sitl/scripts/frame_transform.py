@@ -86,11 +86,29 @@ def rot_to_rpy_deg(r: tuple[tuple[float, ...], ...]) -> tuple[float, float, floa
     return (math.degrees(roll), math.degrees(pitch), math.degrees(yaw))
 
 
+def _check_finite_num(val: Any, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{label} must be a finite number, got {val!r}.")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{label} must be finite, got {val!r}.")
+    return fval
+
+
+def _check_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{label} must be an integer, got {val!r}.")
+    return val
+
+
 def convert_vec(src: str, dst: str, x: float, y: float, z: float) -> dict[str, Any]:
     world = {"ned", "enu"}
     body = {"frd", "flu"}
     if not ((src in world and dst in world) or (src in body and dst in body)):
         raise ValueError(f"Cannot convert directly between {src} and {dst} (must both be world or both body).")
+    x = _check_finite_num(x, "x")
+    y = _check_finite_num(y, "y")
+    z = _check_finite_num(z, "z")
 
     if src == dst:
         ox, oy, oz = x, y, z
@@ -103,12 +121,16 @@ def convert_vec(src: str, dst: str, x: float, y: float, z: float) -> dict[str, A
 
 
 def convert_quat(src: str, dst: str, q_vals: list[float]) -> dict[str, Any]:
-    if len(q_vals) != 4:
+    valid_frames = ("ned_frd", "enu_flu")
+    if src not in valid_frames or dst not in valid_frames:
+        raise ValueError(f"src/dst must be one of {valid_frames}, got src={src!r}, dst={dst!r}.")
+    if not isinstance(q_vals, (list, tuple)) or len(q_vals) != 4:
         raise ValueError("Provide exactly 4 quaternion components.")
+    q_clean = [_check_finite_num(v, f"q[{i}]") for i, v in enumerate(q_vals)]
     if src == "ned_frd":
-        w, x, y, z = q_vals
+        w, x, y, z = q_clean
     else:
-        x, y, z, w = q_vals
+        x, y, z, w = q_clean
 
     r_src = quat_wxyz_to_rot(w, x, y, z)
     if src == dst:
@@ -227,24 +249,30 @@ def convert_euler(
     yaw_deg: float | None,
     q_vals: list[float] | None,
 ) -> dict[str, Any]:
+    if frame not in ("ned_frd", "enu_flu"):
+        raise ValueError(f"frame must be 'ned_frd' or 'enu_flu', got {frame!r}.")
     order = "w,x,y,z" if frame == "ned_frd" else "x,y,z,w"
     has_rpy = any(v is not None for v in (roll_deg, pitch_deg, yaw_deg))
     if q_vals is not None and has_rpy:
         raise ValueError("Provide either --q or (--roll-deg, --pitch-deg, --yaw-deg), not both.")
     if q_vals is not None:
-        if len(q_vals) != 4:
+        if not isinstance(q_vals, (list, tuple)) or len(q_vals) != 4:
             raise ValueError("Provide exactly 4 quaternion components.")
-        w, x, y, z = q_vals if frame == "ned_frd" else (q_vals[3], q_vals[0], q_vals[1], q_vals[2])
+        q_clean = [_check_finite_num(v, f"q[{i}]") for i, v in enumerate(q_vals)]
+        w, x, y, z = q_clean if frame == "ned_frd" else (q_clean[3], q_clean[0], q_clean[1], q_clean[2])
         r_mat = quat_wxyz_to_rot(w, x, y, z)
         r_deg, p_deg, y_deg = rot_to_rpy_deg(r_mat)
         return {
             "frame": frame,
             "input_order": order,
-            "quaternion": [round(v, 6) for v in q_vals],
+            "quaternion": [round(v, 6) for v in q_clean],
             "euler_deg_zyx": {"roll": round(r_deg, 3), "pitch": round(p_deg, 3), "yaw": round(y_deg, 3)},
         }
     if roll_deg is None or pitch_deg is None or yaw_deg is None:
         raise ValueError("Provide --roll-deg, --pitch-deg, and --yaw-deg, or --q.")
+    roll_deg = _check_finite_num(roll_deg, "roll_deg")
+    pitch_deg = _check_finite_num(pitch_deg, "pitch_deg")
+    yaw_deg = _check_finite_num(yaw_deg, "yaw_deg")
     r_mat = rpy_deg_to_rot(roll_deg, pitch_deg, yaw_deg)
     qw, qx, qy, qz = rot_to_quat_wxyz(r_mat)
     q_out = [qw, qx, qy, qz] if frame == "ned_frd" else [qx, qy, qz, qw]
@@ -261,6 +289,7 @@ def lookup_board_rot(enum_id: int | None, name: str | None) -> dict[str, Any]:
     if enum_id is not None and name is not None:
         raise ValueError("Provide either --id or --name, not both.")
     if enum_id is not None:
+        enum_id = _check_int(enum_id, "enum_id")
         if enum_id not in BOARD_ROTATIONS:
             raise ValueError(f"Unsupported board rotation ID {enum_id}. Known IDs: {sorted(BOARD_ROTATIONS)}")
         found_id = enum_id
@@ -305,6 +334,11 @@ def convert_lla(
     z: float | None,
     mode: str,
 ) -> dict[str, Any]:
+    lat0 = _check_finite_num(lat0, "lat0")
+    lon0 = _check_finite_num(lon0, "lon0")
+    alt0 = _check_finite_num(alt0, "alt0")
+    if mode not in ("to_local", "to_lla"):
+        raise ValueError(f"Unsupported mode '{mode}'. Use 'to_local' or 'to_lla'.")
     if not (-90.0 <= lat0 <= 90.0) or not (-180.0 <= lon0 <= 180.0):
         raise ValueError("Origin lat0 must be in [-90, 90] and lon0 in [-180, 180].")
     if frame not in ("ned", "enu"):
@@ -318,6 +352,9 @@ def convert_lla(
     if mode == "to_local":
         if lat is None or lon is None or alt is None:
             raise ValueError("Provide --lat, --lon, --alt for --to-local.")
+        lat = _check_finite_num(lat, "lat")
+        lon = _check_finite_num(lon, "lon")
+        alt = _check_finite_num(alt, "alt")
         if not (-90.0 <= lat <= 90.0) or not (-180.0 <= lon <= 180.0):
             raise ValueError("Target lat must be in [-90, 90] and lon in [-180, 180].")
         xt, yt, zt = _lla_to_ecef(lat, lon, alt)
@@ -337,6 +374,9 @@ def convert_lla(
         }
     if x is None or y is None or z is None:
         raise ValueError("Provide --x, --y, --z for --to-lla.")
+    x = _check_finite_num(x, "x")
+    y = _check_finite_num(y, "y")
+    z = _check_finite_num(z, "z")
     north, east, up = (x, y, -z) if frame == "ned" else (y, x, z)
     dx = -so * east - sl * co * north + cl * co * up
     dy = co * east - sl * so * north + cl * so * up
@@ -360,6 +400,12 @@ def calc_notch(
     hover_rpm: float | None = None,
     hover_throttle: float = 0.40,
 ) -> dict[str, Any]:
+    rpm = _check_finite_num(rpm, "rpm")
+    blades = _check_int(blades, "blades")
+    poles = _check_int(poles, "poles")
+    if hover_rpm is not None:
+        hover_rpm = _check_finite_num(hover_rpm, "hover_rpm")
+    hover_throttle = _check_finite_num(hover_throttle, "hover_throttle")
     if rpm <= 0 or blades <= 0 or poles <= 0 or poles % 2 != 0:
         raise ValueError("rpm > 0, blades > 0, and poles must be a positive even integer.")
     if hover_rpm is not None and hover_rpm <= 0:

@@ -23,6 +23,7 @@ MAX_ROTOR_MASS_FRACTION = 0.01
 MIN_ROTOR_LINK_MASS_KG = 1e-6
 ALTITUDE_MIN_M = -500.0
 ALTITUDE_MAX_M = 50000.0
+MAX_JSON_BYTES = 10 * 1024 * 1024
 
 _SIM_MODULE: Any = None
 
@@ -105,8 +106,11 @@ def _validate_cfg_strict(cfg: dict[str, Any], altitude_m: float | None) -> None:
     for i, rot in enumerate(cfg.get("rotors") or []):
         _check_mapping_nums(rot, f"rotors[{i}]", frozenset({"id", "name", "enabled", "turning_direction"}))
 
-    env = cfg.get("environment", {})
-    raw_alt = altitude_m if altitude_m is not None else (env.get("altitude_m", 0.0) if isinstance(env, dict) else 0.0)
+    env_raw = cfg.get("environment")
+    if env_raw is not None and not isinstance(env_raw, dict):
+        raise ValueError("environment must be a JSON object.")
+    env = env_raw or {}
+    raw_alt = altitude_m if altitude_m is not None else env.get("altitude_m", 0.0)
     alt = _reject_bool_num(raw_alt, "environment.altitude_m" if altitude_m is None else "--altitude-m")
     if not (ALTITUDE_MIN_M <= alt <= ALTITUDE_MAX_M):
         raise ValueError(f"altitude_m must be in [{ALTITUDE_MIN_M:g}, {ALTITUDE_MAX_M:g}] m, got {alt!r}.")
@@ -150,13 +154,36 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant rejected: {token}")
 
 
+def _fmt_mass(val: float, digits: int = 6) -> str:
+    return _fmt_e(val, digits) if (val != 0.0 and abs(val) < 1e-3) else _fmt_f(val, digits)
+
+
+def _read_bounded_json_text(config_arg: str) -> str:
+    if config_arg == "-":
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            raw_bytes = buf.read(MAX_JSON_BYTES + 1)
+            if len(raw_bytes) > MAX_JSON_BYTES:
+                raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+            return raw_bytes.decode("utf-8")
+        raw = sys.stdin.read(MAX_JSON_BYTES + 1)
+        if len(raw.encode("utf-8")) > MAX_JSON_BYTES:
+            raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+        return raw
+    p = Path(config_arg)
+    if p.stat().st_size > MAX_JSON_BYTES:
+        raise ValueError(f"JSON file '{config_arg}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+    with p.open("rb") as f:
+        raw_bytes = f.read(MAX_JSON_BYTES + 1)
+    if len(raw_bytes) > MAX_JSON_BYTES:
+        raise ValueError(f"JSON file '{config_arg}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+    return raw_bytes.decode("utf-8")
+
+
 def _load_cfg(config_arg: str | None, preset: str, sim: Any) -> dict[str, Any]:
     if config_arg is None:
         return sim.get_preset(preset)
-    if config_arg == "-":
-        raw = sys.stdin.read()
-    else:
-        raw = Path(config_arg).read_text(encoding="utf-8")
+    raw = _read_bounded_json_text(config_arg)
     data = json.loads(raw, parse_constant=_reject_json_constant)
     if not isinstance(data, dict):
         raise ValueError("Config JSON root must be an object.")
@@ -506,7 +533,10 @@ def derive_export_model(
     if not trim.get("feasible", False):
         raise ValueError(f"Trim infeasible: {trim.get('reason', 'unknown error')}")
 
-    env = cfg.get("environment", {})
+    env_raw = cfg.get("environment")
+    if env_raw is not None and not isinstance(env_raw, dict):
+        raise ValueError("environment must be a JSON object.")
+    env = env_raw or {}
     alt = float(altitude_m if altitude_m is not None else env.get("altitude_m", 0.0))
     temp_c_raw = env.get("temp_c")
     temp_c_mode = str(env.get("temp_c_mode") or "local_oat_c")
@@ -518,10 +548,19 @@ def derive_export_model(
     if n_rotors == 0:
         raise ValueError("No active rotors available to export.")
 
-    prop = cfg["propeller"]
-    mot = cfg["motor"]
-    bat = cfg["battery"]
-    af = cfg.get("airframe", {})
+    prop = cfg.get("propeller")
+    mot = cfg.get("motor")
+    bat = cfg.get("battery")
+    if not isinstance(prop, dict):
+        raise ValueError("propeller must be a JSON object.")
+    if not isinstance(mot, dict):
+        raise ValueError("motor must be a JSON object.")
+    if not isinstance(bat, dict):
+        raise ValueError("battery must be a JSON object.")
+    af_raw = cfg.get("airframe")
+    if af_raw is not None and not isinstance(af_raw, dict):
+        raise ValueError("airframe must be a JSON object.")
+    af = af_raw or {}
 
     diam_m = float(prop["diameter_in"]) * 0.0254
     radius_m = diam_m / 2.0
@@ -965,14 +1004,14 @@ def render_sdf(model: dict[str, Any]) -> str:
         f"        <!-- Composite CG FRD=({_fmt_f(cg_frd[0], 2)}, {_fmt_f(cg_frd[1], 2)}, {_fmt_f(cg_frd[2], 2)}) mm -> FLU=({_fmt_f(cg_flu[0])}, {_fmt_f(cg_flu[1])}, {_fmt_f(cg_flu[2])}) m;",
         f"             base_link mass and Steiner inertia exactly deduct {n_rot} x {_fmt_f(m['rotor_link_mass_kg'])} kg rotor links -->",
         f"        <pose>{_fmt_f(bcx)} {_fmt_f(bcy)} {_fmt_f(bcz)} 0 0 0</pose>",
-        f"        <mass>{_fmt_f(m['base_link_mass_kg'])}</mass>",
+        f"        <mass>{_fmt_mass(m['base_link_mass_kg'])}</mass>",
         "        <inertia>",
-        f"          <ixx>{_fmt_f(bi['ixx'])}</ixx>",
-        f"          <ixy>{_fmt_f(bi['ixy'])}</ixy>",
-        f"          <ixz>{_fmt_f(bi['ixz'])}</ixz>",
-        f"          <iyy>{_fmt_f(bi['iyy'])}</iyy>",
-        f"          <iyz>{_fmt_f(bi['iyz'])}</iyz>",
-        f"          <izz>{_fmt_f(bi['izz'])}</izz>",
+        f"          <ixx>{_fmt_e(bi['ixx'])}</ixx>",
+        f"          <ixy>{_fmt_mass(bi['ixy'])}</ixy>",
+        f"          <ixz>{_fmt_mass(bi['ixz'])}</ixz>",
+        f"          <iyy>{_fmt_e(bi['iyy'])}</iyy>",
+        f"          <iyz>{_fmt_mass(bi['iyz'])}</iyz>",
+        f"          <izz>{_fmt_e(bi['izz'])}</izz>",
         "        </inertia>",
         "      </inertial>",
         '      <collision name="base_link_collision">',
@@ -1002,13 +1041,13 @@ def render_sdf(model: dict[str, Any]) -> str:
                 f'    <link name="rotor_{idx}">',
                 f'      <pose relative_to="base_link">{_fmt_f(flu[0])} {_fmt_f(flu[1])} {_fmt_f(flu[2])} 0 0 0</pose>',
                 "      <inertial>",
-                f"        <mass>{_fmt_f(m['rotor_link_mass_kg'])}</mass>",
+                f"        <mass>{_fmt_mass(m['rotor_link_mass_kg'])}</mass>",
                 "        <inertia>",
                 f"          <ixx>{_fmt_e(ri['ixx'])}</ixx>",
-                f"          <ixy>{_fmt_f(ri['ixy'])}</ixy>",
-                f"          <ixz>{_fmt_f(ri['ixz'])}</ixz>",
+                f"          <ixy>{_fmt_mass(ri['ixy'])}</ixy>",
+                f"          <ixz>{_fmt_mass(ri['ixz'])}</ixz>",
                 f"          <iyy>{_fmt_e(ri['iyy'])}</iyy>",
-                f"          <iyz>{_fmt_f(ri['iyz'])}</iyz>",
+                f"          <iyz>{_fmt_mass(ri['iyz'])}</iyz>",
                 f"          <izz>{_fmt_e(ri['izz'])}</izz>",
                 "        </inertia>",
                 "      </inertial>",
@@ -1040,7 +1079,7 @@ def render_sdf(model: dict[str, Any]) -> str:
                 f"      <!-- {_xml_comment_safe(_comment_for_motor_constant(p))} -->",
                 f"      <motorConstant>{_fmt_e(p['motor_constant'])}</motorConstant>",
                 f"      <!-- {_xml_comment_safe(_comment_for_moment_constant(r))} -->",
-                f"      <momentConstant>{_fmt_f(r['moment_constant_m'])}</momentConstant>",
+                f"      <momentConstant>{_fmt_e(r['moment_constant_m'])}</momentConstant>",
                 "      <commandSubTopic>command/motor_speed</commandSubTopic>",
                 f"      <motorNumber>{idx}</motorNumber>",
                 f"      <!-- {_xml_comment_safe(_comment_for_rotor_drag(p))} -->",
@@ -1080,9 +1119,9 @@ def render_urdf(model: dict[str, Any]) -> str:
         '  <link name="base_link">',
         "    <inertial>",
         f'      <origin xyz="{_fmt_f(bcx)} {_fmt_f(bcy)} {_fmt_f(bcz)}" rpy="0 0 0"/>',
-        f'      <mass value="{_fmt_f(m["base_link_mass_kg"])}"/>',
-        f'      <inertia ixx="{_fmt_f(bi["ixx"])}" ixy="{_fmt_f(bi["ixy"])}" ixz="{_fmt_f(bi["ixz"])}" '
-        f'iyy="{_fmt_f(bi["iyy"])}" iyz="{_fmt_f(bi["iyz"])}" izz="{_fmt_f(bi["izz"])}"/>',
+        f'      <mass value="{_fmt_mass(m["base_link_mass_kg"])}"/>',
+        f'      <inertia ixx="{_fmt_e(bi["ixx"])}" ixy="{_fmt_mass(bi["ixy"])}" ixz="{_fmt_mass(bi["ixz"])}" '
+        f'iyy="{_fmt_e(bi["iyy"])}" iyz="{_fmt_mass(bi["iyz"])}" izz="{_fmt_e(bi["izz"])}"/>',
         "    </inertial>",
         "    <visual>",
         "      <geometry>",
@@ -1107,9 +1146,9 @@ def render_urdf(model: dict[str, Any]) -> str:
                 f'  <link name="rotor_{idx}">',
                 "    <inertial>",
                 '      <origin xyz="0 0 0" rpy="0 0 0"/>',
-                f'      <mass value="{_fmt_f(m["rotor_link_mass_kg"])}"/>',
-                f'      <inertia ixx="{_fmt_e(ri["ixx"])}" ixy="{_fmt_f(ri["ixy"])}" ixz="{_fmt_f(ri["ixz"])}" '
-                f'iyy="{_fmt_e(ri["iyy"])}" iyz="{_fmt_f(ri["iyz"])}" izz="{_fmt_e(ri["izz"])}"/>',
+                f'      <mass value="{_fmt_mass(m["rotor_link_mass_kg"])}"/>',
+                f'      <inertia ixx="{_fmt_e(ri["ixx"])}" ixy="{_fmt_mass(ri["ixy"])}" ixz="{_fmt_mass(ri["ixz"])}" '
+                f'iyy="{_fmt_e(ri["iyy"])}" iyz="{_fmt_mass(ri["iyz"])}" izz="{_fmt_e(ri["izz"])}"/>',
                 "    </inertial>",
                 "    <visual>",
                 "      <geometry>",

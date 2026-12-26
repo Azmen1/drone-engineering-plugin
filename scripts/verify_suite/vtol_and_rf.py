@@ -740,3 +740,56 @@ def check_rf_link_budget() -> None:
     assert obs_p.returncode == 0, obs_p.stderr
     parse_strict(obs_p.stdout, "G07b_obs_sweep")
 
+    # Wave 4 regressions: GNSS L5 worst-case isolation, 2*lambda / tx2 near-field, FW G-04d/e & CLI overrides, 10 MB JSON cap
+    co_l5 = parse_strict(
+        run_cmd([*py, rf_script, "coexistence", "--tx-freq-mhz", "2450", "--tx2-freq-mhz", "433", "--separation-m", "0.5", "--max-ant-dim-m", "0.1", "--json"]).stdout,
+        "W4_rf_l5_tx2_nf",
+    )
+    assert abs(co_l5["coupling"]["gnss_ref_freq_mhz"] - 1176.45) < 1e-6, co_l5["coupling"]
+    lam_433 = 299_792_458.0 / 433.0e6
+    exp_nf_tx2 = max((2.0 * 0.1 * 0.1) / lam_433, 2.0 * lam_433)
+    assert abs(co_l5["near_field"]["d_far_field_2lambda_m"] - 2.0 * lam_433) < 1e-6, co_l5["near_field"]
+    assert abs(co_l5["near_field"]["near_field_boundary_m"] - exp_nf_tx2) < 1e-6, co_l5["near_field"]
+    assert co_l5["near_field"]["near_field_warning"] is True, co_l5["near_field"]
+
+    fw_script = str(ROOT / "skills/fixed-wing-vtol/scripts/fixed_wing_vtol.py")
+    fw_ex = json.loads(run_cmd([*py, fw_script, "example", "--preset", "quadplane_mapping"]).stdout)
+    fw_null_m = json.loads(json.dumps(fw_ex))
+    fw_null_m["mission"] = None
+    p_fwn = run_cmd([*py, fw_script, "compare", "--config", "-", "--json"], stdin_text=json.dumps(fw_null_m))
+    assert p_fwn.returncode == 2 and "Traceback" not in p_fwn.stderr and "AttributeError" not in p_fwn.stderr, p_fwn.stderr
+
+    for bad_arch in ("tilt_rotor", "tailsitter"):
+        fw_ba = json.loads(json.dumps(fw_ex))
+        fw_ba["architecture"] = bad_arch
+        p_ba = run_cmd([*py, fw_script, "compare", "--config", "-", "--json"], stdin_text=json.dumps(fw_ba))
+        assert p_ba.returncode == 2 and "reserved" in p_ba.stderr.lower(), (bad_arch, p_ba.returncode, p_ba.stderr)
+
+    fw_ct = json.loads(json.dumps(fw_ex))
+    fw_ct["mission"]["cruise_time_min"] = 30.0
+    fw_ct["mission"]["target_range_km"] = None
+    p_rng = run_cmd([*py, fw_script, "analyze", "--config", "-", "--target-range-km", "25", "--json"], stdin_text=json.dumps(fw_ct))
+    assert p_rng.returncode == 0, p_rng.stderr
+    d_rng = parse_strict(p_rng.stdout, "W4_fw_target_range")
+    assert abs(d_rng["energy_budget"]["planned_range_km"] - 25.0) < 1e-3, d_rng["energy_budget"]
+
+    fw_ov = json.loads(json.dumps(fw_ex))
+    fw_ov["quadplane"]["delta_cd0_lift_rotors_override"] = 0.005
+    p_wm = run_cmd([*py, fw_script, "analyze", "--config", "-", "--lift-rotor-state", "windmilling", "--json"], stdin_text=json.dumps(fw_ov))
+    assert p_wm.returncode == 0, p_wm.stderr
+    d_wm = parse_strict(p_wm.stdout, "W4_fw_windmilling_ov")
+    assert d_wm["quadplane"]["delta_cd0_lift_rotors"] > 0.015, d_wm["quadplane"]
+
+    # 1.2: 10 MB JSON cap on fixed_wing_vtol and rf_link_calc
+    big_json_bytes = b" " * (10 * 1024 * 1024 + 64) + b"{}"
+    with tempfile.TemporaryDirectory() as big_td:
+        big_p = Path(big_td) / "big.json"
+        big_p.write_bytes(big_json_bytes)
+        for label, cmd in (
+            ("fw_big", [*py, fw_script, "analyze", "--config", str(big_p)]),
+            ("rf_big", [*py, rf_script, "analyze", "--config", str(big_p)]),
+        ):
+            bp = run_cmd(cmd)
+            assert bp.returncode == 2 and "maximum allowed size" in bp.stderr.lower(), (label, bp.returncode, bp.stderr)
+
+

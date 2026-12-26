@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "1.0"
+MAX_JSON_BYTES = 10 * 1024 * 1024
 G_ACCEL = 9.80665
 P0_PA = 101325.0
 T0_K = 288.15
@@ -295,12 +296,27 @@ def _validate_architecture(arch: Any) -> str:
 
 def _load_config_from_path(path_str: str) -> dict[str, Any]:
     if path_str == "-":
-        raw = sys.stdin.read()
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            raw_bytes = buf.read(MAX_JSON_BYTES + 1)
+            if len(raw_bytes) > MAX_JSON_BYTES:
+                raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+            raw = raw_bytes.decode("utf-8")
+        else:
+            raw = sys.stdin.read(MAX_JSON_BYTES + 1)
+            if len(raw.encode("utf-8")) > MAX_JSON_BYTES:
+                raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
     else:
         cfg_path = Path(path_str)
         if not cfg_path.is_file():
             raise ValueError(f"Config file not found: {path_str}")
-        raw = cfg_path.read_text(encoding="utf-8")
+        if cfg_path.stat().st_size > MAX_JSON_BYTES:
+            raise ValueError(f"JSON file '{path_str}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+        with cfg_path.open("rb") as f:
+            raw_bytes = f.read(MAX_JSON_BYTES + 1)
+        if len(raw_bytes) > MAX_JSON_BYTES:
+            raise ValueError(f"JSON file '{path_str}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+        raw = raw_bytes.decode("utf-8")
     data = json.loads(raw, parse_constant=_reject_json_constant)
     if not isinstance(data, dict):
         raise ValueError("Configuration JSON root must be an object.")
@@ -325,6 +341,8 @@ def _apply_common_overrides(cfg: dict[str, Any], args: argparse.Namespace, is_co
         if arch == "quadplane" and cfg.get("quadplane") is None:
             cfg["quadplane"] = _deep_copy_json(PRESETS["quadplane_mapping"]["quadplane"])
 
+    if "environment" in cfg and cfg["environment"] is None:
+        cfg["environment"] = {}
     env = cfg.setdefault("environment", {})
     if not isinstance(env, dict):
         raise ValueError("environment must be a JSON object.")
@@ -391,6 +409,8 @@ def _apply_common_overrides(cfg: dict[str, Any], args: argparse.Namespace, is_co
                 qp["delta_cd0_lift_rotors_override"] = args.delta_cd0_lift_rotors
             if getattr(args, "lift_rotor_state", None) is not None:
                 qp["lift_rotor_cruise_state"] = args.lift_rotor_state
+                if getattr(args, "delta_cd0_lift_rotors", None) is None:
+                    qp["delta_cd0_lift_rotors_override"] = None
             if getattr(args, "lift_rotor_layout", None) is not None:
                 qp["lift_rotor_layout"] = args.lift_rotor_layout
             if getattr(args, "ld_sensitivity_delta", None) is not None:
@@ -413,10 +433,14 @@ def _apply_common_overrides(cfg: dict[str, Any], args: argparse.Namespace, is_co
         total_t = _as_nonneg_float(args.transition_time_s, "--transition-time-s")
         mission["transition_fwd_s"] = total_t / 2.0
         mission["transition_back_s"] = total_t / 2.0
+    if getattr(args, "cruise_time_min", None) is not None and getattr(args, "target_range_km", None) is not None:
+        raise ValueError("Specify at most one of --cruise-time-min or --target-range-km, not both.")
     if getattr(args, "cruise_time_min", None) is not None:
         mission["cruise_time_min"] = args.cruise_time_min
+        mission["target_range_km"] = None
     if getattr(args, "target_range_km", None) is not None:
         mission["target_range_km"] = args.target_range_km
+        mission["cruise_time_min"] = None
     if getattr(args, "reserve_fraction", None) is not None:
         mission["reserve_mode"] = "fraction"
         mission["reserve_fraction"] = args.reserve_fraction
@@ -568,7 +592,8 @@ def _validate_and_analyze(cfg: dict[str, Any]) -> dict[str, Any]:
     arch = _validate_architecture(cfg.get("architecture"))
     is_qp = arch == "quadplane"
 
-    env_cfg = _as_dict(cfg.get("environment", {}), "environment")
+    env_raw = cfg.get("environment")
+    env_cfg = _as_dict({} if env_raw is None else env_raw, "environment")
     altitude_m = _as_float(env_cfg.get("altitude_m", 0.0), "environment.altitude_m")
     raw_temp = env_cfg.get("temp_c")
     temp_c = _as_float(raw_temp, "environment.temp_c") if raw_temp is not None else None
@@ -1525,6 +1550,10 @@ def run_speed_sweep(
 
 
 def run_compare(cfg: dict[str, Any], *, explicit_vtol_times: bool = False) -> dict[str, Any]:
+    _validate_architecture(cfg.get("architecture"))
+    if "mission" in cfg and not isinstance(cfg["mission"], dict):
+        raise ValueError("mission must be a JSON object.")
+
     fw_cfg = _deep_copy_json(cfg)
     fw_cfg["architecture"] = "fixed_wing"
     fw_cfg["quadplane"] = None

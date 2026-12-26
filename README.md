@@ -68,15 +68,25 @@ Activated **only** when matching engineering files are in context (zero pollutio
 
 ### Safety Hooks (`hooks.json`)
 
-A native Antigravity `PreToolUse` hook (`flight-param-safety-gate` → `scripts/safety_hook.py`) intercepts `edit_file`, `write_file`, and `run_command` (surgical write/mutation guard) on `.parm`, `.param`, `.params`, and `.px4params` files using pure Python 3 stdlib in **fail-closed** mode (always exits `0` with `{"decision": "deny"}` on malformed payloads or internal errors):
+A native Antigravity `PreToolUse` hook (`flight-param-safety-gate` → `scripts/safety_hook.py`) intercepts `edit_file`, `write_file`, and `run_command` on `.parm`, `.param`, `.params`, and `.px4params` files using pure Python 3 stdlib in **fail-closed** mode (always exits `0` with `{"decision": "deny"}` on malformed payloads or internal errors):
 
-- Resolves symlinks and trims trailing whitespace on target paths, parses quoted parameter names, and performs read-only context-aware checks for partial `edit_file` replacements.
-- Triggers `force_ask` when disabling safety checks (`ARMING_CHECK` set to `0`/non-numeric, or `CBRK_*` set to non-zero/non-numeric) across ArduPilot, QGC 5-column (TSV/space), PX4 `param set`/`param set-default`, and scripted/shell mutations targeting parameter files.
-- Evaluates `Edits[]` sequentially over file context (including empty-string deletions, `Append: true` tail checks, and files `> 512 KB` falling back to `force_ask`), strips UTF-8 BOM, handles `ARMING_CHECK <= 0`, guards shell/script mutations (`sed -Ei`/`--in-place`, `gawk -i inplace`, `cp`/`mv`, unquoted redirects), and requires a **dedicated** `# PROPS-OFF` (or `// PROPS-OFF`) comment line inside the same snippet to waive bench-only overrides (prose mentions do not bypass the gate).
+- Uses a **strict read-only allowlist** for `run_command` (any unapproved command, shell mutation, redirection, script interpreter, symlink/rsync, or obfuscated write triggers `force_ask`).
+- Resolves `Path` relative to `payload.cwd`, resolves symlinks on both `edit_file` and `write_file`, trims trailing whitespace, parses quoted parameter names, strips UTF-8 BOM, sanitizes lone surrogates, and evaluates `Edits[]` simultaneously against the original file text (with `> 512 KB` files falling back to `force_ask`).
+- Triggers `force_ask` whenever `ARMING_CHECK != 1` (including partial bitmasks like `2`, `0`, or non-numeric values) or `CBRK_* != 0` across ArduPilot, QGC 5-column (TSV/space), and PX4 `param set`/`param set-default`.
+- **`# PROPS-OFF` is documentary only** — it never auto-bypasses the gate; disabling any safety check always requires explicit human approval.
+
+### What's New in v2.2.0 (Contract Changes)
+
+- **`safety_hook.py`:** Switched `run_command` to a strict read-only allowlist, enforced `ARMING_CHECK == 1` (bitmasks trigger `force_ask`), removed `# PROPS-OFF` auto-waiver (now documentary metadata only), added `cwd` + symlink resolution for `edit_file`/`write_file`, and sanitized lone surrogates.
+- **`environment.temp_c` (`local_oat_c`):** Standardized across `uav_physics_sim.py`, `battery_opt.py`, `powertrain_calc.py`, and `fixed_wing_vtol.py` as local outside air temperature (OAT). Presets use `"temp_c": null` (deriving ISA `15.0 - 0.0065 * h`), exposing `temp_local_c` and `isa_deviation_c`, with legacy opt-in `"temp_c_mode": "sea_level_isa_ref"`.
+- **`fixed_wing_vtol.py`:** Exported `autopilot_params` airspeeds in **`EAS_CAS_m_s`** and added `Q_ASSIST_SPEED` / `Q_TRANSITION_MS` / `VT_ARSP_BLEND` safety guards; `compare` now rejects reserved architectures (`tilt_rotor`/`tailsitter`) and `mission: null`.
+- **`uav_export.py` & `uav_physics_sim.py`:** Aligned `AP_MotorsMatrix` angles, spin parity, and `SERVO1..SERVOn` ordering; enforced PX4 12-rotor cap; refused silent overwrites and symlink destinations without `--force` (plus `O_NOFOLLOW`).
+- **`frame_transform.py` & `arm_cg_calc.py`:** Upgraded `LLA <-> local NED/ENU` to exact **WGS84 ECEF** (Bowring refinement, `alt_ellipsoidal_m`, `< 1 mm` round-trip) and standardized `EXAMPLE_COMPONENTS` on right-handed **`FRD`**.
+- **Domain & input hardening:** Added `PcbZone.filled_polygons` HV clearance checks (`kicad_audit.py`), `r_bot_power_mw` and `px4_bat1_a_per_v` (`pcb_trace_calc.py`), GNSS L5 worst-case isolation and `max(2*D^2/lambda, 2*lambda)` near-field checks across TX/TX2 (`rf_link_calc.py`), 10 MB JSON input caps across all 7 JSON-reading calculators, `<= 50,000` sweep candidate cap (`battery_opt.py`), and strict `math.isfinite()` / enum validation on public Python APIs.
 
 ### Design & Reference Docs (`docs/`)
 
-- [`docs/analise-referencias.md`](docs/analise-referencias.md) and [`docs/roadmap-melhorias.md`](docs/roadmap-melhorias.md) are preserved in their original Portuguese as **historical engineering records** from the `v1.3.6 → v2.0.0` audit and upgrade cycle (completed and superseded by `v2.1.0`). They remain at their original paths and section numbers because calculator provenance fields cite them directly.
+- [`docs/analise-referencias.md`](docs/analise-referencias.md) and [`docs/roadmap-melhorias.md`](docs/roadmap-melhorias.md) are preserved in their original Portuguese as **historical engineering records** from the `v1.3.6 → v2.0.0` audit and upgrade cycle (completed and superseded by `v2.2.0`). They remain at their original paths and section numbers because calculator provenance fields cite them directly.
 
 ## Physics Simulator Quick Examples
 

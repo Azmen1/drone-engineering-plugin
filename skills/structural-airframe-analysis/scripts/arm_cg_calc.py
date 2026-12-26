@@ -7,7 +7,10 @@ import argparse
 import json
 import math
 import sys
+from pathlib import Path
 from typing import Any
+
+MAX_JSON_BYTES = 10 * 1024 * 1024
 
 # Right-handed FRD body frame (+X Forward, +Y Right, +Z Down)
 EXAMPLE_COMPONENTS = [
@@ -29,6 +32,12 @@ def _as_num(val: Any, label: str) -> float:
     if not math.isfinite(fval):
         raise ValueError(f"{label} must be finite, got {val!r}.")
     return fval
+
+
+def _as_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{label} must be an integer (not bool/float/str), got {val!r}.")
+    return val
 
 
 def _self_inertia_kg_m2(comp: dict[str, Any], m_kg: float) -> tuple[float, float, float, bool]:
@@ -61,8 +70,10 @@ def _self_inertia_kg_m2(comp: dict[str, Any], m_kg: float) -> tuple[float, float
 def compute_cg(components: list[dict[str, Any]], wheelbase_mm: float | None = None) -> dict[str, Any]:
     if not isinstance(components, list) or not components:
         raise ValueError("Component list must be a non-empty JSON array.")
-    if wheelbase_mm is not None and wheelbase_mm <= 0.0:
-        raise ValueError("wheelbase_mm must be > 0")
+    if wheelbase_mm is not None:
+        wheelbase_mm = _as_num(wheelbase_mm, "wheelbase_mm")
+        if wheelbase_mm <= 0.0:
+            raise ValueError("wheelbase_mm must be > 0")
     parsed: list[tuple[dict[str, Any], float, float, float, float]] = []
     for c in components:
         if not isinstance(c, dict):
@@ -142,6 +153,34 @@ def compute_arm(
     arm_torsion_nm: float | None = None,
     shear_strength_mpa: float | None = None,
 ) -> dict[str, Any]:
+    length_mm = _as_num(length_mm, "length_mm")
+    thrust_max_g = _as_num(thrust_max_g, "thrust_max_g")
+    load_factor = _as_num(load_factor, "load_factor")
+    if section not in ("tube", "rect"):
+        raise ValueError(f"Unsupported section '{section}'")
+    if od_mm is not None:
+        od_mm = _as_num(od_mm, "od_mm")
+    id_mm = _as_num(id_mm, "id_mm")
+    if width_mm is not None:
+        width_mm = _as_num(width_mm, "width_mm")
+    if height_mm is not None:
+        height_mm = _as_num(height_mm, "height_mm")
+    e_gpa = _as_num(e_gpa, "e_gpa")
+    strength_mpa = _as_num(strength_mpa, "strength_mpa")
+    tip_mass_g = _as_num(tip_mass_g, "tip_mass_g")
+    density_gcc = _as_num(density_gcc, "density_gcc")
+    if max_rpm is not None:
+        max_rpm = _as_num(max_rpm, "max_rpm")
+    blades = _as_int(blades, "blades")
+    if hover_rpm is not None:
+        hover_rpm = _as_num(hover_rpm, "hover_rpm")
+    if motor_torque_nm is not None:
+        motor_torque_nm = _as_num(motor_torque_nm, "motor_torque_nm")
+    if arm_torsion_nm is not None:
+        arm_torsion_nm = _as_num(arm_torsion_nm, "arm_torsion_nm")
+    if shear_strength_mpa is not None:
+        shear_strength_mpa = _as_num(shear_strength_mpa, "shear_strength_mpa")
+
     if length_mm <= 0 or thrust_max_g <= 0 or load_factor <= 0 or e_gpa <= 0 or strength_mpa <= 0:
         raise ValueError("Dimensions, loads, modulus, and strength must be > 0")
     if blades < 1:
@@ -404,11 +443,30 @@ def main() -> int:
             p_cg.error("Provide --config <file.json|-> or --example")
         try:
             _ensure_finite_args(args)
+            def _reject_json_constant(tok: str) -> Any:
+                raise ValueError(f"Non-finite JSON constant rejected: {tok}")
+
             if args.config == "-":
-                comps = json.load(sys.stdin)
+                buf = getattr(sys.stdin, "buffer", None)
+                if buf is not None:
+                    raw_bytes = buf.read(MAX_JSON_BYTES + 1)
+                    if len(raw_bytes) > MAX_JSON_BYTES:
+                        raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+                    raw = raw_bytes.decode("utf-8")
+                else:
+                    raw = sys.stdin.read(MAX_JSON_BYTES + 1)
+                    if len(raw.encode("utf-8")) > MAX_JSON_BYTES:
+                        raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
             else:
-                with open(args.config, "r", encoding="utf-8") as f:
-                    comps = json.load(f)
+                p = Path(args.config)
+                if p.stat().st_size > MAX_JSON_BYTES:
+                    raise ValueError(f"JSON file '{args.config}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+                with p.open("rb") as f:
+                    raw_bytes = f.read(MAX_JSON_BYTES + 1)
+                if len(raw_bytes) > MAX_JSON_BYTES:
+                    raise ValueError(f"JSON file '{args.config}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+                raw = raw_bytes.decode("utf-8")
+            comps = json.loads(raw, parse_constant=_reject_json_constant)
             _ensure_finite_json(comps)
             res = _normalize_zero(compute_cg(comps, args.wheelbase_mm))
             _ensure_finite_json(res, "result")

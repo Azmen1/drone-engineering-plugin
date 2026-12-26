@@ -328,11 +328,31 @@ def _ensure_finite_args(args: argparse.Namespace) -> None:
             raise ValueError(f"Argument '--{key.replace('_', '-')}' must be a finite number.")
 
 
+MAX_JSON_BYTES = 10 * 1024 * 1024
+MAX_SWEEP_CANDIDATES = 50_000
+
+
 def _load_json_input(path_arg: str) -> Any:
     if path_arg == "-":
-        raw = sys.stdin.read()
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            raw_bytes = buf.read(MAX_JSON_BYTES + 1)
+            if len(raw_bytes) > MAX_JSON_BYTES:
+                raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+            raw = raw_bytes.decode("utf-8")
+        else:
+            raw = sys.stdin.read(MAX_JSON_BYTES + 1)
+            if len(raw.encode("utf-8")) > MAX_JSON_BYTES:
+                raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
     else:
-        raw = Path(path_arg).read_text(encoding="utf-8")
+        p = Path(path_arg)
+        if p.stat().st_size > MAX_JSON_BYTES:
+            raise ValueError(f"JSON file '{path_arg}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+        with p.open("rb") as f:
+            raw_bytes = f.read(MAX_JSON_BYTES + 1)
+        if len(raw_bytes) > MAX_JSON_BYTES:
+            raise ValueError(f"JSON file '{path_arg}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+        raw = raw_bytes.decode("utf-8")
     data = json.loads(raw, parse_constant=_reject_json_constant)
     _ensure_finite_json(data)
     return data
@@ -691,9 +711,15 @@ def _import_uav_sim_config(
         if i != bat_idx
     )
 
-    payload_g = _as_float(sim_cfg.get("payload", {}).get("mass_g", 0.0), "payload.mass_g")
+    pl_raw = sim_cfg.get("payload")
+    if pl_raw is not None and not isinstance(pl_raw, dict):
+        raise ValueError("uav_sim.payload must be a JSON object.")
+    payload_g = _as_float((pl_raw or {}).get("mass_g", 0.0), "payload.mass_g")
     av_w = _as_float(sim_cfg.get("avionics_power_w", 12.0), "avionics_power_w")
-    env = sim_cfg.get("environment") or {}
+    env_raw = sim_cfg.get("environment")
+    if env_raw is not None and not isinstance(env_raw, dict):
+        raise ValueError("uav_sim.environment must be a JSON object.")
+    env = env_raw or {}
     alt_m = _as_float(env.get("altitude_m", 0.0), "environment.altitude_m")
     raw_temp = env.get("temp_c")
     temp_c = _as_float(raw_temp, "environment.temp_c") if raw_temp is not None else None
@@ -731,7 +757,10 @@ def _import_uav_sim_config(
         "temp_c": temp_c,
         "temp_c_mode": temp_c_mode,
     }
-    sim_bat = sim_cfg.get("battery", {})
+    sim_bat_raw = sim_cfg.get("battery")
+    if sim_bat_raw is not None and not isinstance(sim_bat_raw, dict):
+        raise ValueError("uav_sim.battery must be a JSON object.")
+    sim_bat = sim_bat_raw or {}
     if sim_bat.get("dod") is not None:
         cfg["pack"]["dod"] = _as_float(sim_bat["dod"], "uav_sim.battery.dod")
     if _is_int(sim_bat.get("cells_s")) and sim_bat["cells_s"] > 0:
@@ -867,9 +896,10 @@ def _validate_base_config(cfg: Any) -> dict[str, Any]:
             f"Resolved local OAT ({temp_local_c:.2f} C) must be within [{TEMP_MIN_C}, {TEMP_MAX_C}] C."
         )
 
-    pack = cfg.get("pack", {})
-    if not isinstance(pack, dict):
+    pack_raw = cfg.get("pack")
+    if pack_raw is not None and not isinstance(pack_raw, dict):
         raise ValueError("config.pack must be an object.")
+    pack = pack_raw or {}
     dod = _as_float(pack.get("dod", 0.80), "pack.dod")
     overhead_pct = _as_float(pack.get("pack_overhead_pct", 8.0), "pack.pack_overhead_pct")
     interconnect_mohm = _as_float(pack.get("interconnect_mohm", 5.0), "pack.interconnect_mohm")
@@ -899,9 +929,10 @@ def _validate_base_config(cfg: Any) -> dict[str, Any]:
     if len(s_values) * len(p_values) > MAX_SP_COMBINATIONS:
         raise ValueError(f"S x P sweep exceeds limit ({MAX_SP_COMBINATIONS} combinations).")
 
-    bm = cfg.get("battery_model", {})
-    if not isinstance(bm, dict):
+    bm_raw = cfg.get("battery_model")
+    if bm_raw is not None and not isinstance(bm_raw, dict):
         raise ValueError("config.battery_model must be an object.")
+    bm = bm_raw or {}
     gray_box = _validate_gray_box(bm.get("gray_box"), label="battery_model.gray_box")
     therm_ov = bm.get("thermal_derating_override")
     _validate_thermal_override(therm_ov)
@@ -1186,6 +1217,8 @@ def evaluate_candidate(
     env = cfg["environment"]
     pack_cfg = cfg["pack"]
     bm = cfg["battery_model"]
+    if cells_s > MAX_PACK_CELLS or parallel_p > MAX_PACK_CELLS:
+        raise ValueError(f"Pack S/P cell counts must be <= {MAX_PACK_CELLS}.")
 
     alt_m = env["altitude_m"]
     temp_c = env.get("temp_c")
@@ -1615,6 +1648,11 @@ def run_sweep(
 ) -> dict[str, Any]:
     env = cfg["environment"]
     pack_cfg = cfg["pack"]
+    total_candidates = len(cells) * len(pack_cfg["s_values"]) * len(pack_cfg["p_values"])
+    if total_candidates > MAX_SWEEP_CANDIDATES:
+        raise ValueError(
+            f"Sweep exceeds maximum allowed total candidates ({total_candidates} > {MAX_SWEEP_CANDIDATES})."
+        )
     temp_c = env.get("temp_c")
     temp_c_mode = str(env.get("temp_c_mode") or "local_oat_c")
     rho, temp_local_c, isa_deviation_c = _resolve_isa(env["altitude_m"], temp_c, temp_c_mode=temp_c_mode)
@@ -2034,7 +2072,6 @@ def _apply_mass_power_overrides(cfg: dict[str, Any], args: argparse.Namespace) -
         if val < 0.0:
             raise ValueError("--dry-mass-g must be >= 0.")
         cfg["airframe"]["dry_mass_no_battery_g"] = val
-        cfg["airframe"]["dry_contingency_pct"] = 0.0
     if getattr(args, "payload_mass_g", None) is not None:
         val = _as_float(args.payload_mass_g, "--payload-mass-g")
         if val < 0.0:
@@ -2132,7 +2169,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_gray_box_cli_args(p_ev)
     _add_measured_dcir_cli_args(p_ev)
     p_ev.add_argument("--cell", default=None, help="Cell ID from catalog or custom cell list.")
-    p_ev.add_argument("--cells-s", type=int, default=6, help="Series cell count S.")
+    p_ev.add_argument("--cells-s", type=int, default=None, help="Series cell count S (inherits --uav-sim-config cells_s when omitted, else 6).")
     p_ev.add_argument("--parallel-p", type=int, default=1, help="Parallel cell count P.")
     p_ev.add_argument("--dry-mass-g", type=float, default=None)
     p_ev.add_argument("--payload-mass-g", type=float, default=None)
@@ -2166,6 +2203,20 @@ def main() -> int:
     args = parser.parse_args()
     try:
         _ensure_finite_args(args)
+        stdin_flags = [
+            flag
+            for flag, val in (
+                ("--config", getattr(args, "config", None)),
+                ("--uav-sim-config", getattr(args, "uav_sim_config", None)),
+                ("--cell-json", getattr(args, "cell_json", None)),
+                ("--from-log-json", getattr(args, "from_log_json", None)),
+            )
+            if val == "-"
+        ]
+        if len(stdin_flags) > 1:
+            raise ValueError(
+                f"Only one input flag may read from stdin ('-'); got {', '.join(stdin_flags)}."
+            )
 
         if args.command == "catalog":
             cells = [CELL_CATALOG[k] for k in sorted(CELL_CATALOG.keys())]
@@ -2231,8 +2282,14 @@ def main() -> int:
         if args.command == "evaluate":
             cfg, imported_meta = _build_base_cfg_from_args(args)
             _apply_mass_power_overrides(cfg, args)
-            s_val = _as_pos_int(args.cells_s, "--cells-s")
+            if args.cells_s is None:
+                raw_s = cfg["pack"]["s_values"][0] if (imported_meta is not None and cfg["pack"]["s_values"]) else 6
+            else:
+                raw_s = args.cells_s
+            s_val = _as_pos_int(raw_s, "--cells-s")
             p_val = _as_pos_int(args.parallel_p, "--parallel-p")
+            if s_val > MAX_PACK_CELLS or p_val > MAX_PACK_CELLS:
+                raise ValueError(f"Pack S/P cell counts must be <= {MAX_PACK_CELLS}.")
             gb_ov = _gray_box_from_cli(args)
             dcir_ov, log_meta, dcir_note, dcir_is_eff = _resolve_measured_dcir_override(args, cfg)
             cell_arg = args.cell if args.cell is not None else (None if args.cell_json else "p45b")
