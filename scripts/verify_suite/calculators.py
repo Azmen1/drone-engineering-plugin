@@ -190,6 +190,27 @@ def run_calculator_smoke_tests() -> None:
     tr_txt = run_cmd([*py, pcb_script, "trace", "--current-a", "20", "--layer", "internal", "--v-max", "50.4"])
     assert tr_txt.returncode == 0 and "=== PCB Trace Check" in tr_txt.stdout and "Clearance (B1)" in tr_txt.stdout
 
+    # Wave 2: D-06 (IPC-2152 internal <= external), D-09f (>500V), D-09g (1.8V UM10204), G-06b (invalid layer)
+    spec_ptc = importlib.util.spec_from_file_location("_w2_ptc", pcb_script)
+    assert spec_ptc is not None and spec_ptc.loader is not None
+    ptc_mod = importlib.util.module_from_spec(spec_ptc)
+    spec_ptc.loader.exec_module(ptc_mod)
+    t_ext_30 = ptc_mod.calc_trace(30.0, 10.0, 1.0, "external", 50.0)
+    t_int_30 = ptc_mod.calc_trace(30.0, 10.0, 1.0, "internal", 50.0)
+    assert t_int_30["ipc2152_plane_width_mm"] <= t_ext_30["ipc2152_plane_width_mm"], (t_ext_30, t_int_30)
+    t_1kv = ptc_mod.calc_trace(10.0, 10.0, 1.0, "external", 50.0, v_max=1000.0)
+    assert abs(t_1kv["clearance_uncoated_mm"] - 5.0) < 1e-6 and abs(t_1kv["clearance_coated_mm"] - 2.325) < 1e-6, t_1kv
+    t_1kv_int = ptc_mod.calc_trace(10.0, 10.0, 1.0, "internal", 50.0, v_max=1000.0)
+    assert abs(t_1kv_int["clearance_internal_mm"] - 1.5) < 1e-6, t_1kv_int
+    i2c_18 = ptc_mod.calc_i2c(1.8, 100.0, "fast")
+    assert i2c_18["rp_min_ohm"] == 720.0, i2c_18
+    bad_layer_raised = False
+    try:
+        ptc_mod.calc_trace(10.0, 10.0, 1.0, "outer", 50.0, v_max=60.0)
+    except ValueError:
+        bad_layer_raised = True
+    assert bad_layer_raised, "calc_trace must reject invalid layer='outer'"
+
     i2c = run_cmd([
         *py, pcb_script, "i2c",
         "--vdd", "3.3",

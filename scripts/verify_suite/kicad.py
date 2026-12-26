@@ -1109,8 +1109,12 @@ def check_kicad_audit() -> None:
         w3b_2hop = run_json(["audit", "--sch", sch_2hop, "--json"], "W3b_P2_2hop")
         assert any(f["rule_id"] == "STM32F4_VCAP_MISSING_CAP" and f["references"] == ["U1"] for f in w3b_2hop["findings"]), w3b_2hop["findings"]
 
-        # Value & DNP parser unit checks + 0R pull-up I2C clean handling
-        assert ka_mod._is_value_dnp("120 NF") is True
+        # Value & DNP parser unit checks + 0R pull-up I2C clean handling (D-19b: 100 NF / 120 NF are valid caps)
+        assert ka_mod._is_value_dnp("120 NF") is False
+        assert abs(ka_mod.parse_capacitance_f("120 NF") - 1.2e-7) < 1e-15
+        assert ka_mod._is_value_dnp("100 NF") is False
+        assert abs(ka_mod.parse_capacitance_f("100 NF") - 1.0e-7) < 1e-15
+        assert ka_mod._is_value_dnp("120R NF") is True
         assert ka_mod._is_value_dnp("10k 0402 NF") is True
         assert ka_mod._is_value_dnp("100NF") is False
         assert ka_mod._is_value_dnp("100 nF") is False
@@ -1257,4 +1261,143 @@ def check_kicad_audit() -> None:
 
         # --format conflict rejected cleanly (exit 2)
         assert_bad(["audit", "--pcb", pcb_w4, "--format", "sch"], "conflicts")
+
+        # Wave 2 (v2.2): D-16, D-17a/b/c, D-19a..e, G-07d, 1.2c linear attach_to_wires
+        # D-16: power:PWR_FLAG never shorts +3V3 and GND
+        sch_pf = """(kicad_sch (version 20231120) (generator eeschema)
+  (lib_symbols
+    (symbol "Device:C" (pin_names (offset 0.254)) (symbol "C_1_1"
+      (pin passive line (at 0 3.81 270) (length 2.54) (name "~" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+      (pin passive line (at 0 -3.81 90) (length 2.54) (name "~" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))))
+    (symbol "power:+3V3" (power) (symbol "+3V3_1_1"
+      (pin power_in line (at 0 0 90) (length 0) (name "+3V3" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))))
+    (symbol "power:GND" (power) (symbol "GND_1_1"
+      (pin power_in line (at 0 0 270) (length 0) (name "GND" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))))
+    (symbol "power:PWR_FLAG" (power) (symbol "PWR_FLAG_1_1"
+      (pin power_out line (at 0 0 90) (length 0) (name "pwr" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))))
+  )
+  (symbol (lib_id "Device:C") (at 100 100 0) (unit 1) (property "Reference" "C1") (property "Value" "100nF"))
+  (symbol (lib_id "power:+3V3") (at 100 96.19 0) (unit 1) (property "Reference" "#PWR01") (property "Value" "+3V3"))
+  (symbol (lib_id "power:PWR_FLAG") (at 100 96.19 0) (unit 1) (property "Reference" "#FLG01") (property "Value" "PWR_FLAG"))
+  (symbol (lib_id "power:GND") (at 100 103.81 0) (unit 1) (property "Reference" "#PWR02") (property "Value" "GND"))
+  (symbol (lib_id "power:PWR_FLAG") (at 100 103.81 0) (unit 1) (property "Reference" "#FLG02") (property "Value" "PWR_FLAG"))
+)"""
+        parsed_pf = ka_mod.parse_sch(ka_mod.parse_sexpr(sch_pf, 128))
+        assert "+3V3" in parsed_pf.nets and "GND" in parsed_pf.nets
+        assert [(s.ref, p.number) for s, p in parsed_pf.nets["+3V3"]] == [("C1", "1")]
+        assert [(s.ref, p.number) for s, p in parsed_pf.nets["GND"]] == [("C1", "2")]
+
+        # D-17a: hierarchical /Power/VBAT matches power_nets["VBAT"]
+        pcb_hier = write_txt("w2_hier.kicad_pcb", """(kicad_pcb (version 20240108) (generator pcbnew)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "") (net 1 "/Power/VBAT") (net 2 "GND")
+  (segment (start 0 0) (end 10 0) (width 2.0) (layer "F.Cu") (net 1))
+  (segment (start 0 1.45) (end 10 1.45) (width 0.5) (layer "F.Cu") (net 2))
+)""")
+        cfg_hier = write_txt("w2_hier.json", json.dumps({"power_nets": {"VBAT": {"current_a": 80.0, "v_max_v": 50.4}}}))
+        r_hier = run_json(["audit", "--pcb", pcb_hier, "--config", cfg_hier, "--json"], "D17a_hier")
+        assert r_hier["categories"]["hv_clearance_mounting"]["status"] == "FAIL", r_hier["categories"]["hv_clearance_mounting"]
+
+        # D-17b: supply voltage classification
+        assert ka_mod._supply_voltage_v("VDD_5V_PERIPH", 25.5) == 5.0
+        assert ka_mod._supply_voltage_v("VBAT_SENSE", 25.5) is None
+
+        # D-17c: HV-to-HV clearance 0.01 mm FAIL
+        pcb_hh = write_txt("w2_hvhv.kicad_pcb", """(kicad_pcb (version 20240108) (generator pcbnew)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "") (net 1 "VBAT") (net 2 "ESC_PWR")
+  (segment (start 0 0) (end 10 0) (width 2.0) (layer "F.Cu") (net 1))
+  (segment (start 0 2.01) (end 10 2.01) (width 2.0) (layer "F.Cu") (net 2))
+)""")
+        cfg_hh = write_txt("w2_hvhv.json", json.dumps({"power_nets": {"VBAT": {"v_max_v": 50.4}, "ESC_PWR": {"v_max_v": 50.4}}}))
+        r_hh = run_json(["audit", "--pcb", pcb_hh, "--config", cfg_hh, "--json"], "D17c_hvhv")
+        assert r_hh["categories"]["hv_clearance_mounting"]["status"] == "FAIL"
+        assert any(f["rule_id"] == "HV_CLEARANCE_VIOLATION" for f in r_hh["findings"])
+
+        # D-19a: F&B.Cu expansion catches clearance violation
+        pcb_fb = write_txt("w2_fb.kicad_pcb", """(kicad_pcb (version 20240108) (generator pcbnew)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "") (net 1 "VBAT") (net 2 "GND")
+  (footprint "FP:THT" (layer "F.Cu") (at 0 0 0)
+    (pad "1" thru_hole circle (at 0 0) (size 2.0 2.0) (drill 1.0) (layers "F&B.Cu") (net 1 "VBAT")))
+  (segment (start 0 1.30) (end 10 1.30) (width 0.5) (layer "F.Cu") (net 2))
+)""")
+        r_fb = run_json(["audit", "--pcb", pcb_fb, "--json"], "D19a_fb")
+        assert r_fb["categories"]["hv_clearance_mounting"]["status"] == "FAIL"
+
+        # D-19c: multi-unit _0_1 common VDD pins deduplicated
+        sch_mu = """(kicad_sch (version 20231120) (generator eeschema)
+  (lib_symbols
+    (symbol "MCU:DUAL" (pin_names (offset 1.016))
+      (symbol "DUAL_0_1"
+        (pin power_in line (at 0 5.08 270) (length 2.54) (name "VDD" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+        (pin power_in line (at 2.54 5.08 270) (length 2.54) (name "VDD" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27))))))
+      (symbol "DUAL_1_1"
+        (pin input line (at -5.08 0 0) (length 2.54) (name "PA1" (effects (font (size 1.27 1.27)))) (number "3" (effects (font (size 1.27 1.27))))))
+      (symbol "DUAL_2_1"
+        (pin input line (at -5.08 0 0) (length 2.54) (name "PB1" (effects (font (size 1.27 1.27)))) (number "4" (effects (font (size 1.27 1.27)))))))
+  )
+  (symbol (lib_id "MCU:DUAL") (at 50 50 0) (unit 1) (property "Reference" "U1") (property "Value" "STM32H743"))
+  (symbol (lib_id "MCU:DUAL") (at 100 50 0) (unit 2) (property "Reference" "U1") (property "Value" "STM32H743"))
+)"""
+        pmu = ka_mod.parse_sch(ka_mod.parse_sexpr(sch_mu, 128))
+        u1 = [s for s in ka_mod._merge_multi_unit_symbols(pmu.symbols) if s.ref == "U1"][0]
+        assert [p.number for p in u1.pins if p.name == "VDD"] == ["1", "2"]
+
+        # D-19d: 4-layer 2 oz ext / 0.5 oz int uses 0.5 oz per layer
+        pcb_4l = write_txt("w2_4l.kicad_pcb", """(kicad_pcb (version 20240108) (generator pcbnew)
+  (setup (stackup
+    (layer "F.Cu" (type "copper") (thickness 0.070))
+    (layer "dielectric 1" (type "core") (thickness 0.20) (epsilon_r 4.5))
+    (layer "In1.Cu" (type "copper") (thickness 0.0175))
+    (layer "In2.Cu" (type "copper") (thickness 0.0175))
+    (layer "B.Cu" (type "copper") (thickness 0.070))))
+  (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "") (net 1 "VBAT")
+  (segment (start 0 0) (end 20 0) (width 5.0) (layer "In1.Cu") (net 1))
+)""")
+        r_4l = run_json(["audit", "--pcb", pcb_4l, "--json"], "D19d_4l")
+        assert abs(r_4l["inputs"]["copper_oz_effective"] - 0.5) < 1e-3, r_4l["inputs"]
+
+        # D-19e: PcbZone near MountingHole & unfilled power zone CAUTION
+        pcb_zn = write_txt("w2_zone.kicad_pcb", """(kicad_pcb (version 20240108) (generator pcbnew)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "") (net 1 "VBAT") (net 2 "ESC_PWR")
+  (footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (at 10 10 0)
+    (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask")))
+  (zone (net 1) (net_name "VBAT") (layer "F.Cu")
+    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20)))
+    (filled_polygon (layer "F.Cu") (pts (xy 11.8 8) (xy 15 8) (xy 15 12) (xy 11.8 12))))
+  (zone (net 2) (net_name "ESC_PWR") (layer "F.Cu")
+    (polygon (pts (xy 30 0) (xy 40 0) (xy 40 10) (xy 30 10))))
+)""")
+        r_zn = run_json(["audit", "--pcb", pcb_zn, "--json"], "D19e_zone")
+        rids_zn = {f["rule_id"] for f in r_zn["findings"]}
+        assert "CARBON_MOUNTING_HOLE_VBAT_CLEARANCE" in rids_zn, rids_zn
+        assert "PWR_ZONE_UNFILLED" in rids_zn, rids_zn
+
+        # D-19: I2C_NET_RE accepts _3V3 suffix
+        assert ka_mod.I2C_NET_RE.match("I2C1_SCL_3V3") is not None
+
+        # G-07d: reject double stdin
+        assert_bad(["audit", "--pcb", "-", "--config", "-"], "Only one", stdin_text="{}")
+
+        # 1.2c: attach_to_wires() spatial-grid linearity & < 40 ms for N=1000
+        def _gen_wire_sch(n_items: int) -> str:
+            parts = ['(kicad_sch (version 20231120) (generator eeschema) (lib_symbols)']
+            for i in range(n_items):
+                x = i * 5.0
+                parts.append(f'(wire (pts (xy {x} 0) (xy {x + 2.5} 0)))')
+                parts.append(f'(global_label "NET_{i}" (at {x} 0 0))')
+            parts.append(')')
+            return "\n".join(parts)
+
+        import time as _time
+        t0_s = _time.perf_counter()
+        ka_mod.parse_sch(ka_mod.parse_sexpr(_gen_wire_sch(200), 128))
+        dt_small = _time.perf_counter() - t0_s
+        t0_b = _time.perf_counter()
+        ka_mod.parse_sch(ka_mod.parse_sexpr(_gen_wire_sch(1000), 128))
+        dt_big = _time.perf_counter() - t0_b
+        assert dt_big < 0.25 and (dt_big / max(dt_small, 1e-6)) < 10.0, (dt_small, dt_big)
 

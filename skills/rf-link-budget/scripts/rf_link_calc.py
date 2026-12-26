@@ -516,9 +516,24 @@ def _apply_cli_overrides(cfg: dict[str, Any], args: argparse.Namespace) -> None:
         val = getattr(args, attr, None)
         if val is not None:
             section[key] = val
+    # G-07a: auto-select linear_angle when --polarization-angle-deg > 0 without explicit --polarization-mode
+    pol_ang_cli = getattr(args, "polarization_angle_deg", None)
+    pol_mode_cli = getattr(args, "polarization_mode", None)
+    if pol_ang_cli is not None and pol_ang_cli > 0.0:
+        if pol_mode_cli is None:
+            losses["polarization_mode"] = "linear_angle"
+        elif pol_mode_cli != "linear_angle":
+            raise InputError(
+                f"--polarization-angle-deg ({pol_ang_cli}) conflicts with --polarization-mode '{pol_mode_cli}' "
+                "(use --polarization-mode linear_angle or omit --polarization-mode)."
+            )
 
 
-def _validate_and_normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
+def _validate_and_normalize_config(
+    raw_cfg: dict[str, Any],
+    *,
+    sweep_max_distance_km: float | None = None,
+) -> dict[str, Any]:
     for sec in ("radio", "antennas", "losses", "path", "margins_and_regulatory"):
         if sec not in raw_cfg or not isinstance(raw_cfg[sec], dict):
             raise InputError(f"Config missing required object section '{sec}'.")
@@ -621,9 +636,10 @@ def _validate_and_normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
         path_in.get("obstacle_distance_km"), "path.obstacle_distance_km", allow_none=True
     )
     if obstacle_distance_km is not None:
-        if obstacle_distance_km <= 0.0 or obstacle_distance_km >= distance_km:
+        max_obs_dist = max(distance_km, sweep_max_distance_km) if sweep_max_distance_km is not None else distance_km
+        if obstacle_distance_km <= 0.0 or obstacle_distance_km >= max_obs_dist:
             raise InputError(
-                f"path.obstacle_distance_km ({obstacle_distance_km}) must satisfy 0 < d1 < distance_km ({distance_km})."
+                f"path.obstacle_distance_km ({obstacle_distance_km}) must satisfy 0 < d1 < distance_km ({max_obs_dist})."
             )
 
     min_fresnel_clearance = _require_num(
@@ -778,20 +794,36 @@ def solve_max_range_km(
         d_val = 10.0 ** log_d if log_d >= -300.0 else 0.0
         return 20.0 * log_d + base_loss + atm_loss_db_per_km * d_val - mapl_db
 
-    # Dynamic bracketing: start from the FSPL upper bound (clamped before overflow).
+    # Dynamic bracketing: start from the FSPL upper bound (clamped before overflow/underflow).
     log_fspl = (mapl_db - base_loss) / 20.0
+    if log_fspl < -300.0:
+        return 0.0
     max_safe_log = min(300.0, 300.0 - log_atm)
-    log_hi = min(log_fspl, max_safe_log)
-    while g(log_hi) < 0.0:
+    log_hi = max(-300.0, min(log_fspl, max_safe_log))
+    for _ in range(400):
+        if g(log_hi) >= 0.0:
+            break
         if log_hi >= max_safe_log:
             raise InputError("Unable to bracket maximum range under atmospheric attenuation (overflow).")
-        log_hi = min(log_hi + 2.0, max_safe_log)
+        nxt_hi = min(log_hi + 2.0, max_safe_log)
+        if nxt_hi == log_hi:
+            raise InputError("Unable to bracket maximum range under atmospheric attenuation (precision limit).")
+        log_hi = nxt_hi
+    else:
+        raise InputError("Unable to bracket maximum range under atmospheric attenuation (iteration limit).")
 
-    log_lo = log_hi - 1.0
-    while g(log_lo) > 0.0:
+    log_lo = max(-300.0, log_hi - 1.0)
+    for _ in range(400):
+        if g(log_lo) <= 0.0:
+            break
         if log_lo <= -300.0:
             return 0.0
-        log_lo = max(log_lo - 2.0, -300.0)
+        nxt_lo = max(log_lo - 2.0, -300.0)
+        if nxt_lo == log_lo:
+            return 0.0
+        log_lo = nxt_lo
+    else:
+        return 0.0
 
     # Up to 150 iterations ensures convergence even across wide dynamic brackets.
     for _ in range(150):
@@ -894,7 +926,38 @@ def compute_fresnel(
             "note": note,
         }
     else:
-        u_star = tx_height_m / (tx_height_m + rx_height_m)
+        # Exact 1D minimization over curved Earth (k = earth_k_factor) via coarse grid + golden-section search
+        def _grazing_frac(u: float) -> float:
+            d1_u = u * d_total_m
+            d2_u = (1.0 - u) * d_total_m
+            f1_u = math.sqrt(wavelength_m * d1_u * d2_u / d_total_m)
+            bulge_u = (d1_u * d2_u) / (2.0 * r_eff_m)
+            los_u = tx_height_m + (rx_height_m - tx_height_m) * u
+            return (los_u - bulge_u) / f1_u
+
+        eps_u = 1e-9
+        u_flat = max(eps_u, min(1.0 - eps_u, tx_height_m / (tx_height_m + rx_height_m)))
+        samples = sorted(set([eps_u + (1.0 - 2.0 * eps_u) * (i / 63.0) for i in range(64)] + [u_flat]))
+        best_i = min(range(len(samples)), key=lambda i: _grazing_frac(samples[i]))
+        a_u = samples[max(0, best_i - 1)]
+        b_u = samples[min(len(samples) - 1, best_i + 1)]
+        inv_phi = (math.sqrt(5.0) - 1.0) * 0.5
+        c_u = b_u - inv_phi * (b_u - a_u)
+        d_u = a_u + inv_phi * (b_u - a_u)
+        fc_u = _grazing_frac(c_u)
+        fd_u = _grazing_frac(d_u)
+        for _ in range(80):
+            if b_u - a_u < 1e-12:
+                break
+            if fc_u < fd_u:
+                b_u, d_u, fd_u = d_u, c_u, fc_u
+                c_u = b_u - inv_phi * (b_u - a_u)
+                fc_u = _grazing_frac(c_u)
+            else:
+                a_u, c_u, fc_u = c_u, d_u, fd_u
+                d_u = a_u + inv_phi * (b_u - a_u)
+                fd_u = _grazing_frac(d_u)
+        u_star = 0.5 * (a_u + b_u)
         d1_g_m = u_star * d_total_m
         d2_g_m = (1.0 - u_star) * d_total_m
         f1_g_m = math.sqrt(wavelength_m * d1_g_m * d2_g_m / d_total_m)
@@ -917,7 +980,7 @@ def compute_fresnel(
             "note": (
                 "Ground grazing < required Fresnel fraction; two-ray reflection risk near lower antenna (arXiv:1707.04621)."
                 if grazing_warn
-                else "Flat-earth ground grazing clearance meets the required 1st Fresnel fraction."
+                else f"Curved-earth (k={earth_k_factor:.3g}) ground grazing clearance meets the required 1st Fresnel fraction."
             ),
         }
 
@@ -1480,7 +1543,11 @@ def run_range_sweep(
             "verdict": res["verdict"],
         })
 
-    ref = analyze_link(cfg)
+    ref_cfg = json.loads(json.dumps(cfg))
+    if base_obs is not None and base_obs >= ref_cfg["path"]["distance_km"]:
+        ref_cfg["path"]["obstacle_distance_km"] = None
+        ref_cfg["path"]["obstacle_height_m"] = 0.0
+    ref = analyze_link(ref_cfg)
     return {
         "schema_version": SCHEMA_VERSION,
         "profile_id": cfg["profile_id"],
@@ -1537,16 +1604,19 @@ def analyze_coexistence(
     near_field_boundary_m = max(d_reactive_m, d_fraunhofer_m)
     near_field_warning = separation_m < near_field_boundary_m
 
-    # Isolation & coupled levels (far-field Friis approximation)
+    # Isolation & coupled levels (far-field Friis approximation, clamped >= 0 dB to forbid passive gain)
     sep_km = separation_m / 1000.0
-    iso_tx_db = compute_fspl_db(sep_km, tx_freq_mhz)
+    raw_iso_tx_db = compute_fspl_db(sep_km, tx_freq_mhz)
+    iso_tx_db = max(0.0, raw_iso_tx_db)
     p_oob_coupled_dbm = (
         tx_power_dbm + tx_side_gain_dbi + victim_oob_gain_dbi - iso_tx_db - filter_rejection_db
     )
     oob_blocking_margin_db = gnss_oob_blocking_dbm - p_oob_coupled_dbm
 
     gnss_ref_freq_mhz = GNSS_BANDS_MHZ["L1"]
-    iso_gnss_db = compute_fspl_db(sep_km, gnss_ref_freq_mhz)
+    raw_iso_gnss_db = compute_fspl_db(sep_km, gnss_ref_freq_mhz)
+    iso_gnss_db = max(0.0, raw_iso_gnss_db)
+    fspl_clamped_near_field = (raw_iso_tx_db < 0.0) or (raw_iso_gnss_db < 0.0)
     p_spur_inband_dbm = (
         tx_power_dbm
         - spurious_rejection_db
@@ -1586,9 +1656,11 @@ def analyze_coexistence(
         _check_product("imd2", "|f1 - f2|", abs(tx_freq_mhz - tx2_freq_mhz), critical=True)
         _check_product("imd2", "f1 + f2", tx_freq_mhz + tx2_freq_mhz, critical=True)
 
-        # IMD3: |2*f1 - f2| and |2*f2 - f1|
+        # IMD3: difference and sum products (|2*f1 - f2|, |2*f2 - f1|, 2*f1 + f2, 2*f2 + f1)
         _check_product("imd3", "|2*f1 - f2|", abs(2.0 * tx_freq_mhz - tx2_freq_mhz), critical=True)
         _check_product("imd3", "|2*f2 - f1|", abs(2.0 * tx2_freq_mhz - tx_freq_mhz), critical=True)
+        _check_product("imd3", "2*f1 + f2", 2.0 * tx_freq_mhz + tx2_freq_mhz, critical=True)
+        _check_product("imd3", "2*f2 + f1", 2.0 * tx2_freq_mhz + tx_freq_mhz, critical=True)
 
     critical_collision = any(c["severity"] == "CRITICAL" for c in collisions)
     non_critical_collision = any(c["severity"] == "CAUTION" for c in collisions)
@@ -1607,6 +1679,11 @@ def analyze_coexistence(
         warnings.append(
             f"Antenna separation ({separation_m:.3f} m) is inside reactive/Fraunhofer near-field boundary "
             f"({near_field_boundary_m:.3f} m); far-field Friis isolation is NOT conservative."
+        )
+    if fspl_clamped_near_field:
+        warnings.append(
+            "Far-field FSPL formula returned < 0 dB at this separation; clamped to 0.0 dB (near-field breakdown — "
+            "measure S21 isolation on a VNA)."
         )
     if p_oob_coupled_dbm >= gnss_oob_blocking_dbm:
         warnings.append(
@@ -1918,7 +1995,8 @@ def _load_effective_config(args: argparse.Namespace) -> dict[str, Any]:
     else:
         cfg = _build_preset_config(args.preset or DEFAULT_PROFILE_ID)
     _apply_cli_overrides(cfg, args)
-    return _validate_and_normalize_config(cfg)
+    sweep_max_d = getattr(args, "d_max_km", None) if getattr(args, "command", None) == "range-sweep" else None
+    return _validate_and_normalize_config(cfg, sweep_max_distance_km=sweep_max_d)
 
 
 def build_parser() -> _StrictArgumentParser:

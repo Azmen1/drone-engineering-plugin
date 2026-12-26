@@ -689,3 +689,44 @@ def check_rf_link_budget() -> None:
             bad_args, bp.returncode, bp.stderr
         )
 
+    # Wave 2 (v2.2): G-01 (timeout-protected), D-09d/e, D-11, G-07a/b
+    g01_p = run_cmd(
+        [*py, rf_script, "analyze", "--preset", "elrs_915_50hz",
+         "--misc-env-loss-db", "1.0000000000000009e+18",
+         "--atm-loss-db-per-km", "0.1", "--json"],
+        timeout=2.0,
+    )
+    assert g01_p.returncode == 0, g01_p.stderr
+    g01_res = parse_strict(g01_p.stdout, "G01_rf")
+    assert g01_res["link_budget"]["max_range_zero_margin_km"] == 0.0, g01_res["link_budget"]
+
+    imd_res = parse_strict(
+        run_cmd([*py, rf_script, "coexistence", "--tx-freq-mhz", "433", "--tx2-freq-mhz", "700", "--json"]).stdout,
+        "D09d_imd3_sum",
+    )
+    assert imd_res["verdict"] == "REDESIGN" and any("2*f1 + f2" in c["expression"] for c in imd_res["spectral_collisions"]), imd_res
+
+    nf_res = parse_strict(
+        run_cmd([*py, rf_script, "coexistence", "--tx-freq-mhz", "915", "--tx-power-dbm", "30", "--separation-m", "0.02", "--json"]).stdout,
+        "D09e_fspl_clamp",
+    )
+    assert nf_res["coupling"]["isolation_fspl_tx_freq_db"] >= 0.0, nf_res["coupling"]
+    assert nf_res["coupling"]["p_oob_coupled_dbm"] <= 30.0, nf_res["coupling"]
+
+    gr_res = parse_strict(
+        run_cmd([*py, rf_script, "fresnel", "--freq-mhz", "5800", "--distance-km", "70", "--d1-km", "35", "--tx-height-m", "20", "--rx-height-m", "200", "--json"]).stdout,
+        "D11_grazing",
+    )
+    assert gr_res["ground_grazing_check"]["grazing_warning"] is True, gr_res["ground_grazing_check"]
+    assert gr_res["ground_grazing_check"]["clearance_fraction"] < 0.45, gr_res["ground_grazing_check"]
+
+    pol_res = parse_strict(
+        run_cmd([*py, rf_script, "analyze", "--preset", "elrs_915_50hz", "--polarization-angle-deg", "45", "--json"]).stdout,
+        "G07a_pol",
+    )
+    assert abs(pol_res["link_budget"]["polarization_loss_db"] - 3.0103) < 0.01, pol_res["link_budget"]
+
+    obs_p = run_cmd([*py, rf_script, "range-sweep", "--preset", "dji_o3_5800", "--d-min-km", "1", "--d-max-km", "10", "--obstacle-distance-km", "5", "--obstacle-height-m", "20", "--json"])
+    assert obs_p.returncode == 0, obs_p.stderr
+    parse_strict(obs_p.stdout, "G07b_obs_sweep")
+
