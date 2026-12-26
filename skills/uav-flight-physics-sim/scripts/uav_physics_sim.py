@@ -7,7 +7,9 @@ import argparse
 import csv
 import json
 import math
+import os
 import sys
+from pathlib import Path
 from typing import Any
 
 G_ACCEL = 9.80665
@@ -114,7 +116,7 @@ def make_hex_preset() -> dict[str, Any]:
             "x_mm": mx_mm,
             "y_mm": my_mm,
             "z_mm": -18.0,
-            "spin": 1 if idx % 2 == 0 else -1,
+            "spin": -1 if idx % 2 == 0 else 1,
             "enabled": True,
         })
         cfg["components"].append({"name": f"Motor+Prop M{idx + 1}", "mass_g": 70.0, "x_mm": mx_mm, "y_mm": my_mm, "z_mm": -16.0, "radius_mm": 18.0, "height_mm": 32.0})
@@ -1219,6 +1221,21 @@ def mat_vec(r: tuple[tuple[float, float, float], ...], v: tuple[float, float, fl
     )
 
 
+def _open_safe_output_path(path: Path, force: bool) -> Any:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to write through symlink destination: {path}")
+    if path.exists() and not force:
+        raise ValueError(f"Refusing to overwrite existing file without --force: {path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_TRUNC if force else os.O_EXCL)
+    try:
+        fd = os.open(str(path), flags, 0o644)
+    except FileExistsError as exc:
+        raise ValueError(f"Refusing to overwrite existing file without --force: {path}") from exc
+    except OSError as exc:
+        raise ValueError(f"Refusing unsafe output path '{path}': {exc}") from exc
+    return os.fdopen(fd, "w", encoding="utf-8", newline="")
+
+
 def run_6dof_sim(
     cfg: dict[str, Any],
     duration_s: float,
@@ -1235,12 +1252,19 @@ def run_6dof_sim(
     payload_x_mm: float | None = None,
     payload_y_mm: float | None = None,
     fail_rotor: str | None = None,
+    force_csv: bool = False,
 ) -> dict[str, Any]:
     """RK4 6-DOF rigid-body hover + gust/payload-drop simulation in NED/FRD."""
     if duration_s <= 0.0 or dt <= 0.0:
         raise ValueError("duration_s and dt must be > 0.")
     if dt > duration_s:
         raise ValueError("dt must be <= duration_s.")
+    if csv_path:
+        csv_dest = Path(csv_path)
+        if csv_dest.is_symlink():
+            raise ValueError(f"Refusing to write CSV through symlink destination: {csv_dest}")
+        if csv_dest.exists() and not force_csv:
+            raise ValueError(f"Refusing to overwrite existing CSV without --force: {csv_dest}")
     if wind_ms < 0.0 or gust_ms < 0.0:
         raise ValueError("wind_ms and gust_ms must be >= 0.")
     if gust_start_s < 0.0 or gust_duration_s < 0.0:
@@ -1558,7 +1582,7 @@ def run_6dof_sim(
         state = [state[i] + (dt / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]) for i in range(len(state))]
 
     if csv_path and trace_rows:
-        with open(csv_path, "w", newline="", encoding="utf-8") as cf:
+        with _open_safe_output_path(Path(csv_path), force_csv) as cf:
             writer = csv.writer(cf)
             writer.writerow(["t_s", "x_m", "y_m", "alt_m", "roll_deg", "pitch_deg", "yaw_deg", "peak_thrust_n", "v_bus_v"])
             writer.writerows(trace_rows)
@@ -1676,6 +1700,7 @@ def main() -> int:
     p_sim.add_argument("--payload-y-mm", type=float)
     p_sim.add_argument("--fail-rotor")
     p_sim.add_argument("--csv")
+    p_sim.add_argument("--force", action="store_true", help="Allow overwriting an existing --csv file (never follows symlinks).")
 
     args = parser.parse_args()
 
@@ -1748,6 +1773,7 @@ def main() -> int:
             payload_x_mm=args.payload_x_mm,
             payload_y_mm=args.payload_y_mm,
             fail_rotor=args.fail_rotor,
+            force_csv=args.force,
         ))
         _ensure_finite_json(res, "result")
         if args.json:

@@ -415,6 +415,72 @@ def check_uav_exporter() -> None:
             raised = True
         assert raised, f"_check_xml_clean failed to reject: {bad_xml}"
 
+    # D-10: canonical AP_MotorsMatrix frame detection, spin parity & SERVO1..n order
+    hex_cfg = json.loads(run_cmd([*py, sim_script, "example", "--preset", "hex"]).stdout)
+    hex_exp = parse_json_strict(run_cmd([*py, exp_script, "--preset", "hex", "--format", "parm", "--json"]).stdout)
+    assert hex_exp["ardupilot_frame"]["frame_class"] == 2 and hex_exp["ardupilot_frame"]["frame_type"] == 0
+    smap = hex_exp["ardupilot_frame"]["servo_map"]
+    assert len(smap) == 6 and [e["servo"] for e in smap] == [1, 2, 3, 4, 5, 6]
+    assert [(e["angle_deg"], e["spin"]) for e in smap] == [
+        (0.0, -1), (180.0, 1), (240.0, -1), (60.0, 1), (300.0, 1), (120.0, -1),
+    ], smap
+    assert "SERVO1 ->" in hex_exp["artifacts"]["parm"] and "SERVO6 ->" in hex_exp["artifacts"]["parm"]
+
+    hex_inv = json.loads(json.dumps(hex_cfg))
+    for r in hex_inv["rotors"]:
+        r["spin"] = -r["spin"]
+    assert mod_exp.detect_ardupilot_frame(hex_inv["rotors"]) is None
+    q_po = json.loads(quad_ex)
+    for r in q_po["rotors"]:
+        r["spin"] = -r["spin"]
+    assert mod_exp.detect_ardupilot_frame(q_po["rotors"]) is None
+    y6_inv = [
+        {"id": f"M{i+1}", "x_mm": 200.0 * math.cos(math.radians(a)), "y_mm": 200.0 * math.sin(math.radians(a)), "z_mm": z, "spin": s}
+        for i, (a, z, s) in enumerate([(0, -10, 1), (0, 10, -1), (120, -10, 1), (120, 10, -1), (240, -10, 1), (240, 10, -1)])
+    ]
+    assert mod_exp.detect_ardupilot_frame(y6_inv) is None
+    y6a_valid = [
+        {"id": "T1", "x_mm": 200.0 * math.cos(math.radians(300)), "y_mm": 200.0 * math.sin(math.radians(300)), "z_mm": -15.0, "spin": -1},
+        {"id": "T2", "x_mm": 200.0 * math.cos(math.radians(60)), "y_mm": 200.0 * math.sin(math.radians(60)), "z_mm": -15.0, "spin": 1},
+        {"id": "T3", "x_mm": 200.0 * math.cos(math.radians(180)), "y_mm": 200.0 * math.sin(math.radians(180)), "z_mm": -15.0, "spin": 1},
+        {"id": "B1", "x_mm": 200.0 * math.cos(math.radians(300)), "y_mm": 200.0 * math.sin(math.radians(300)), "z_mm": 15.0, "spin": 1},
+        {"id": "B2", "x_mm": 200.0 * math.cos(math.radians(60)), "y_mm": 200.0 * math.sin(math.radians(60)), "z_mm": 15.0, "spin": -1},
+        {"id": "B3", "x_mm": 200.0 * math.cos(math.radians(180)), "y_mm": 200.0 * math.sin(math.radians(180)), "z_mm": 15.0, "spin": -1},
+    ]
+    assert mod_exp.detect_ardupilot_frame(y6a_valid) == (5, 0, "Y6A")
+
+    # D-23: PX4 rejects >12 rotors (CA_ROTOR0..11) and zero-thrust rotor keeps k_m_est > 0
+    r16 = json.loads(quad_ex)
+    r16["rotors"] = [
+        {"id": f"M{i+1}", "x_mm": 300.0 * math.cos(2.0 * math.pi * i / 16.0),
+         "y_mm": 300.0 * math.sin(2.0 * math.pi * i / 16.0), "z_mm": -10.0,
+         "spin": 1 if i % 2 == 0 else -1, "enabled": True}
+        for i in range(16)
+    ]
+    p16 = run_cmd([*py, exp_script, "--config", "-", "--format", "px4"], stdin_text=json.dumps(r16))
+    assert p16.returncode == 2 and "CA_ROTOR12_" not in p16.stdout and "at most 12 rotors" in p16.stderr, (p16.returncode, p16.stderr)
+
+    # 1.2a: --out-dir refuses overwrite without --force and ALWAYS refuses symlink destinations
+    with tempfile.TemporaryDirectory() as otd:
+        otd_p = Path(otd)
+        out_dir = otd_p / "export_out"
+        out_dir.mkdir()
+        first_exp = run_cmd([*py, exp_script, "--preset", "quad", "--format", "parm", "--out-dir", str(out_dir), "--json"])
+        assert first_exp.returncode == 0, first_exp.stderr
+        parm_dest = Path(parse_json_strict(first_exp.stdout)["written_files"]["parm"])
+        parm_dest.write_text("KEEP_EXPORT\n", encoding="utf-8")
+        no_force_exp = run_cmd([*py, exp_script, "--preset", "quad", "--format", "parm", "--out-dir", str(out_dir)])
+        assert no_force_exp.returncode == 2 and parm_dest.read_text(encoding="utf-8") == "KEEP_EXPORT\n", no_force_exp.stderr
+        with_force_exp = run_cmd([*py, exp_script, "--preset", "quad", "--format", "parm", "--out-dir", str(out_dir), "--force"])
+        assert with_force_exp.returncode == 0 and "ARMING_CHECK 1" in parm_dest.read_text(encoding="utf-8"), with_force_exp.stderr
+
+        sentinel_exp = otd_p / "sentinel_exp.txt"
+        sentinel_exp.write_text("DO_NOT_OVERWRITE_EXPORT\n", encoding="utf-8")
+        parm_dest.unlink()
+        parm_dest.symlink_to(sentinel_exp)
+        sym_exp = run_cmd([*py, exp_script, "--preset", "quad", "--format", "parm", "--out-dir", str(out_dir), "--force"])
+        assert sym_exp.returncode == 2 and sentinel_exp.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE_EXPORT\n", sym_exp.stderr
+
 
 def check_battery_optimizer() -> None:
     py = [sys.executable, "-B"]

@@ -158,7 +158,8 @@ def check_flight_log_analysis() -> None:
         ap_rec = f3d["fft"]["notch_recommendations"]["ardupilot"]
         px_rec = f3d["fft"]["notch_recommendations"]["px4"]
         assert ap_rec["INS_HNTCH_MODE"] == 3 and "2606.19929" in ap_rec["mode_rationale"]
-        assert abs(ap_rec["INS_HNTCH_FREQ"] - 90.0) < 0.2
+        assert abs(ap_rec["INS_HNTCH_REF"] - 1.0) < 1e-6, ap_rec
+        assert abs(ap_rec["INS_HNTCH_FREQ"] - 45.0) < 0.2, ap_rec
         assert ap_rec["INS_HNTCH_HMNCS"] == 131, ap_rec
         assert abs(px_rec["IMU_GYRO_NF0_FRQ"] - 90.0) < 0.2
 
@@ -507,6 +508,7 @@ def check_flight_log_analysis() -> None:
         assert abs(uh_res["fft"]["dominant_peaks"][0]["freq_hz"] - 90.0) < 0.5
         assert uh_res["fft"]["interactional_harmonics_detected"] == ["2x", "8x"], uh_res["fft"]
         assert uh_res["fft"]["notch_recommendations"]["ardupilot"]["INS_HNTCH_MODE"] == 3
+        assert abs(uh_res["fft"]["notch_recommendations"]["ardupilot"]["INS_HNTCH_REF"] - 1.0) < 1e-6
 
         # FL12: ArduPilot DataFlash (.bin) full numerical equivalence vs CSV (all 19 format chars + idempotent FMT 0x80)
         df_chunks = [
@@ -1200,9 +1202,23 @@ def check_flight_log_analysis() -> None:
         mr_csv = write_csv(td / "w3a_multirate.csv", "time_s,gyro_x,gyro_y,gyro_z,rpm,ctun.tho,rc_rssi,rc_failsafe", mr_rows)
         mr_res = run_json(["analyze", "--csv", str(mr_csv), "--fft-size", "128", "--json"], "W3a_P2_03_mr")
         assert mr_res["subsystems"]["fft"]["fundamental_hz"]["source"] == "rpm_channel"
-        assert abs(mr_res["subsystems"]["fft"]["notch_recommendations"]["ardupilot"]["INS_HNTCH_REF"] - 0.45) < 1e-6
+        assert mr_res["subsystems"]["fft"]["notch_recommendations"]["ardupilot"]["INS_HNTCH_MODE"] == 3
+        assert abs(mr_res["subsystems"]["fft"]["notch_recommendations"]["ardupilot"]["INS_HNTCH_REF"] - 1.0) < 1e-6
         assert mr_res["subsystems"]["rc"]["failsafe_count"] == 1
         assert mr_res["subsystems"]["rc"]["status"] == "FAIL"
+
+        # D-02: paired MODE=1 (throttle only, no RPM) vs --has-esc-telemetry (MODE=3, REF=1.0)
+        m1_rows = [
+            f"{i * 0.005:.6f},{0.05 * math.sin(2.0 * math.pi * 40.0 * i * 0.005):.6f},0.0,0.0,{'450' if i % 16 == 0 else ''}"
+            for i in range(256)
+        ]
+        m1_csv = write_csv(td / "w3a_mode1.csv", "time_s,gyro_x,gyro_y,gyro_z,ctun.tho", m1_rows)
+        m1_res = run_json(["analyze", "--csv", str(m1_csv), "--fft-size", "128", "--json"], "D02_mode1")
+        m1_ap = m1_res["subsystems"]["fft"]["notch_recommendations"]["ardupilot"]
+        assert m1_ap["INS_HNTCH_MODE"] == 1 and abs(m1_ap["INS_HNTCH_REF"] - 0.45) < 1e-6, m1_ap
+        m3_res = run_json(["analyze", "--csv", str(m1_csv), "--fft-size", "128", "--has-esc-telemetry", "--json"], "D02_mode3_flag")
+        m3_ap = m3_res["subsystems"]["fft"]["notch_recommendations"]["ardupilot"]
+        assert m3_ap["INS_HNTCH_MODE"] == 3 and abs(m3_ap["INS_HNTCH_REF"] - 1.0) < 1e-6, m3_ap
 
         assert_bad_bin(["analyze", "--csv", str(gps_ma_csv), "--gnss-hdop-p95-fail", "4.0", "--gnss-hdop-max-fail", "3.0"], "Inverted")
 

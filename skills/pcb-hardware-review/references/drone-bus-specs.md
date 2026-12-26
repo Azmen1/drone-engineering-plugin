@@ -11,7 +11,8 @@ Quick engineering reference for Pixhawk/Dronecode interoperability and clean UAV
 | **TELEM (6-pin)** | JST-GH 6P | `+5V` | `TX` (out) | `RX` (in) | `CTS` | `RTS` | `GND` | `3.3V` TTL UART; cross `TX <-> RX` |
 | **CAN / DroneCAN (4-pin)** | JST-GH 4P | `+5V` | `CAN_H` | `CAN_L` | `GND` | — | — | `120 Ω` termination at physical bus ends only |
 | **I2C (4-pin)** | JST-GH 4P | `+5V` | `SCL` | `SDA` | `GND` | — | — | `3.3V` logic with pull-ups (`2.2k - 4.7k` total) |
-| **GPS1 / GNSS+Mag (10-pin)** | JST-GH 10P | `+5V` | `TX` | `RX` | `CAN1_H` | `CAN1_L` | `SCL` | Pins 7-10: `SDA`, `SAFETY_SW`, `SAFETY_LED`, `GND` |
+| **GPS1 / GNSS+Mag (10-pin)** | JST-GH 10P | `+5V` | `TX` (out) | `RX` (in) | `I2C1_SCL` | `I2C1_SDA` | `SAFETY_SW` | Pins 7-10: `SAFETY_LED`, `VDD_3V3`, `BUZZER` (`5-24V`), `GND` (Pixhawk DS-009; no CAN pins) |
+| **GPS2 / Secondary GNSS (6-pin)** | JST-GH 6P | `+5V` | `TX` (out) | `RX` (in) | `I2C2_SCL` | `I2C2_SDA` | `GND` | Standard 6-pin UART+I2C GNSS port (no safety switch/buzzer) |
 | **POWER / SMBus (6-pin)** | JST-GH 6P | `+5V` | `+5V` | `I_SENSE` / `SCL` | `V_SENSE` / `SDA` | `GND` | `GND` | Analog PM or I2C/SMBus smart power module |
 | **DEBUG / SWD (6-pin)** | JST-SH 6P | `+3.3V_TARGET` | `TX` | `RX` | `SWDIO` | `SWCLK` | `GND` | Target `3.3V` sense (not power output on standard debuggers) |
 

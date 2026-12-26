@@ -1,6 +1,6 @@
 ---
 trigger: glob
-globs: "**/*.kicad_sch, **/*.kicad_pcb, **/*.kicad_pro, **/*.kicad_sym, **/*.kicad_mod"
+globs: "**/*.kicad_sch, **/*.kicad_pcb, **/*.kicad_pro, **/*.kicad_sym, **/*.kicad_mod, **/*.kicad_dru, **/*.kicad_prl, **/*.net, **/*.PcbDoc, **/*.SchDoc"
 description: Safety and layout guardrails when editing or reviewing KiCad UAV schematics and PCBs.
 ---
 

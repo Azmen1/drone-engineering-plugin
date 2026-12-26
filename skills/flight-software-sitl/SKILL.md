@@ -24,7 +24,7 @@ Before writing or reviewing control/navigation code, verify and state explicitly
 ## 2. Simulation-First Verification (SITL + Gazebo)
 
 Never test untested autonomy or flight-mode logic directly on real hardware:
-1. **Model & parameter export**: Run [scripts/uav_export.py](scripts/uav_export.py) (`--config <json|->` or `--preset quad|hex|coax`, `--format sdf|urdf|px4|parm|all`, `--out-dir <dir>`) to generate consistent `FLU m` Gazebo Harmonic `.sdf`/`.urdf`, `FRD m` PX4 `CA_ROTOR*` (`.px4params` with per-cell `BAT1_V_*`), and ArduPilot `.parm` (linearized `MOT_THST_HOVER = mean(T_i)/T_max_local`, `ARMING_CHECK 1`). By default it exports commented near-hover `motorConstant`/`momentConstant` plus conservative forward-flight `rotorDragCoefficient`/`rollingMomentCoefficient`; pass `--hover-only` to zero the drag/rolling coefficients or override any constant explicitly via CLI. Verify CW/CCW turning directions and `CA_ROTOR*_KM` signs match the airframe mixer before spinning motors.
+1. **Model & parameter export**: Run [scripts/uav_export.py](scripts/uav_export.py) (`--config <json|->` or `--preset quad|hex|coax`, `--format sdf|urdf|px4|parm|all`, `--out-dir <dir>`, optional `--force` to overwrite regular files — symlinks are always refused) to generate consistent `FLU m` Gazebo Harmonic `.sdf`/`.urdf`, `FRD m` PX4 `CA_ROTOR0..11` (max 12 rotors, `.px4params` with per-cell `BAT1_V_*`), and ArduPilot `.parm` (linearized `MOT_THST_HOVER = mean(T_i)/T_max_local`, `ARMING_CHECK 1`, canonical `AP_MotorsMatrix` `SERVO1..SERVOn` map). By default it exports commented near-hover `motorConstant`/`momentConstant` plus conservative forward-flight `rotorDragCoefficient`/`rollingMomentCoefficient`; pass `--hover-only` to zero the drag/rolling coefficients or override any constant explicitly via CLI. Verify CW/CCW turning directions and `CA_ROTOR*_KM` signs match the airframe mixer before spinning motors.
 2. **Nominal mission test**: Run takeoff, hover, waypoint/offboard trajectory, and landing in PX4 SITL or ArduPilot SITL with Gazebo.
 3. **Fault injection tests**: Explicitly verify behavior under:
    - Offboard/companion heartbeat loss (timeout fallback to Hold/Loiter/RTL).
@@ -52,7 +52,7 @@ Always enforce this staged gate before real flight:
   - Verify motor order and spin direction against the exact frame mixer diagram.
   - Verify battery voltage/current telemetry against a calibrated multimeter.
 - **Stage B — Controlled First Hover**:
-  - Confirm all pre-arm checks are re-enabled (no temporary bench overrides left active).
+  - Confirm all pre-arm checks are re-enabled (`ARMING_CHECK 1`, all `CBRK_* 0`). Any temporary bench override (`ARMING_CHECK != 1` or `CBRK_* != 0`) requires **explicit human confirmation** (`# PROPS-OFF` comments are documentary only and do not bypass `safety_hook.py`).
   - Test manual/stabilized mode before altitude/position hold, and position hold before autonomous/offboard modes.
   - Confirm immediate manual override works at any moment.
 

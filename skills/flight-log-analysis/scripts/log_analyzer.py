@@ -245,9 +245,9 @@ THRESHOLD_CATALOG: dict[str, dict[str, Any]] = {
     "notch_bw_ratio": {
         "default": 0.5,
         "unit": "ratio",
-        "formula": "BW_Hz = max(10.0, notch_bw_ratio * INS_HNTCH_FREQ)",
+        "formula": "BW_Hz = min(0.5 * f_notch, max(10.0, notch_bw_ratio * f_ref)) (PX4 capped at 100.0 Hz)",
         "provenance": "initial_estimate",
-        "source": "Conservative FFT-driven ArduPilot harmonic notch bandwidth (0.5 * f_notch, min 10 Hz; frame_transform.py uses a narrower 0.25 * f_notch analytical baseline)",
+        "source": "Conservative FFT-driven ArduPilot harmonic notch bandwidth (0.5 * f_ref clamped to <= 0.5 * INS_HNTCH_FREQ; frame_transform.py uses a narrower 0.25 * f_notch analytical baseline)",
         "override_key": "notch_bw_ratio",
     },
     "dt_jitter_caution_pct": {
@@ -437,7 +437,7 @@ THRESHOLD_CATALOG: dict[str, dict[str, Any]] = {
     "ins_hntch_mode_rpm_ref": {
         "default": 3,
         "unit": "enum",
-        "formula": "INS_HNTCH_MODE = 3 when ESC/RPM telemetry is present or --has-esc-telemetry is set",
+        "formula": "INS_HNTCH_MODE=3, INS_HNTCH_REF=1.0, INS_HNTCH_FREQ=max(10.0, 0.5 * f_1x) when ESC/RPM telemetry is present or --has-esc-telemetry is set",
         "provenance": "verified_reference",
         "source": "docs/roadmap-melhorias.md Phase 6a & docs/analise-referencias.md §3.1 (arXiv:2606.19929)",
         "override_key": None,
@@ -2284,7 +2284,24 @@ def _analyze_fft(
             ))
         else:
             rec_freq = min(max(10.0, f_1x), safe_max_freq)
-            rec_bw = min(safe_max_freq, max(10.0, bw_ratio * rec_freq))
+            if hntch_mode == 3:
+                ap_ref = 1.0
+                ap_freq = min(safe_max_freq, max(10.0, 0.5 * rec_freq))
+                ap_bw = min(safe_max_freq, 0.5 * ap_freq, max(10.0, bw_ratio * rec_freq))
+                mode_rationale = (
+                    "ESC/RPM telemetry detected or declared (reinforced by arXiv:2606.19929); "
+                    "INS_HNTCH_REF=1.0 and INS_HNTCH_FREQ set to ~0.5x hover fundamental as minimum tracking floor."
+                )
+            elif hntch_mode == 4:
+                ap_ref = 1.0
+                ap_freq = rec_freq
+                ap_bw = min(safe_max_freq, 0.5 * ap_freq, max(10.0, bw_ratio * ap_freq))
+            else:
+                ap_ref = _round_clean(thr_est, 2)
+                ap_freq = rec_freq
+                ap_bw = min(safe_max_freq, 0.5 * ap_freq, max(10.0, bw_ratio * ap_freq))
+            px_freq = rec_freq
+            px_bw = min(100.0, safe_max_freq, 0.5 * px_freq, max(10.0, bw_ratio * px_freq))
             hmncs_orders = {1} | {h for h in detected_harmonic_orders if (h * f_1x) < safe_max_freq}
             hmncs_mask = sum(1 << (h - 1) for h in hmncs_orders)
             above_safe = sorted(h for h in detected_harmonic_orders if (h * f_1x) >= safe_max_freq)
@@ -2306,16 +2323,16 @@ def _analyze_fft(
                 "ardupilot": {
                     "INS_HNTCH_ENABLE": 1,
                     "INS_HNTCH_MODE": hntch_mode,
-                    "INS_HNTCH_FREQ": _round_clean(rec_freq, 1),
-                    "INS_HNTCH_BW": _round_clean(rec_bw, 1),
+                    "INS_HNTCH_FREQ": _round_clean(ap_freq, 1),
+                    "INS_HNTCH_BW": _round_clean(ap_bw, 1),
                     "INS_HNTCH_HMNCS": hmncs_mask,
                     "INS_HNTCH_ATT": 40.0,
-                    "INS_HNTCH_REF": _round_clean(thr_est, 2),
+                    "INS_HNTCH_REF": _round_clean(ap_ref, 2),
                     "mode_rationale": mode_rationale,
                 },
                 "px4": {
-                    "IMU_GYRO_NF0_FRQ": _round_clean(rec_freq, 1),
-                    "IMU_GYRO_NF0_BW": _round_clean(rec_bw, 1),
+                    "IMU_GYRO_NF0_FRQ": _round_clean(px_freq, 1),
+                    "IMU_GYRO_NF0_BW": _round_clean(px_bw, 1),
                     "IMU_GYRO_DNF_EN": 1,
                 },
             }

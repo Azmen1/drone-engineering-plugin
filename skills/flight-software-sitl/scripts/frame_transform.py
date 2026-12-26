@@ -330,7 +330,14 @@ def calc_notch(
     f_elec = f_1x * (poles / 2.0)
     ref_rpm = hover_rpm if hover_rpm is not None else rpm
     ref_1x = ref_rpm / 60.0
-    bw_hz = round(max(10.0, ref_1x * 0.25), 1)
+    ap_freq_hz = round(ref_1x, 1)
+    raw_ap_bw = min(0.5 * ref_1x, max(10.0, ref_1x * 0.25))
+    ap_bw_hz = math.floor(min(raw_ap_bw, 0.5 * ap_freq_hz) * 10.0 + 1e-9) / 10.0
+    px_bw_hz = round(min(100.0, ap_bw_hz), 1)
+    hmncs_set = {1, 2}
+    if 1 <= blades <= 8:
+        hmncs_set.add(blades)
+    hmncs_mask = sum(1 << (h - 1) for h in hmncs_set)
     return {
         "rpm": rpm,
         "hover_rpm": round(ref_rpm, 1),
@@ -344,14 +351,15 @@ def calc_notch(
         "electrical_freq_hz": round(f_elec, 2),
         "ardupilot_params": {
             "INS_HNTCH_ENABLE": 1,
-            "INS_HNTCH_FREQ": round(ref_1x, 1),
-            "INS_HNTCH_BW": bw_hz,
+            "INS_HNTCH_MODE": 1,
+            "INS_HNTCH_FREQ": ap_freq_hz,
+            "INS_HNTCH_BW": ap_bw_hz,
             "INS_HNTCH_REF": round(hover_throttle, 2),
-            "INS_HNTCH_HMNCS": 3,
+            "INS_HNTCH_HMNCS": hmncs_mask,
         },
         "px4_params": {
-            "IMU_GYRO_NF0_FRQ": round(ref_1x, 1),
-            "IMU_GYRO_NF0_BW": bw_hz,
+            "IMU_GYRO_NF0_FRQ": ap_freq_hz,
+            "IMU_GYRO_NF0_BW": px_bw_hz,
             "IMU_GYRO_DNF_EN": 1,
         },
     }
@@ -406,7 +414,7 @@ def format_transform_report(cmd: str, res: dict[str, Any]) -> str:
         f"=== Harmonic Notch ({res['rpm']} RPM, {res['blades']} blades, {res['motor_poles']} poles) ===",
         f"Motor Harmonics  : 1x={res['motor_1x_hz']} Hz | 2x={res['motor_2x_hz']} Hz | 3x={res['motor_3x_hz']} Hz",
         f"BPF / Electrical : BPF1={res['blade_pass_1x_hz']} Hz | BPF2={res['blade_pass_2x_hz']} Hz | Elec={res['electrical_freq_hz']} Hz",
-        f"ArduPilot Params : INS_HNTCH_ENABLE={ap['INS_HNTCH_ENABLE']} INS_HNTCH_FREQ={ap['INS_HNTCH_FREQ']} INS_HNTCH_BW={ap['INS_HNTCH_BW']} INS_HNTCH_REF={ap['INS_HNTCH_REF']} INS_HNTCH_HMNCS={ap['INS_HNTCH_HMNCS']}",
+        f"ArduPilot Params : INS_HNTCH_ENABLE={ap['INS_HNTCH_ENABLE']} INS_HNTCH_MODE={ap['INS_HNTCH_MODE']} INS_HNTCH_FREQ={ap['INS_HNTCH_FREQ']} INS_HNTCH_BW={ap['INS_HNTCH_BW']} INS_HNTCH_REF={ap['INS_HNTCH_REF']} INS_HNTCH_HMNCS={ap['INS_HNTCH_HMNCS']}",
         f"PX4 Params       : IMU_GYRO_NF0_FRQ={px['IMU_GYRO_NF0_FRQ']} IMU_GYRO_NF0_BW={px['IMU_GYRO_NF0_BW']} IMU_GYRO_DNF_EN={px['IMU_GYRO_DNF_EN']}",
     ])
 

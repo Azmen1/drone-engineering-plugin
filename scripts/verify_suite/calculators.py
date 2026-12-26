@@ -363,7 +363,18 @@ def run_calculator_smoke_tests() -> None:
     assert n_res["blade_pass_1x_hz"] == 400.0
     assert n_res["electrical_freq_hz"] == 1400.0
     assert n_res["ardupilot_params"]["INS_HNTCH_FREQ"] == 100.0
+    assert n_res["ardupilot_params"]["INS_HNTCH_MODE"] == 1
+    assert n_res["ardupilot_params"]["INS_HNTCH_HMNCS"] == 3
     assert n_res["px4_params"]["IMU_GYRO_NF0_FRQ"] == 100.0
+
+    # D-22: notch BW clamps & 3-blade harmonics
+    n_lo = json.loads(run_cmd([*py, ft_script, "notch", "--rpm", "450", "--blades", "2", "--poles", "14", "--json"]).stdout)
+    assert n_lo["ardupilot_params"]["INS_HNTCH_BW"] <= 0.5 * n_lo["ardupilot_params"]["INS_HNTCH_FREQ"] + 1e-9, n_lo
+    n_hi = json.loads(run_cmd([*py, ft_script, "notch", "--rpm", "30000", "--blades", "2", "--poles", "14", "--json"]).stdout)
+    assert n_hi["px4_params"]["IMU_GYRO_NF0_BW"] <= 100.0, n_hi
+    n_b3 = json.loads(run_cmd([*py, ft_script, "notch", "--rpm", "6000", "--blades", "3", "--poles", "14", "--json"]).stdout)
+    assert n_b3["ardupilot_params"]["INS_HNTCH_HMNCS"] == 7, n_b3
+    assert n_b3["ardupilot_params"]["INS_HNTCH_MODE"] == 1, n_b3
 
     # 5. uav_physics_sim.py
     sim_script = str(ROOT / "skills/uav-flight-physics-sim/scripts/uav_physics_sim.py")
@@ -677,6 +688,22 @@ def run_calculator_smoke_tests() -> None:
     pcb_neg0 = run_cmd([*py, pcb_script, "i2c", "--vol-max", "-0.0", "--json"])
     assert pcb_neg0.returncode == 0, pcb_neg0.stderr
     parse_strict_json(pcb_neg0.stdout, "W4_pcb_neg0")
+
+    # 1.2b: sim --csv refuses overwrite without --force and always refuses symlink destination
+    with tempfile.TemporaryDirectory() as sim_td:
+        sim_td_p = Path(sim_td)
+        reg_csv = sim_td_p / "trace.csv"
+        reg_csv.write_text("KEEP_ME\n", encoding="utf-8")
+        no_force = run_cmd([*py, sim_script, "sim", "--preset", "quad", "--duration-s", "0.05", "--dt", "0.01", "--csv", str(reg_csv)])
+        assert no_force.returncode == 2 and reg_csv.read_text(encoding="utf-8") == "KEEP_ME\n", no_force.stderr
+        with_force = run_cmd([*py, sim_script, "sim", "--preset", "quad", "--duration-s", "0.05", "--dt", "0.01", "--csv", str(reg_csv), "--force"])
+        assert with_force.returncode == 0 and reg_csv.read_text(encoding="utf-8").startswith("t_s,"), with_force.stderr
+        sentinel_sim = sim_td_p / "sentinel_sim.csv"
+        sentinel_sim.write_text("DO_NOT_OVERWRITE_SIM\n", encoding="utf-8")
+        sym_sim = sim_td_p / "sym_trace.csv"
+        sym_sim.symlink_to(sentinel_sim)
+        sym_p = run_cmd([*py, sim_script, "sim", "--preset", "quad", "--duration-s", "0.05", "--dt", "0.01", "--csv", str(sym_sim), "--force"])
+        assert sym_p.returncode == 2 and sentinel_sim.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE_SIM\n", sym_p.stderr
 
     # Strict parse of Phase 1 calculator outputs already obtained (parse_constant + anti -0.0)
     for raw_label, raw_out in (

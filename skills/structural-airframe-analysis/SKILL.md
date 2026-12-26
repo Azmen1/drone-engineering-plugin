@@ -21,14 +21,14 @@ Verify baseline geometric constraints first:
 ## 2. Mass Properties, CG & Moments of Inertia
 
 Use [scripts/arm_cg_calc.py](scripts/arm_cg_calc.py) (`cg` subcommand) rather than estimating by eye:
-1. Tabulate every major component (`name`, `mass_g`, `x_mm`, `y_mm`, `z_mm`, plus optional `dims_mm: [lx, ly, lz]` or `radius_mm`/`height_mm` for parallel-axis self-inertia) relative to the geometric thrust center.
+1. Tabulate every major component (`name`, `mass_g`, `x_mm`, `y_mm`, `z_mm`, plus optional `dims_mm: [lx, ly, lz]` or `radius_mm`/`height_mm` for parallel-axis self-inertia) relative to the geometric thrust center in right-handed **FRD** (`+X` Forward, `+Y` Right, `+Z` Down).
 2. Check 3D CG offset: keep lateral/longitudinal `(x, y)` CG within `<= 2-3%` of wheelbase from thrust center (tighter for hover efficiency; check both full-payload and no-payload configs if payload is detachable).
 3. Minimize moments of inertia (`Ixx`, `Iyy`, `Izz`) by placing heavy masses (battery, companion compute, gimbal) close to the CG.
 
 ## 3. Arm Bending, Stiffness & Resonance Check
 
 Use [scripts/arm_cg_calc.py](scripts/arm_cg_calc.py) (`arm` subcommand) with peak thrust load factor (typically `2.5x - 3.5x` max static thrust per motor to cover crash/gust/hard-maneuver loads):
-- Verify structural safety factor (`SF >= 2.0` for static peak load on CFRP/aluminum; `>= 2.5-3.0` on printed polymers due to creep and anisotropy), and pass `--motor-torque-nm` to check combined bending + torsional von Mises stress.
+- Verify structural safety factor (`SF >= 2.0` for static peak load on CFRP/aluminum; `>= 2.5-3.0` on printed polymers due to creep and anisotropy), and pass `--motor-torque-nm` to check motor reaction torque (which induces in-plane arm bending; note that isotropic von Mises does not capture CFRP interlaminar/bearing shear limits).
 - Verify both static 1x and design-load tip deflection remain small enough to avoid altering rotor plane alignment or inducing dynamic coupling.
 - **Resonance margin**: Compare the arm's 1st cantilever natural frequency `f_n` against motor 1x rotational frequency (`RPM / 60`) and blade-pass frequency (`N_blades * RPM / 60`) across hover and cruise/max throttle (`--hover-rpm` and `--max-rpm`). Separate `f_n` from operating excitation frequencies by at least `>= 20-25%` and keep it outside the operating sweep band.
 

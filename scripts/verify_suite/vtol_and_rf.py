@@ -81,14 +81,27 @@ def check_fixed_wing_vtol() -> None:
     qpc = qpa["cruise"]
     qpp = qp_res["autopilot_params"]
     qp_blk = qp_res["quadplane"]
+    eas_fac = math.sqrt(qp_res["environment"]["rho_kg_m3"] / 1.225)
+    assert qpp["airspeed_convention"] == "EAS_CAS_m_s"
     assert 8.0 <= qpa["v_stall_ms"] <= 14.0, qpa["v_stall_ms"]
     assert qpc["airspeed_ms"] >= 1.25 * qpa["v_stall_ms"]
-    assert qpp["px4"]["VT_ARSP_TRANS"] >= 1.20 * qpa["v_stall_ms"]
-    assert qpp["px4"]["VT_ARSP_BLEND"] <= qpp["px4"]["VT_ARSP_TRANS"]
-    assert qpa["v_stall_ms"] < qpp["ardupilot"]["Q_ASSIST_SPEED"] < qpp["px4"]["VT_ARSP_TRANS"]
+    assert qpp["px4"]["VT_ARSP_TRANS"] >= round(1.20 * qpa["v_stall_ms"] * eas_fac, 2)
+    assert qpp["px4"]["FW_AIRSPD_MIN"] <= qpp["px4"]["VT_ARSP_BLEND"] <= qpp["px4"]["VT_ARSP_TRANS"]
+    assert qpa["v_stall_ms"] * eas_fac < qpp["ardupilot"]["Q_ASSIST_SPEED"] < qpp["px4"]["VT_ARSP_TRANS"]
     assert qpp["ardupilot"]["Q_ENABLE"] == 1
-    assert abs(qpp["ardupilot"]["AIRSPEED_CRUISE"] - round(qpc["airspeed_ms"], 2)) < 1e-6
+    assert abs(qpp["ardupilot"]["AIRSPEED_CRUISE"] - round(qpc["airspeed_ms"] * eas_fac, 2)) < 1e-6
+    assert qpp["ardupilot"]["Q_TRANSITION_MS"] == 5000, qpp["ardupilot"]
     assert qpp["ardupilot"]["Q_TRANS_FAIL"] > 15.0
+
+    # D-08: 3000 m altitude EAS/CAS conversion & D-21: Q_ASSIST_SPEED > AIRSPEED_CRUISE -> REDESIGN
+    fw_3k = parse_strict(run_cmd([*py, fw_script, "analyze", "--preset", "quadplane_mapping", "--altitude-m", "3000", "--json"]).stdout, "D08_3k")
+    eas_3k = math.sqrt(fw_3k["environment"]["rho_kg_m3"] / 1.225)
+    assert fw_3k["autopilot_params"]["airspeed_convention"] == "EAS_CAS_m_s"
+    assert abs(fw_3k["autopilot_params"]["px4"]["FW_AIRSPD_STALL"] - round(fw_3k["aerodynamics"]["v_stall_ms"] * eas_3k, 2)) < 1e-6
+    qa_bad = json.loads(qp_ex_raw)
+    qa_bad["quadplane"]["q_assist_factor"] = 1.80
+    qa_res = parse_strict(run_cmd([*py, fw_script, "analyze", "--config", "-", "--json"], stdin_text=json.dumps(qa_bad)).stdout, "D21_qa")
+    assert qa_res["verdict"] == "REDESIGN" and qa_res["feasible"] is False, qa_res
     assert qp_blk["twr_hover"] >= 1.8
     exp_roc = (
         qp_res["cruise_power_check"]["p_prop_elec_max_w"] * qpc["eta_cruise_total"] - qpc["p_aero_w"]

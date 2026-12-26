@@ -927,6 +927,12 @@ def _validate_and_analyze(cfg: dict[str, Any]) -> dict[str, Any]:
         v_trans_ms = v_trans_override if v_trans_override is not None else (v_trans_factor * v_stall_ms)
         q_assist_ms = q_assist_factor * v_stall_ms
 
+        if q_assist_ms >= v_cruise or q_assist_ms > v_trans_ms:
+            failures.append(
+                f"QuadPlane Q_ASSIST_SPEED={q_assist_ms:.2f} m/s invalid "
+                f"(must be < V_cruise={v_cruise:.2f} m/s and <= V_trans={v_trans_ms:.2f} m/s)."
+            )
+
         if twr_hover < 1.50:
             failures.append(f"QuadPlane hover TWR={twr_hover:.2f} < 1.50 (insufficient vertical margin).")
         elif twr_hover < 1.80:
@@ -1191,34 +1197,38 @@ def _validate_and_analyze(cfg: dict[str, Any]) -> dict[str, Any]:
         else:
             c_rating_status = "PASS"
 
-    # Autopilot parameters (PX4 m/s & ArduPlane 4.x m/s)
+    # Autopilot parameters (PX4 m/s & ArduPlane 4.x m/s in EAS/CAS)
+    eas_factor = math.sqrt(rho / RHO_SL)
     px4_params: dict[str, Any] = {
-        "FW_AIRSPD_STALL": round(v_stall_ms, 2),
-        "FW_AIRSPD_MIN": round(1.15 * v_stall_ms, 2),
-        "FW_AIRSPD_TRIM": round(v_cruise, 2),
-        "FW_AIRSPD_MAX": round(max(1.35 * v_carson_ms, 1.20 * v_cruise), 2),
+        "FW_AIRSPD_STALL": round(v_stall_ms * eas_factor, 2),
+        "FW_AIRSPD_MIN": round(1.15 * v_stall_ms * eas_factor, 2),
+        "FW_AIRSPD_TRIM": round(v_cruise * eas_factor, 2),
+        "FW_AIRSPD_MAX": round(max(1.35 * v_carson_ms, 1.20 * v_cruise) * eas_factor, 2),
     }
     ardu_params: dict[str, Any] = {
-        "AIRSPEED_MIN": round(1.15 * v_stall_ms, 2),
-        "AIRSPEED_CRUISE": round(v_cruise, 2),
+        "AIRSPEED_MIN": round(1.15 * v_stall_ms * eas_factor, 2),
+        "AIRSPEED_CRUISE": round(v_cruise * eas_factor, 2),
     }
     autopilot_notes = [
-        "ArduPlane 4.x AIRSPEED_MIN and AIRSPEED_CRUISE are in m/s (legacy TRIM_ARSPD_CM was in cm/s).",
-        "PX4 FW_AIRSPD_* and VT_ARSP_* parameters are in m/s; validate with a calibrated airspeed sensor before flight.",
-        "Keep safety checks enabled (never set ARMING_CHECK=0 or non-zero CBRK_* for flight).",
+        f"All autopilot airspeed parameters are converted to EAS/CAS m/s (TAS * sqrt(rho/rho_0) = {eas_factor:.4f}).",
+        "ArduPlane 4.x AIRSPEED_MIN and AIRSPEED_CRUISE are in m/s EAS/CAS (legacy TRIM_ARSPD_CM was in cm/s).",
+        "PX4 FW_AIRSPD_* and VT_ARSP_* parameters are in m/s EAS/CAS; validate with a calibrated airspeed sensor before flight.",
+        "Keep safety checks enabled (never set ARMING_CHECK != 1 or non-zero CBRK_* for flight).",
     ]
     if is_qp and v_trans_ms is not None and q_assist_ms is not None:
-        vt_blend = min(v_trans_ms, max(1.05 * v_stall_ms, 0.85 * v_trans_ms))
-        px4_params["VT_ARSP_TRANS"] = round(v_trans_ms, 2)
-        px4_params["VT_ARSP_BLEND"] = round(vt_blend, 2)
+        vt_blend = min(v_trans_ms, max(1.15 * v_stall_ms, 0.85 * v_trans_ms))
+        px4_params["VT_ARSP_TRANS"] = round(v_trans_ms * eas_factor, 2)
+        px4_params["VT_ARSP_BLEND"] = round(vt_blend * eas_factor, 2)
         t_fwd_eff = max(5.0, transition_fwd_s)
+        q_transition_ms = int(round(min(5.0, max(3.0, 0.5 * transition_fwd_s)) * 1000.0))
         ardu_params["Q_ENABLE"] = 1
-        ardu_params["Q_ASSIST_SPEED"] = round(q_assist_ms, 2)
-        ardu_params["Q_TRANSITION_MS"] = int(round(t_fwd_eff * 1000.0))
+        ardu_params["Q_ASSIST_SPEED"] = round(q_assist_ms * eas_factor, 2)
+        ardu_params["Q_TRANSITION_MS"] = q_transition_ms
         ardu_params["Q_TRANS_FAIL"] = int(max(15, math.ceil(1.5 * t_fwd_eff)))
         autopilot_notes.append(
-            "PX4 VT_ARSP_BLEND is bounded <= VT_ARSP_TRANS; tune transition pitch/throttle on a calm test day "
-            "to mitigate pitch-up and windmilling (Mathur & Atkins arXiv:2301.12316)."
+            "PX4 VT_ARSP_BLEND is bounded in [FW_AIRSPD_MIN, VT_ARSP_TRANS]; ArduPlane Q_TRANSITION_MS is the "
+            "post-AIRSPEED_MIN lift-motor ramp-down window (3000-5000 ms, default 5000 ms). Tune transition pitch/throttle "
+            "on a calm test day to mitigate pitch-up and windmilling (Mathur & Atkins arXiv:2301.12316)."
         )
 
     if failures:
@@ -1409,6 +1419,8 @@ def _validate_and_analyze(cfg: dict[str, Any]) -> dict[str, Any]:
             },
         },
         "autopilot_params": {
+            "airspeed_convention": "EAS_CAS_m_s",
+            "tas_to_eas_factor": round(eas_factor, 6),
             "px4": px4_params,
             "ardupilot": ardu_params,
             "notes": autopilot_notes,

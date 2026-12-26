@@ -1,6 +1,6 @@
 ---
 trigger: glob
-globs: "**/*.scad, **/*.FCStd, **/*.FCMacro, **/*.fcmacro, **/*.step, **/*.stp, **/*.stl, **/*.3mf, **/*.dxf"
+globs: "**/*.scad, **/*.FCStd, **/*.FCMacro, **/*.fcmacro, **/*.step, **/*.stp, **/*.stl, **/*.3mf, **/*.dxf, **/*.iges, **/*.igs, **/*.obj, **/*.amf, **/*.f3d, **/*.SLDPRT, **/*.SLDASM"
 description: Parametric CAD, DFM, and carbon-insulation guardrails for UAV mechanical files.
 ---
 

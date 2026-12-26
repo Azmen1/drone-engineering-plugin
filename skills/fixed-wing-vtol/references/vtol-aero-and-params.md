@@ -63,17 +63,19 @@ A clean parabolic polar with fixed $C_{D0}$ overpredicts QuadPlane cruise and tr
 
 ## 4. Autopilot Parameter Map & Units
 
+All autopilot airspeed parameters below are reported in **`EAS/CAS` (`m/s`)**: $V_{\text{EAS}} = V_{\text{TAS}}\sqrt{\rho / \rho_0}$.
+
 | Firmware | Parameter | Unit | Formula / Bound |
 | --- | --- | --- | --- |
-| PX4 | `FW_AIRSPD_STALL` | `m/s` | $V_{\text{stall}}$ |
-| PX4 | `FW_AIRSPD_MIN` | `m/s` | $1.15\,V_{\text{stall}}$ |
-| PX4 | `FW_AIRSPD_TRIM` | `m/s` | $V_{\text{cruise}}$ |
-| PX4 | `FW_AIRSPD_MAX` | `m/s` | $\max(1.35\,V_{\text{Carson}},\ 1.20\,V_{\text{cruise}})$ |
-| PX4 (QP) | `VT_ARSP_TRANS` | `m/s` | $V_{\text{trans}}$ (default $1.25\,V_{\text{stall}}$) |
-| PX4 (QP) | `VT_ARSP_BLEND` | `m/s` | $\min(V_{\text{trans}}, \max(1.05\,V_{\text{stall}}, 0.85\,V_{\text{trans}}))$ (`<= VT_ARSP_TRANS`) |
-| ArduPlane 4.x | `AIRSPEED_MIN` | `m/s` | $1.15\,V_{\text{stall}}$ |
-| ArduPlane 4.x | `AIRSPEED_CRUISE` | `m/s` | $V_{\text{cruise}}$ *(note: legacy ArduPlane used `TRIM_ARSPD_CM` in `cm/s`)* |
+| PX4 | `FW_AIRSPD_STALL` | `m/s` (EAS/CAS) | $V_{\text{stall,EAS}}$ |
+| PX4 | `FW_AIRSPD_MIN` | `m/s` (EAS/CAS) | $1.15\,V_{\text{stall,EAS}}$ |
+| PX4 | `FW_AIRSPD_TRIM` | `m/s` (EAS/CAS) | $V_{\text{cruise,EAS}}$ |
+| PX4 | `FW_AIRSPD_MAX` | `m/s` (EAS/CAS) | $\max(1.35\,V_{\text{Carson}},\ 1.20\,V_{\text{cruise}}) \cdot \sqrt{\rho/\rho_0}$ |
+| PX4 (QP) | `VT_ARSP_TRANS` | `m/s` (EAS/CAS) | $V_{\text{trans,EAS}}$ (default $1.25\,V_{\text{stall,EAS}}$) |
+| PX4 (QP) | `VT_ARSP_BLEND` | `m/s` (EAS/CAS) | $\min(V_{\text{trans}}, \max(1.15\,V_{\text{stall}}, 0.85\,V_{\text{trans}})) \cdot \sqrt{\rho/\rho_0}$ (`[FW_AIRSPD_MIN, VT_ARSP_TRANS]`) |
+| ArduPlane 4.x | `AIRSPEED_MIN` | `m/s` (EAS/CAS) | $1.15\,V_{\text{stall,EAS}}$ |
+| ArduPlane 4.x | `AIRSPEED_CRUISE` | `m/s` (EAS/CAS) | $V_{\text{cruise,EAS}}$ *(note: legacy ArduPlane used `TRIM_ARSPD_CM` in `cm/s`)* |
 | ArduPlane (QP) | `Q_ENABLE` | flag | `1` |
-| ArduPlane (QP) | `Q_ASSIST_SPEED` | `m/s` | $1.15\,V_{\text{stall}}$ |
-| ArduPlane (QP) | `Q_TRANSITION_MS` | `ms` | $\max(5000,\ 1000\,t_{\text{fwd,trans}})$ |
+| ArduPlane (QP) | `Q_ASSIST_SPEED` | `m/s` (EAS/CAS) | $1.15\,V_{\text{stall,EAS}}$ (must satisfy `Q_ASSIST_SPEED <= V_trans` and `< V_cruise`) |
+| ArduPlane (QP) | `Q_TRANSITION_MS` | `ms` | Post-`AIRSPEED_MIN` lift-motor ramp-down window (`3000–5000 ms`, default `5000 ms`) |
 | ArduPlane (QP) | `Q_TRANS_FAIL` | `s` | $\max(15,\ \lceil 1.5 \max(5, t_{\text{fwd,trans}})\rceil)$ |
