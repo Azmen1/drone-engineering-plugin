@@ -22,7 +22,7 @@ Run this systematic audit whenever reviewing drone electronics (`.kicad_sch`, `.
 ## 2. High-Current Layout & Thermal Integrity
 
 - Verify copper weight (`1 oz` vs `2 oz+`), trace/polygon width (IPC-2152 for expected temperature rise), and via stitching across layers for battery and motor-phase paths.
-- Check clearances/creepage between `VBAT+` and `GND` (especially on `6S-12S` designs and near carbon-fiber mounting holes).
+- Check clearances/creepage between `VBAT+` and `GND` **and** between separate HV rails (HV-to-HV, especially on `6S-12S` designs and near carbon-fiber mounting holes). Consult [references/drone-bus-specs.md](references/drone-bus-specs.md) for the canonical Pixhawk DS-009 **GPS1 10-pin** (UART + I2C + safety switch/LED + buzzer, no CAN) vs **GPS2 6-pin** (UART + I2C) pinouts.
 - Confirm mounting holes are electrically isolated (or explicitly grounded where intended) with keep-out clearance for M2/M3 screw heads and standoffs.
 
 ## 3. MCU, Clocks & Avionics Buses

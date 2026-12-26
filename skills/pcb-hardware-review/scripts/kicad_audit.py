@@ -286,7 +286,7 @@ MOUNT_PIN_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 CAN_NET_RE = re.compile(r"^(.*?)CAN(\d*)_?(H|L|HIGH|LOW|P|N)$", re.IGNORECASE)
-I2C_NET_RE = re.compile(r"^(.*?)I2C(\d*)_?(SCL|SDA)(\d*)$", re.IGNORECASE)
+I2C_NET_RE = re.compile(r"^(.*?)I2C(\d*)_?(SCL|SDA)(\d*)(?:_(?:3V3|5V|1V8|INT|EXT))?$", re.IGNORECASE)
 I2C_PLAIN_RE = re.compile(r"^(?:.*/)?(SCL|SDA)(\d*)$", re.IGNORECASE)
 MOUNTING_HOLE_RE = re.compile(r"(?:MountingHole|MTG|M[2-5]_?HOLE|\bHOLE\b)", re.IGNORECASE)
 LOW_CAP_ESD_RE = re.compile(
@@ -381,24 +381,24 @@ def _supply_voltage_v(name: str, vbat_max_v: float) -> float | None:
     s = _net_leaf(name).upper()
     if not s or _is_gnd_net(s):
         return None
-    if re.match(r"^(?:\+)?(?:VBATT?|V_BATT?|BATT?\+?|BAT_MAIN|BATT_MAIN|V_?PACK|PACK\+?|PWR_IN|VIN|VSYS)", s):
+    # Exclude sense/ADC/monitor/divider/control signals (e.g. VBAT_SENSE, VBUS_DET)
+    if re.search(r"(?:^|_)(?:SENSE|SNS|ADC|MON|DIV|FB|EN|PG|PGOOD|FAULT|ALERT|DET|MEAS)(?:$|_)", s):
+        return None
+    if re.match(r"^(?:\+)?(?:VBATT?|V_BATT?|BATT?\+?|BAT_MAIN\w*|BATT_MAIN\w*|V_?PACK|PACK\+?|PWR_IN|VIN|VSYS)", s):
         return vbat_max_v
-    if re.match(r"^(?:\+)?5(?:\.0+)?V\b|^(?:\+)?5V0\b|^VBUS\b|^USB_5V\b", s):
-        return 5.0
-    if re.match(r"^(?:\+)?3(?:\.3+)?V\b|^(?:\+)?3V3\b|^VDD(?:_?3V3|_?IO|_?MCU|_?A)?\b|^VCC(?:_?3V3)?\b", s):
-        return 3.3
-    if re.match(r"^(?:\+)?1(?:\.8+)?V\b|^(?:\+)?1V8\b", s):
-        return 1.8
-    if re.match(r"^(?:\+)?2(?:\.5+)?V\b|^(?:\+)?2V5\b", s):
-        return 2.5
-    if re.match(r"^(?:\+)?12(?:\.0+)?V\b|^(?:\+)?12V\b", s):
+    # Match explicit voltage tags before generic VDD/VCC fallbacks (e.g. VDD_5V_PERIPH -> 5.0 V)
+    if re.search(r"(?:^|[_\+\-])12(?:\.0+)?V(?:$|[^0-9])", s):
         return 12.0
-    if re.match(r"^(?:\+)?3V3|^VDD|^VCC", s):
-        return 3.3
-    if re.match(r"^(?:\+)?5V", s):
+    if re.search(r"(?:^|[_\+\-])(?:5(?:\.0+)?V|5V0)(?:$|[^0-9])", s) or re.match(r"^VBUS\b|^USB_5V\b", s):
         return 5.0
-    if re.match(r"^(?:\+)?1V8", s):
+    if re.search(r"(?:^|[_\+\-])(?:3(?:\.3+)?V|3V3)(?:$|[^0-9])", s):
+        return 3.3
+    if re.search(r"(?:^|[_\+\-])(?:2(?:\.5+)?V|2V5)(?:$|[^0-9])", s):
+        return 2.5
+    if re.search(r"(?:^|[_\+\-])(?:1(?:\.8+)?V|1V8)(?:$|[^0-9])", s):
         return 1.8
+    if re.match(r"^VDD(?:_?IO|_?MCU|_?A)?\b|^VCC\b|^VDD|^VCC", s):
+        return 3.3
     return None
 
 
@@ -410,8 +410,11 @@ def _is_supply_net(name: str, vbat_max_v: float = 25.5) -> bool:
 def _is_value_dnp(val: str) -> bool:
     if not val:
         return False
-    # NEVER apply re.IGNORECASE on NF so "100 nF" / "100nF" / "100NF" is never flagged DNP.
-    return bool(DNP_DNI_RE.search(val) or NF_UPPER_RE.search(val))
+    if DNP_DNI_RE.search(val):
+        return True
+    # Strip leading numeric nanofarad value ("100 NF", "120 NF") so it is never confused with Not Fitted ("NF").
+    stripped = re.sub(r"^\s*(?:\d+(?:\.\d+)?|\.\d+)\s*NF\b", "", val)
+    return bool(NF_UPPER_RE.search(stripped))
 
 
 _R_MULT: dict[str, float] = {
@@ -998,6 +1001,8 @@ class PcbZone:
     layers: list[str]
     has_polygon: bool
     filled_polygon_count: int
+    filled_polygons: list[list[tuple[float, float]]] = dataclasses.field(default_factory=list)
+    filled_polygon_layers: list[str | None] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -1088,10 +1093,16 @@ def _canonical_copper_layers(stackup_order: list[str], extra_layers: list[str]) 
 
 
 def _expand_via_layers(raw_layers: list[str], copper_layers: list[str]) -> list[str]:
-    """Expand wildcard or (start_layer, end_layer) span to all traversed copper layers."""
+    """Expand wildcard, 'F&B.Cu', or (start_layer, end_layer) span to all traversed copper layers."""
     if any(lyr == "*.Cu" or "*" in lyr for lyr in raw_layers):
         return list(copper_layers)
-    cu = [lyr for lyr in raw_layers if _is_copper_layer(lyr)]
+    expanded_raw: list[str] = []
+    for lyr in raw_layers:
+        if lyr in ("F&B.Cu", "B&F.Cu"):
+            expanded_raw.extend(c for c in ("F.Cu", "B.Cu") if c in copper_layers or not copper_layers)
+        else:
+            expanded_raw.append(lyr)
+    cu = [lyr for lyr in expanded_raw if _is_copper_layer(lyr)]
     if len(cu) == 2 and cu[0] in copper_layers and cu[1] in copper_layers:
         i0 = copper_layers.index(cu[0])
         i1 = copper_layers.index(cu[1])
@@ -1107,9 +1118,10 @@ def _expand_via_layers(raw_layers: list[str], copper_layers: list[str]) -> list[
 
 def _pad_effective_copper_layers(pad: PcbPad, copper_layers: list[str]) -> list[str]:
     """Expand through-hole pad barrels across internal layers even if declared (F.Cu B.Cu)."""
-    if pad.pad_type == "thru_hole" and len(pad.layers) >= 2:
-        return _expand_via_layers(pad.layers, copper_layers)
-    return [lyr for lyr in pad.layers if _is_copper_layer(lyr)]
+    exp = _extract_copper_layers_from_wildcard(pad.layers, copper_layers)
+    if pad.pad_type == "thru_hole" and len(exp) >= 2:
+        return _expand_via_layers(exp, copper_layers)
+    return [lyr for lyr in exp if _is_copper_layer(lyr)]
 
 
 def _extract_copper_layers_from_wildcard(layers: list[str], copper_names: list[str]) -> list[str]:
@@ -1119,14 +1131,19 @@ def _extract_copper_layers_from_wildcard(layers: list[str], copper_names: list[s
             for c in copper_names:
                 if c not in out:
                     out.append(c)
-        elif lyr.endswith(".Cu"):
+        elif lyr in ("F&B.Cu", "B&F.Cu"):
+            targets = [c for c in ("F.Cu", "B.Cu") if c in copper_names] or ["F.Cu", "B.Cu"]
+            for c in targets:
+                if c not in out:
+                    out.append(c)
+        elif lyr.endswith(".Cu") and "*" not in lyr and "&" not in lyr:
             if lyr not in out:
                 out.append(lyr)
     return out
 
 
 def _is_copper_layer(layer: str) -> bool:
-    return layer.endswith(".Cu") and not layer.startswith("*")
+    return layer.endswith(".Cu") and "*" not in layer and "&" not in layer
 
 
 def _layer_kind(layer: str) -> str:
@@ -1314,7 +1331,7 @@ def parse_pcb(tree: list[Any]) -> PcbBoard:
                 discovered_cu.append(vl)
         vias.append(PcbVia(resolve_net(vn), vx, vy, size, drill, vlayers))
 
-    raw_zones: list[tuple[str, list[str], bool, int]] = []
+    raw_zones: list[tuple[str, list[str], bool, int, list[list[tuple[float, float]]], list[str | None]]] = []
     for zn in _children(tree, "zone"):
         znet = resolve_net(zn)
         if not znet:
@@ -1333,8 +1350,23 @@ def parse_pcb(tree: list[Any]) -> PcbBoard:
             if _is_copper_layer(zl):
                 discovered_cu.append(zl)
         has_poly = _first_child(zn, "polygon") is not None
-        filled_cnt = len(_children(zn, "filled_polygon"))
-        raw_zones.append((znet, zlayers, has_poly, filled_cnt))
+        fp_nodes = _children(zn, "filled_polygon")
+        filled_cnt = len(fp_nodes)
+        filled_polys: list[list[tuple[float, float]]] = []
+        filled_poly_layers: list[str | None] = []
+        for fpn in fp_nodes:
+            pts_node = _first_child(fpn, "pts")
+            if pts_node is None:
+                continue
+            pts_xy = [_parse_xy(p, "filled_polygon.xy") for p in _children(pts_node, "xy")]
+            if len(pts_xy) >= 3:
+                fp_lyn = _first_child(fpn, "layer")
+                fp_lyr = _atom_str(fp_lyn[1]) if fp_lyn and len(fp_lyn) >= 2 else None
+                if fp_lyr and _is_copper_layer(fp_lyr):
+                    discovered_cu.append(fp_lyr)
+                filled_polys.append(pts_xy)
+                filled_poly_layers.append(fp_lyr)
+        raw_zones.append((znet, zlayers, has_poly, filled_cnt, filled_polys, filled_poly_layers))
 
     # Collect raw pad layer names before finalizing canonical copper stackup order
     for fn in _children(tree, "footprint"):
@@ -1349,8 +1381,15 @@ def parse_pcb(tree: list[Any]) -> PcbBoard:
     copper_names = _canonical_copper_layers(stackup.copper_layer_order, discovered_cu)
 
     zones: list[PcbZone] = [
-        PcbZone(znet, _extract_copper_layers_from_wildcard(zlayers, copper_names), has_poly, filled_cnt)
-        for znet, zlayers, has_poly, filled_cnt in raw_zones
+        PcbZone(
+            znet,
+            _extract_copper_layers_from_wildcard(zlayers, copper_names),
+            has_poly,
+            filled_cnt,
+            filled_polys,
+            filled_poly_layers,
+        )
+        for znet, zlayers, has_poly, filled_cnt, filled_polys, filled_poly_layers in raw_zones
     ]
 
     footprints: list[PcbFootprint] = []
@@ -1586,11 +1625,21 @@ def _merge_multi_unit_symbols(symbols: list[SchSymbol]) -> list[SchSymbol]:
         first = grp[0]
         merged_props: dict[str, str] = {}
         merged_pins: list[SchPinInstance] = []
+        seen_pin_idx: dict[tuple[str, str], int] = {}
         value = ""
         footprint = ""
         lib_id = ""
         for u in grp:
-            merged_pins.extend(u.pins)
+            for p in u.pins:
+                if p.number:
+                    pkey = (p.number, p.name)
+                    if pkey in seen_pin_idx:
+                        ex_i = seen_pin_idx[pkey]
+                        if not merged_pins[ex_i].net and p.net:
+                            merged_pins[ex_i] = p
+                        continue
+                    seen_pin_idx[pkey] = len(merged_pins)
+                merged_pins.append(p)
             if not value and u.value:
                 value = u.value
             if not footprint and u.footprint:
@@ -1747,7 +1796,12 @@ def parse_sch(tree: list[Any]) -> Schematic:
         ref = props.get("Reference", "")
         val = props.get("Value", "")
         fp = props.get("Footprint", "")
-        is_power = lib_id.lower().startswith("power:") or ref.startswith("#PWR")
+        is_pwr_flag = (
+            lib_id.lower() in ("power:pwr_flag", "pwr_flag")
+            or val.strip().upper() == "PWR_FLAG"
+            or ref.startswith("#FLG")
+        )
+        is_power = lib_id.lower().startswith("power:") or ref.startswith("#PWR") or is_pwr_flag
         is_dnp = _is_sch_symbol_dnp(sn, props) and not is_power
         if is_dnp and ref:
             dnp_symbols.append(ref)
@@ -1758,6 +1812,10 @@ def parse_sch(tree: list[Any]) -> Schematic:
         inst_convert = _parse_int(conv_node[1], "symbol.convert") if conv_node is not None and len(conv_node) >= 2 else 1
 
         lp = lib_pins_map.get(lib_id)
+        if lp is None:
+            lib_name_node = _first_child(sn, "lib_name")
+            if lib_name_node is not None and len(lib_name_node) >= 2:
+                lp = lib_pins_map.get(_atom_str(lib_name_node[1]))
         pins: list[SchPinInstance] = []
         if lp is None:
             if ref and not is_power:
@@ -1786,18 +1844,23 @@ def parse_sch(tree: list[Any]) -> Schematic:
             )
         )
 
-    # Reconstruct nets via Union-Find on 0.01 mm quantized points
+    # Reconstruct nets via Union-Find on 0.01 mm quantized points + spatial grid for O(P+W) attachment
     dsu = _DSU()
+    wire_boxes: list[tuple[float, float, float, float]] = []
     for w in wires:
         dsu.union(_qpt(w.x1, w.y1), _qpt(w.x2, w.y2))
+        wire_boxes.append((min(w.x1, w.x2), min(w.y1, w.y2), max(w.x1, w.x2), max(w.y1, w.y2)))
+    wire_grid = _SpatialGrid(wire_boxes, cell_size=10.0) if wires else None
 
     # Connect junctions, labels, and pins that sit on wire segments
     def attach_to_wires(x: float, y: float) -> tuple[int, int]:
         qk = _qpt(x, y)
         dsu.find(qk)
-        for w in wires:
-            if _pt_on_wire(x, y, w):
-                dsu.union(qk, _qpt(w.x1, w.y1))
+        if wire_grid is not None:
+            for widx in wire_grid.query_radius((x, y, x, y), 0.05):
+                w = wires[widx]
+                if _pt_on_wire(x, y, w):
+                    dsu.union(qk, _qpt(w.x1, w.y1))
         return qk
 
     for jx, jy in junctions:
@@ -1811,6 +1874,13 @@ def parse_sch(tree: list[Any]) -> Schematic:
     power_roots: dict[str, list[tuple[int, int]]] = {}
     for sym in symbols:
         if sym.is_power:
+            # Never merge distinct rails through ERC-only power:PWR_FLAG / #FLG* symbols
+            if (
+                sym.lib_id.lower() in ("power:pwr_flag", "pwr_flag")
+                or sym.value.strip().upper() == "PWR_FLAG"
+                or sym.ref.startswith("#FLG")
+            ):
+                continue
             pname = sym.value.strip() or (sym.lib_id.split(":", 1)[1] if ":" in sym.lib_id else sym.lib_id)
             for pin in sym.pins:
                 qk = attach_to_wires(pin.x, pin.y)
@@ -1969,11 +2039,17 @@ def _detect_copper_oz(
     if cfg_oz is not None:
         return (cfg_oz, "config")
     if pcb is not None and pcb.stackup.copper_thickness_mm:
-        # Use minimum external copper layer thickness (conservative)
-        ext = [v for k, v in pcb.stackup.copper_thickness_mm.items() if k in ("F.Cu", "B.Cu")]
-        vals = ext if ext else list(pcb.stackup.copper_thickness_mm.values())
-        return (min(vals) * OZ_PER_MM, "pcb_stackup")
+        # Conservative minimum copper thickness across all copper layers (handles 2 oz ext / 0.5 oz int)
+        return (min(pcb.stackup.copper_thickness_mm.values()) * OZ_PER_MM, "pcb_stackup")
     return (1.0, "default")
+
+
+def _layer_copper_oz(
+    pcb: PcbBoard | None, layer: str, default_oz: float, explicit_override: bool
+) -> float:
+    if not explicit_override and pcb is not None and layer in pcb.stackup.copper_thickness_mm:
+        return pcb.stackup.copper_thickness_mm[layer] * OZ_PER_MM
+    return default_oz
 
 
 def _pad_distance_to_seg(pad: PcbPad, seg: PcbSegment) -> tuple[float, float, float]:
@@ -2022,6 +2098,8 @@ def _pad_distance_to_pad(p1: PcbPad, p2: PcbPad) -> tuple[float, float, float]:
 
 
 def _feature_distance_to_pt(feat_kind: str, feat: Any, px: float, py: float, pr: float) -> tuple[float, float, float]:
+    if feat_kind == "zone_poly":
+        return _polygon_distance_to_circle(feat, px, py, pr)
     if feat_kind == "seg":
         cx, cy, d = _closest_pt_on_seg(px, py, feat.x1, feat.y1, feat.x2, feat.y2)
         return (max(0.0, d - 0.5 * feat.width - pr), 0.5 * (px + cx), 0.5 * (py + cy))
@@ -2040,6 +2118,10 @@ def _feature_distance_to_pt(feat_kind: str, feat: Any, px: float, py: float, pr:
 
 def _feature_aabb(kind: str, feat: Any) -> tuple[float, float, float, float]:
     """Conservative axis-aligned bounding box (guaranteed enclosing)."""
+    if kind == "zone_poly":
+        xs = [p[0] for p in feat]
+        ys = [p[1] for p in feat]
+        return (min(xs), min(ys), max(xs), max(ys))
     if kind == "seg":
         hw = 0.5 * feat.width
         return (
@@ -2108,10 +2190,10 @@ class _SpatialGrid:
         if not (math.isfinite(radius) and all(math.isfinite(c) for c in box)):
             return [idx for idx, b in enumerate(boxes) if _aabb_min_dist(box, b) <= lim]
         inv = 1.0 / self.cell_size
-        ix0 = math.floor((box[0] - radius) * inv)
-        ix1 = math.floor((box[2] + radius) * inv)
-        iy0 = math.floor((box[1] - radius) * inv)
-        iy1 = math.floor((box[3] + radius) * inv)
+        ix0 = math.floor((box[0] - lim) * inv)
+        ix1 = math.floor((box[2] + lim) * inv)
+        iy0 = math.floor((box[1] - lim) * inv)
+        iy1 = math.floor((box[3] + lim) * inv)
         qnx = ix1 - ix0 + 1
         qny = iy1 - iy0 + 1
         if qnx > MAX_GRID_QUERY_CELLS or qny > MAX_GRID_QUERY_CELLS or qnx * qny > MAX_GRID_QUERY_CELLS:
@@ -2139,7 +2221,104 @@ class _SpatialGrid:
         return out
 
 
+def _polygon_distance_to_seg(poly: list[tuple[float, float]], seg: PcbSegment) -> tuple[float, float, float]:
+    hw = 0.5 * seg.width
+    if _point_in_polygon(seg.x1, seg.y1, poly) or _point_in_polygon(seg.x2, seg.y2, poly):
+        mx, my = (seg.x1, seg.y1) if _point_in_polygon(seg.x1, seg.y1, poly) else (seg.x2, seg.y2)
+        return (0.0, mx, my)
+    best_d = float("inf")
+    best_loc = (0.5 * (seg.x1 + seg.x2), 0.5 * (seg.y1 + seg.y2))
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        d, mx, my = _dist_seg_seg(seg.x1, seg.y1, seg.x2, seg.y2, x1, y1, x2, y2)
+        if d < best_d:
+            best_d = d
+            best_loc = (mx, my)
+            if best_d == 0.0:
+                break
+    return (max(0.0, best_d - hw), best_loc[0], best_loc[1])
+
+
+def _polygon_distance_to_via(poly: list[tuple[float, float]], via: PcbVia) -> tuple[float, float, float]:
+    return _polygon_distance_to_circle(poly, via.x, via.y, 0.5 * via.size)
+
+
+def _polygon_distance_to_pad(poly: list[tuple[float, float]], pad: PcbPad) -> tuple[float, float, float]:
+    is_box = pad.shape in ("rect", "roundrect", "trapezoid", "custom") or (
+        pad.shape == "oval" and abs(pad.size_x - pad.size_y) > 1e-6
+    )
+    if not is_box:
+        return _polygon_distance_to_circle(poly, pad.x, pad.y, 0.5 * max(pad.size_x, pad.size_y))
+    if _point_in_polygon(pad.x, pad.y, poly):
+        return (0.0, pad.x, pad.y)
+    # Check if any polygon vertex falls inside the pad OBB
+    rad = math.radians(-pad.rot_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    hx, hy = 0.5 * pad.size_x, 0.5 * pad.size_y
+    for px, py in poly:
+        lx = (px - pad.x) * ca - (py - pad.y) * sa
+        ly = (px - pad.x) * sa + (py - pad.y) * ca
+        if abs(lx) <= hx and abs(ly) <= hy:
+            return (0.0, px, py)
+    best_d = float("inf")
+    best_loc = (pad.x, pad.y)
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        d, mx, my = _dist_seg_obb(x1, y1, x2, y2, pad.x, pad.y, pad.size_x, pad.size_y, pad.rot_deg)
+        if d < best_d:
+            best_d = d
+            best_loc = (mx, my)
+            if best_d == 0.0:
+                break
+    return (max(0.0, best_d), best_loc[0], best_loc[1])
+
+
+def _polygon_distance_to_polygon(
+    poly1: list[tuple[float, float]], poly2: list[tuple[float, float]]
+) -> tuple[float, float, float]:
+    for px, py in poly1:
+        if _point_in_polygon(px, py, poly2):
+            return (0.0, px, py)
+    for px, py in poly2:
+        if _point_in_polygon(px, py, poly1):
+            return (0.0, px, py)
+    best_d = float("inf")
+    best_loc = (poly1[0][0], poly1[0][1])
+    n1, n2 = len(poly1), len(poly2)
+    for i in range(n1):
+        ax1, ay1 = poly1[i]
+        ax2, ay2 = poly1[(i + 1) % n1]
+        for j in range(n2):
+            bx1, by1 = poly2[j]
+            bx2, by2 = poly2[(j + 1) % n2]
+            d, mx, my = _dist_seg_seg(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2)
+            if d < best_d:
+                best_d = d
+                best_loc = (mx, my)
+                if best_d == 0.0:
+                    return (0.0, mx, my)
+    return (max(0.0, best_d), best_loc[0], best_loc[1])
+
+
 def _pair_edge_distance(k1: str, f1: Any, k2: str, f2: Any) -> tuple[float, float, float]:
+    if k1 == "zone_poly" and k2 == "zone_poly":
+        return _polygon_distance_to_polygon(f1, f2)
+    if k1 == "zone_poly" and k2 == "seg":
+        return _polygon_distance_to_seg(f1, f2)
+    if k1 == "seg" and k2 == "zone_poly":
+        return _polygon_distance_to_seg(f2, f1)
+    if k1 == "zone_poly" and k2 == "via":
+        return _polygon_distance_to_via(f1, f2)
+    if k1 == "via" and k2 == "zone_poly":
+        return _polygon_distance_to_via(f2, f1)
+    if k1 == "zone_poly" and k2 == "pad":
+        return _polygon_distance_to_pad(f1, f2)
+    if k1 == "pad" and k2 == "zone_poly":
+        return _polygon_distance_to_pad(f2, f1)
     if k1 == "seg" and k2 == "seg":
         d, mx, my = _dist_seg_seg(f1.x1, f1.y1, f1.x2, f1.y2, f2.x1, f2.y1, f2.x2, f2.y2)
         return (max(0.0, d - 0.5 * (f1.width + f2.width)), mx, my)
@@ -2159,6 +2338,46 @@ def _pair_edge_distance(k1: str, f1: Any, k2: str, f2: Any) -> tuple[float, floa
     if k1 == "via" and k2 == "pad":
         return _pad_distance_to_via(f2, f1)
     return _pad_distance_to_pad(f1, f2)
+
+
+def _lookup_power_net_cfg(net: str, power_nets_cfg: dict[str, Any]) -> dict[str, Any]:
+    if net in power_nets_cfg and isinstance(power_nets_cfg[net], dict):
+        return power_nets_cfg[net]
+    leaf = _net_leaf(net)
+    if leaf and leaf in power_nets_cfg and isinstance(power_nets_cfg[leaf], dict):
+        return power_nets_cfg[leaf]
+    return {}
+
+
+def _point_in_polygon(px: float, py: float, poly: list[tuple[float, float]]) -> bool:
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-30) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _polygon_distance_to_circle(
+    poly: list[tuple[float, float]], cx: float, cy: float, r: float
+) -> tuple[float, float, float]:
+    if _point_in_polygon(cx, cy, poly):
+        return (0.0, cx, cy)
+    best_d = float("inf")
+    best_loc = (cx, cy)
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        qx, qy, d_pt = _closest_pt_on_seg(cx, cy, x1, y1, x2, y2)
+        if d_pt < best_d:
+            best_d = d_pt
+            best_loc = (0.5 * (cx + qx), 0.5 * (cy + qy))
+    return (max(0.0, best_d - r), best_loc[0], best_loc[1])
 
 
 def _is_power_net_name(name: str, extra_power_nets: dict[str, Any]) -> bool:
@@ -2301,7 +2520,7 @@ def _audit_power_traces_vias(
     by_net: dict[str, Any] = {}
 
     for net in pwr_nets:
-        ncfg = power_nets_cfg.get(net, {}) if isinstance(power_nets_cfg.get(net), dict) else {}
+        ncfg = _lookup_power_net_cfg(net, power_nets_cfg)
         curr_a = float(ncfg.get("current_a", default_i))
         vmax_v = float(ncfg.get("v_max_v", default_v))
         segs = [s for s in pcb.segments if s.net == net and _is_copper_layer(s.layer)]
@@ -2321,6 +2540,26 @@ def _audit_power_traces_vias(
         )
         zone_layers = sorted({ly for z in zones for ly in z.layers})
         filled_poly_count = sum(z.filled_polygon_count for z in zones)
+        unfilled_zones = [z for z in zones if z.has_polygon and z.filled_polygon_count == 0]
+        if unfilled_zones:
+            checks += 1
+            cautions += 1
+            findings.append(
+                _make_finding(
+                    "PWR_ZONE_UNFILLED",
+                    "power_traces_vias",
+                    "CAUTION",
+                    "pcb",
+                    f"Power net '{net}' has {len(unfilled_zones)} unfilled zone(s) (polygon defined with zero filled_polygon entries); run zone fill ('B') in KiCad before DRC/audit.",
+                    "Refill all copper zones in KiCad PCB Editor and re-run audit.",
+                    "verified_reference",
+                    "KiCad PCB zone fill hygiene",
+                    net=net,
+                    measured=float(len(unfilled_zones)),
+                    limit=0.0,
+                    unit="count",
+                )
+            )
         uses_pour = len(zones) > 0
         if uses_pour and segs:
             routing_style = "pour_and_traces"
@@ -2329,13 +2568,22 @@ def _audit_power_traces_vias(
         else:
             routing_style = "discrete_traces_only"
 
+        explicit_oz_override = bool(power_nets_cfg.get("_explicit_copper_oz", False))
+        seg_oz_cache: dict[tuple[str, float], dict[str, Any]] = {}
         ext_ref = calc_trace(curr_a, temp_rise_c, copper_oz, "external", 50.0, via_amp_a=via_amp_a, v_max=vmax_v)
         int_ref = calc_trace(curr_a, temp_rise_c, copper_oz, "internal", 50.0, via_amp_a=via_amp_a, v_max=vmax_v)
+        copper_oz_by_layer: dict[str, float] = {}
 
         min_seg_w = min((s.width for s in segs), default=None)
         for seg in segs:
             checks += 1
-            ref = ext_ref if _layer_kind(seg.layer) == "external" else int_ref
+            lkind = _layer_kind(seg.layer)
+            seg_oz = _layer_copper_oz(pcb, seg.layer, copper_oz, explicit_oz_override)
+            copper_oz_by_layer[seg.layer] = _round_clean(seg_oz, 4)
+            skey = (lkind, round(seg_oz, 4))
+            if skey not in seg_oz_cache:
+                seg_oz_cache[skey] = calc_trace(curr_a, temp_rise_c, seg_oz, lkind, 50.0, via_amp_a=via_amp_a, v_max=vmax_v)
+            ref = seg_oz_cache[skey]
             w_2221 = float(ref["min_width_mm"])
             w_2152 = float(ref["ipc2152_plane_width_mm"])
             mid = (0.5 * (seg.x1 + seg.x2), 0.5 * (seg.y1 + seg.y2))
@@ -2347,7 +2595,7 @@ def _audit_power_traces_vias(
                         "power_traces_vias",
                         "FAIL",
                         "pcb",
-                        f"Net '{net}' segment width {seg.width:.3f} mm on {seg.layer} is below IPC-2152 estimate {w_2152:.3f} mm ({curr_a:.1f} A, {copper_oz:.2f} oz, dT={temp_rise_c:.1f} C).",
+                        f"Net '{net}' segment width {seg.width:.3f} mm on {seg.layer} is below IPC-2152 estimate {w_2152:.3f} mm ({curr_a:.1f} A, {seg_oz:.2f} oz, dT={temp_rise_c:.1f} C).",
                         f"Widen trace to >= {w_2221:.3f} mm (IPC-2221) or >= {w_2152:.3f} mm plane-coupled pour, or increase copper weight.",
                         "initial_estimate",
                         "IPC-2221 / IPC-2152 (via pcb_trace_calc.py)",
@@ -2428,7 +2676,7 @@ def _audit_power_traces_vias(
                         unit="mm",
                     )
                 )
-            elif annular < min_ann:
+            if annular < min_ann:
                 cautions += 1
                 findings.append(
                     _make_finding(
@@ -2463,6 +2711,7 @@ def _audit_power_traces_vias(
             "zone_count": len(zones),
             "filled_polygon_count": filled_poly_count,
             "zone_layers": zone_layers,
+            "copper_oz_by_layer": copper_oz_by_layer,
             "uses_copper_pour": uses_pour,
             "routing_style": routing_style,
         }
@@ -2509,10 +2758,21 @@ def _audit_hv_clearance_mounting(
                 continue
             for lyr in _pad_effective_copper_layers(pad, pcb.copper_layers):
                 features_by_layer.setdefault(lyr, []).append((pad.net, "pad", pad))
+    for z in pcb.zones:
+        if not z.net or not z.filled_polygons or not _is_power_net_name(z.net, power_nets_cfg):
+            continue
+        fallback_layers = [l for l in z.layers if _is_copper_layer(l)]
+        for idx, poly in enumerate(z.filled_polygons):
+            if len(poly) < 3:
+                continue
+            fp_lyr = z.filled_polygon_layers[idx] if idx < len(z.filled_polygon_layers) else None
+            target_layers = [fp_lyr] if (fp_lyr and _is_copper_layer(fp_lyr)) else fallback_layers
+            for lyr in target_layers:
+                features_by_layer.setdefault(lyr, []).append((z.net, "zone_poly", poly))
 
     hv_nets = {
         n for items in features_by_layer.values() for n, _, _ in items if _is_power_net_name(n, power_nets_cfg)
-    }
+    } | {z.net for z in pcb.zones if z.filled_polygons and _is_power_net_name(z.net, power_nets_cfg)}
     mounting_holes = [fp for fp in pcb.footprints if fp.is_mounting_hole]
     if not hv_nets and not mounting_holes:
         return {"status": "NOT_APPLICABLE", "checks_evaluated": 0, "fail_count": 0, "caution_count": 0, "metrics": {}}
@@ -2541,44 +2801,58 @@ def _audit_hv_clearance_mounting(
     for lyr in sorted(features_by_layer):
         items = features_by_layer[lyr]
         hv_items = [(n, k, f) for n, k, f in items if n in hv_nets]
-        other_items = [(n, k, f) for n, k, f in items if n not in hv_nets]
         if not hv_items:
             continue
         hv_boxes_by_layer[lyr] = [(_feature_aabb(hk, hf), hn, hk, hf) for hn, hk, hf in hv_items]
-        if not other_items:
-            continue
-        other_boxes = [_feature_aabb(ok, of) for _, ok, of in other_items]
+        # Query against ALL layer features so distinct HV-to-HV pairs are also verified.
+        all_boxes = [_feature_aabb(ok, of) for _, ok, of in items]
         hv_net_limits: dict[str, tuple[float, float, float]] = {}
         max_layer_lim = 0.0
         for hn, _, _ in hv_items:
             if hn not in hv_net_limits:
-                ncfg = power_nets_cfg.get(hn, {}) if isinstance(power_nets_cfg.get(hn), dict) else {}
+                ncfg = _lookup_power_net_cfg(hn, power_nets_cfg)
                 vmax = float(ncfg.get("v_max_v", default_v))
                 c_req, _ = required_clearance(vmax, lyr)
                 alert_lim = max(c_req, tight_factor * c_req) if vmax > 30.0 else c_req
                 hv_net_limits[hn] = (vmax, c_req, alert_lim)
                 if alert_lim > max_layer_lim:
                     max_layer_lim = alert_lim
-        grid = _SpatialGrid(other_boxes, cell_size=max(2.0, max_layer_lim))
-        other_net_set = {on for on, _, _ in other_items}
-        for hn, (vmax, c_req, alert_lim) in hv_net_limits.items():
-            checks += sum(1 for on in other_net_set if on != hn)
-        best_by_pair: dict[tuple[str, str], tuple[float, float, float]] = {}
-        for hv_box, hn, hk, hf in hv_boxes_by_layer[lyr]:
-            vmax, c_req, alert_lim = hv_net_limits[hn]
-            for idx in grid.query_radius(hv_box, alert_lim):
-                on, ok, of = other_items[idx]
+        grid = _SpatialGrid(all_boxes, cell_size=max(2.0, max_layer_lim))
+        all_net_set = {on for on, _, _ in items}
+        seen_pair_keys: set[tuple[str, str]] = set()
+        for hn in sorted(hv_net_limits):
+            for on in sorted(all_net_set):
                 if on == hn:
                     continue
-                d, mx, my = _pair_edge_distance(hk, hf, ok, of)
-                if d >= alert_lim - 1e-9:
+                pk = (hn, on) if (hn in hv_nets and on in hv_nets and hn > on) else (hn, on)
+                if on in hv_nets and hn > on:
+                    pk = (on, hn)
+                seen_pair_keys.add(pk)
+        checks += len(seen_pair_keys)
+        best_by_pair: dict[tuple[str, str], tuple[float, float, float, float, float, float]] = {}
+        for hv_box, hn, hk, hf in hv_boxes_by_layer[lyr]:
+            vmax_h, c_req_h, alert_h = hv_net_limits[hn]
+            for idx in grid.query_radius(hv_box, alert_h):
+                on, ok, of = items[idx]
+                if on == hn:
                     continue
-                pair_key = (hn, on)
+                if on in hv_net_limits:
+                    vmax_o, c_req_o, alert_o = hv_net_limits[on]
+                    pair_key = (hn, on) if hn < on else (on, hn)
+                    vmax_p = max(vmax_h, vmax_o)
+                    c_req_p = max(c_req_h, c_req_o)
+                    alert_p = max(alert_h, alert_o)
+                else:
+                    pair_key = (hn, on)
+                    vmax_p, c_req_p, alert_p = vmax_h, c_req_h, alert_h
+                d, mx, my = _pair_edge_distance(hk, hf, ok, of)
+                if d >= alert_p - 1e-9:
+                    continue
                 prev = best_by_pair.get(pair_key)
-                if prev is None or (d, mx, my) < prev:
-                    best_by_pair[pair_key] = (d, mx, my)
-        for (hn, on), (d, mx, my) in sorted(best_by_pair.items()):
-            vmax, c_req, alert_lim = hv_net_limits[hn]
+                if prev is None or (d, mx, my) < (prev[0], prev[1], prev[2]):
+                    best_by_pair[pair_key] = (d, mx, my, vmax_p, c_req_p, alert_p)
+        margin_pct = int(round((tight_factor - 1.0) * 100.0))
+        for (hn, on), (d, mx, my, vmax, c_req, alert_lim) in sorted(best_by_pair.items()):
             if d < c_req - 1e-9:
                 fails += 1
                 findings.append(
@@ -2608,10 +2882,10 @@ def _audit_hv_clearance_mounting(
                         "hv_clearance_mounting",
                         "CAUTION",
                         "pcb",
-                        f"Edge-to-edge clearance {d:.3f} mm between HV net '{hn}' and '{on}' on {lyr} meets {c_req:.3f} mm but lacks 25% margin ({alert_lim:.4f} mm) at {vmax:.1f} V.",
+                        f"Edge-to-edge clearance {d:.3f} mm between HV net '{hn}' and '{on}' on {lyr} meets {c_req:.3f} mm but lacks {margin_pct}% margin ({alert_lim:.4f} mm) at {vmax:.1f} V.",
                         f"Increase spacing to >= {alert_lim:.3f} mm for manufacturing/contamination margin.",
                         "initial_estimate",
-                        "IPC-2221B Table 6-1 + 25% margin guard",
+                        f"IPC-2221B Table 6-1 + {margin_pct}% margin guard",
                         net=hn,
                         references=[on],
                         location_mm=(mx, my),
@@ -2665,7 +2939,7 @@ def _audit_hv_clearance_mounting(
                 continue
             d, mx, my = _feature_distance_to_pt(hk, hf, hx, hy, r_hole)
             if d < best_dist:
-                ncfg = power_nets_cfg.get(hn, {}) if isinstance(power_nets_cfg.get(hn), dict) else {}
+                ncfg = _lookup_power_net_cfg(hn, power_nets_cfg)
                 best_dist = d
                 best_loc = (mx, my)
                 best_net = hn
@@ -3624,7 +3898,7 @@ def _audit_rf_gnss_esd_impedance(
                                     best_gap = d
                     z0, ood, reason = _ipc2141_microstrip_z0(w_mm, h_mm, t_mm, eps_r)
                     checks += 1
-                    if ood or z0 is None or not math.isfinite(best_gap):
+                    if ood or z0 is None or not math.isfinite(best_gap) or best_gap <= 1e-6:
                         cautions += 1
                         imp_metrics[pname] = {
                             "target_ohm": z_target,
@@ -3815,8 +4089,8 @@ def _audit_can_connectors_buses(
                 r_ohm = parse_resistance_ohm(sym.value)
                 if r_ohm is None:
                     continue
-                # Direct 120 ohm (110..130 ohm) between CAN_H and CAN_L
-                if {a, b} == {nh, nl} and 110.0 <= r_ohm <= 130.0:
+                # Direct 120 ohm (110..130 ohm) or over-terminated (< 90 ohm) resistor between CAN_H and CAN_L
+                if {a, b} == {nh, nl} and (110.0 <= r_ohm <= 130.0 or 0.0 < r_ohm < 90.0):
                     term_values.append(r_ohm)
                     term_refs.append(sym.ref)
                     term_details.append({"kind": "direct", "refs": [sym.ref], "r_eq_ohm": _round_clean(r_ohm, 2)})
@@ -4160,7 +4434,9 @@ def run_audit(args: argparse.Namespace) -> dict[str, Any]:
     pcb, sch = _load_inputs(args.pcb, args.sch, args.max_file_mb, args.max_depth, args.format)
 
     thresholds, thresholds_used = _build_thresholds(cfg, args)
-    power_nets_cfg = cfg.get("power_nets", {}) if isinstance(cfg.get("power_nets"), dict) else {}
+    power_nets_cfg = dict(cfg.get("power_nets", {})) if isinstance(cfg.get("power_nets"), dict) else {}
+    if args.copper_oz is not None or cfg.get("copper_oz") is not None:
+        power_nets_cfg["_explicit_copper_oz"] = True
 
     mcu_req = args.mcu if args.mcu is not None else cfg.get("mcu", "auto")
     mcu_det = _detect_mcu_family(sch)
@@ -4408,6 +4684,8 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
     if hasattr(args, "max_depth") and args.max_depth < 2:
         raise AuditError("--max-depth must be >= 2")
     if args.cmd == "audit":
+        if [args.pcb, args.sch, getattr(args, "config", None)].count("-") > 1:
+            raise AuditError("Only one of --pcb, --sch, or --config may read from stdin ('-') simultaneously.")
         if args.copper_oz is not None and args.copper_oz <= 0.0:
             raise AuditError("--copper-oz must be > 0")
         if args.temp_rise_c is not None and args.temp_rise_c <= 0.0:

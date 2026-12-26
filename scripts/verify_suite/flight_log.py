@@ -158,7 +158,8 @@ def check_flight_log_analysis() -> None:
         ap_rec = f3d["fft"]["notch_recommendations"]["ardupilot"]
         px_rec = f3d["fft"]["notch_recommendations"]["px4"]
         assert ap_rec["INS_HNTCH_MODE"] == 3 and "2606.19929" in ap_rec["mode_rationale"]
-        assert abs(ap_rec["INS_HNTCH_FREQ"] - 90.0) < 0.2
+        assert abs(ap_rec["INS_HNTCH_REF"] - 1.0) < 1e-6, ap_rec
+        assert abs(ap_rec["INS_HNTCH_FREQ"] - 45.0) < 0.2, ap_rec
         assert ap_rec["INS_HNTCH_HMNCS"] == 131, ap_rec
         assert abs(px_rec["IMU_GYRO_NF0_FRQ"] - 90.0) < 0.2
 
@@ -507,6 +508,7 @@ def check_flight_log_analysis() -> None:
         assert abs(uh_res["fft"]["dominant_peaks"][0]["freq_hz"] - 90.0) < 0.5
         assert uh_res["fft"]["interactional_harmonics_detected"] == ["2x", "8x"], uh_res["fft"]
         assert uh_res["fft"]["notch_recommendations"]["ardupilot"]["INS_HNTCH_MODE"] == 3
+        assert abs(uh_res["fft"]["notch_recommendations"]["ardupilot"]["INS_HNTCH_REF"] - 1.0) < 1e-6
 
         # FL12: ArduPilot DataFlash (.bin) full numerical equivalence vs CSV (all 19 format chars + idempotent FMT 0x80)
         df_chunks = [
@@ -1173,14 +1175,19 @@ def check_flight_log_analysis() -> None:
         prec_res = run_json(["analyze", "--csv-dir", str(prec_dir), "--json"], "W3a_P1_12_prec")
         assert prec_res["subsystems"]["ekf"]["status"] == "CAUTION", prec_res["subsystems"]["ekf"]
 
-        # W3a / P2-01: DataFlash --max-rows instance bypass closed
+        # W3a / P2-01 + D-18c: distinct-instance cap rejects 500 instances while per-instance --max-rows bounds flood
         df_500_esc = (
             df_fmt(9, 3 + 8 + 2 + 4, "ESC", "QHi", "TimeUS,Instance,RPM")
             + df_fmt(4, 3 + 8 + 8, "BAT", "Qff", "TimeUS,Volt,Curr")
             + b"".join(df_msg(9, struct.pack("<QHi", i * 1000, i % 500, 5000)) for i in range(500))
             + b"".join(df_msg(4, struct.pack("<Qff", i * 100_000, 24.0, 10.0)) for i in range(5))
         )
-        assert_bad_bin(["analyze", "--log", wb("w3a_esc500.bin", df_500_esc), "--max-rows", "10"], "max-rows")
+        assert_bad_bin(["analyze", "--log", wb("w3a_esc500.bin", df_500_esc), "--max-rows", "10"], "instances")
+        df_single_esc_flood = (
+            df_fmt(9, 3 + 8 + 2 + 4, "ESC", "QHi", "TimeUS,Instance,RPM")
+            + b"".join(df_msg(9, struct.pack("<QHi", i * 1000, 0, 5000)) for i in range(20))
+        )
+        assert_bad_bin(["analyze", "--log", wb("w3a_esc_flood.bin", df_single_esc_flood), "--max-rows", "10"], "max-rows")
         df_40_inst = (
             df_fmt(9, 3 + 8 + 2 + 4, "ESC", "QHi", "TimeUS,Instance,RPM")
             + b"".join(df_msg(9, struct.pack("<QHi", i * 1000, i, 5000)) for i in range(40))
@@ -1200,9 +1207,157 @@ def check_flight_log_analysis() -> None:
         mr_csv = write_csv(td / "w3a_multirate.csv", "time_s,gyro_x,gyro_y,gyro_z,rpm,ctun.tho,rc_rssi,rc_failsafe", mr_rows)
         mr_res = run_json(["analyze", "--csv", str(mr_csv), "--fft-size", "128", "--json"], "W3a_P2_03_mr")
         assert mr_res["subsystems"]["fft"]["fundamental_hz"]["source"] == "rpm_channel"
-        assert abs(mr_res["subsystems"]["fft"]["notch_recommendations"]["ardupilot"]["INS_HNTCH_REF"] - 0.45) < 1e-6
+        assert mr_res["subsystems"]["fft"]["notch_recommendations"]["ardupilot"]["INS_HNTCH_MODE"] == 3
+        assert abs(mr_res["subsystems"]["fft"]["notch_recommendations"]["ardupilot"]["INS_HNTCH_REF"] - 1.0) < 1e-6
         assert mr_res["subsystems"]["rc"]["failsafe_count"] == 1
         assert mr_res["subsystems"]["rc"]["status"] == "FAIL"
 
+        # D-02: paired MODE=1 (throttle only, no RPM) vs --has-esc-telemetry (MODE=3, REF=1.0)
+        m1_rows = [
+            f"{i * 0.005:.6f},{0.05 * math.sin(2.0 * math.pi * 40.0 * i * 0.005):.6f},0.0,0.0,{'450' if i % 16 == 0 else ''}"
+            for i in range(256)
+        ]
+        m1_csv = write_csv(td / "w3a_mode1.csv", "time_s,gyro_x,gyro_y,gyro_z,ctun.tho", m1_rows)
+        m1_res = run_json(["analyze", "--csv", str(m1_csv), "--fft-size", "128", "--json"], "D02_mode1")
+        m1_ap = m1_res["subsystems"]["fft"]["notch_recommendations"]["ardupilot"]
+        assert m1_ap["INS_HNTCH_MODE"] == 1 and abs(m1_ap["INS_HNTCH_REF"] - 0.45) < 1e-6, m1_ap
+        m3_res = run_json(["analyze", "--csv", str(m1_csv), "--fft-size", "128", "--has-esc-telemetry", "--json"], "D02_mode3_flag")
+        m3_ap = m3_res["subsystems"]["fft"]["notch_recommendations"]["ardupilot"]
+        assert m3_ap["INS_HNTCH_MODE"] == 3 and abs(m3_ap["INS_HNTCH_REF"] - 1.0) < 1e-6, m3_ap
+
         assert_bad_bin(["analyze", "--csv", str(gps_ma_csv), "--gnss-hdop-p95-fail", "4.0", "--gnss-hdop-max-fail", "3.0"], "Inverted")
+
+        # Wave 2 (v2.2): D-15, D-18a..f, D-20a..d, G-08
+        # D-15: GNSS fix-loss rows with hdop=NaN must NOT be dropped
+        gnss_loss_chunks = [
+            ulog_hdr(1, 0), ulog_b(),
+            ulog_f("vehicle_gps_position", "uint64_t timestamp;uint8_t fix_type;uint8_t satellites_used;float hdop;"),
+            ulog_a(0, 1, "vehicle_gps_position"),
+        ]
+        for i in range(100):
+            ts = (i + 1) * 200_000
+            if 40 <= i < 50:
+                gnss_loss_chunks.append(ulog_d(1, struct.pack("<QBBf", ts, 0, 0, nan_f)))
+            else:
+                gnss_loss_chunks.append(ulog_d(1, struct.pack("<QBBf", ts, 3, 12, 0.9)))
+        gl_res = run_json(["analyze", "--log", wb("w2_gnss_loss.ulg", b"".join(gnss_loss_chunks)), "--json"], "D15_gnss_loss")
+        assert gl_res["subsystems"]["gnss"]["status"] == "FAIL", gl_res["subsystems"]["gnss"]
+        assert gl_res["subsystems"]["gnss"]["fix_loss_count"] == 10, gl_res["subsystems"]["gnss"]
+        assert gl_res["subsystems"]["gnss"]["nsats_min"] == 0, gl_res["subsystems"]["gnss"]
+        assert gl_res["flight_ready"] is False
+
+        # D-18a: PX4 battery_status current_a == -1.0 sentinel ignored
+        bneg_chunks = [
+            ulog_hdr(1, 0), ulog_b(),
+            ulog_f("battery_status", "uint64_t timestamp;float voltage_v;float current_a;"),
+            ulog_a(0, 1, "battery_status"),
+        ]
+        for i in range(40):
+            bneg_chunks.append(ulog_d(1, struct.pack("<Qff", (i + 1) * 100_000, 22.2 - 0.01 * i, -1.0)))
+        bn_res = run_json(["battery", "--log", wb("w2_bat_neg1.ulg", b"".join(bneg_chunks)), "--cells-s", "6", "--json"], "D18a_neg1")
+        assert bn_res["battery"]["i_mean_a"] is None and bn_res["battery"]["mah_used"] is None, bn_res["battery"]
+
+        # D-18b: actuator_outputs always-zero AUX filtered (PASS), mid-flight motor drop to 0.0 kept (FAIL)
+        ao_aux_chunks = [
+            ulog_hdr(1, 0), ulog_b(),
+            ulog_f("actuator_outputs", "uint64_t timestamp;uint32_t noutputs;float[8] output;"),
+            ulog_a(0, 1, "actuator_outputs"),
+        ]
+        for i in range(40):
+            ao_aux_chunks.append(ulog_d(1, struct.pack("<QI8f", (i + 1) * 50_000, 8, 1450.0, 1450.0, 1450.0, 1450.0, 0.0, 0.0, 0.0, 0.0)))
+        ao_aux = run_json(["analyze", "--log", wb("w2_ao_aux.ulg", b"".join(ao_aux_chunks)), "--json"], "D18b_aux")
+        assert ao_aux["subsystems"]["motors"]["status"] == "PASS", ao_aux["subsystems"]["motors"]
+        assert len(ao_aux["subsystems"]["motors"]["per_motor"]) == 4, ao_aux["subsystems"]["motors"]
+
+        ao_drop_chunks = [
+            ulog_hdr(1, 0), ulog_b(),
+            ulog_f("actuator_outputs", "uint64_t timestamp;uint32_t noutputs;float[4] output;"),
+            ulog_a(0, 1, "actuator_outputs"),
+        ]
+        for i in range(40):
+            m4 = 0.0 if i >= 10 else 1450.0
+            ao_drop_chunks.append(ulog_d(1, struct.pack("<QI4f", (i + 1) * 50_000, 4, 1450.0, 1450.0, 1450.0, m4)))
+        ao_drop = run_json(["analyze", "--log", wb("w2_ao_drop.ulg", b"".join(ao_drop_chunks)), "--json"], "D18b_drop")
+        assert ao_drop["subsystems"]["motors"]["status"] == "FAIL", ao_drop["subsystems"]["motors"]
+
+        # D-18c: DataFlash 3-IMU --max-rows 100 succeeds (40 rows/instance <= 100)
+        imu3_chunks = [df_fmt(129, 3 + 8 + 1 + 12, "IMU", "QBfff", "TimeUS,I,GyrX,GyrY,GyrZ")]
+        for i in range(40):
+            ts = (i + 1) * 10_000
+            for inst in (0, 1, 2):
+                imu3_chunks.append(df_msg(129, struct.pack("<QBfff", ts, inst, 0.01, -0.01, 0.0)))
+        imu3_res = run_json(["analyze", "--log", wb("w2_imu3.bin", b"".join(imu3_chunks)), "--imu-instance", "0", "--max-rows", "100", "--json"], "D18c_3imu")
+        assert imu3_res["input_summary"]["instances_selected"]["imu"] == 0
+
+        # D-18d: --rc-csv rcin.csv does not hijack motors
+        rcin_csv = write_csv(
+            td / "w2_rcin.csv",
+            "TimeUS,C1,C2,C3,C4,C5,C6,C7,C8",
+            [f"{(i + 1) * 50000},1500,1500,1000,1500,2000,1000,1500,1500" for i in range(30)],
+        )
+        rcin_res = run_json(["analyze", "--rc-csv", str(rcin_csv), "--json"], "D18d_rcin")
+        assert rcin_res["subsystems"]["motors"]["status"] == "NOT_PRESENT", rcin_res["subsystems"]["motors"]
+
+        # D-18e: CSV ulog2csv NaN in hdop preserves fix_type=0 failure rows
+        nan_csv = write_csv(
+            td / "w2_ulog2csv_nan.csv",
+            "time_s,fix_type,satellites_used,hdop",
+            [f"{i * 0.2:.2f},{'0' if i < 5 else '3'},{'0' if i < 5 else '12'},{'nan' if i < 5 else '0.9'}" for i in range(20)],
+        )
+        nc_res = run_json(["analyze", "--csv", str(nan_csv), "--json"], "D18e_nan_csv")
+        assert nc_res["subsystems"]["gnss"]["status"] == "FAIL" and nc_res["subsystems"]["gnss"]["fix_loss_count"] == 5
+
+        # D-18f: ULog DATA_APPENDED skips trailing truncated frame cleanly into appended section
+        uh = ulog_hdr(1, 0)
+        uf = ulog_f("battery_status", "uint64_t timestamp;float voltage_v;")
+        ua = ulog_a(0, 1, "battery_status")
+        ud1 = ulog_d(1, struct.pack("<Qf", 100_000, 22.0))
+        ud2 = ulog_d(1, struct.pack("<Qf", 200_000, 21.9))
+        trunc_g = b"\x20\x00D\x01\x02"
+        b_len = 3 + 8 + 8 + 24
+        app_off = len(uh) + b_len + len(uf) + len(ua) + len(ud1) + len(ud2) + len(trunc_g)
+        app_tail = ulog_d(1, struct.pack("<Qf", 300_000, 21.8))
+        ub = ulog_b(incompat=bytes([0x01, 0, 0, 0, 0, 0, 0, 0]), offsets=(app_off, 0, 0))
+        app_res = run_json(["analyze", "--log", wb("w2_appended.ulg", uh + ub + uf + ua + ud1 + ud2 + trunc_g + app_tail), "--json"], "D18f_appended")
+        assert abs(app_res["subsystems"]["battery"]["v_min_v"] - 21.8) < 1e-3, app_res["subsystems"]["battery"]
+
+        # D-20a: .ulg prefers raw voltage_v over voltage_filtered_v
+        vf_chunks = [
+            ulog_hdr(1, 0), ulog_b(),
+            ulog_f("battery_status", "uint64_t timestamp;float voltage_v;float voltage_filtered_v;float current_a;float current_filtered_a;"),
+            ulog_a(0, 1, "battery_status"),
+        ]
+        for i in range(40):
+            vr = 18.0 if i == 20 else 22.0
+            vf_chunks.append(ulog_d(1, struct.pack("<Qffff", (i + 1) * 100_000, vr, 21.0, 10.0, 10.0)))
+        vf_res = run_json(["battery", "--log", wb("w2_bat_raw.ulg", b"".join(vf_chunks)), "--cells-s", "6", "--json"], "D20a_raw_v")
+        assert abs(vf_res["battery"]["v_min_v"] - 18.0) < 1e-3 and vf_res["battery"]["status"] == "FAIL"
+
+        # D-20b: _analyze_rc auto ignores single -2 glitch when median >= 0
+        rc_glitch = write_csv(td / "w2_rc_glitch.csv", "time_s,rssi", [f"{i * 0.1:.2f},{'-2' if i == 5 else '0'}" for i in range(25)])
+        rg_res = run_json(["analyze", "--csv", str(rc_glitch), "--json"], "D20b_rc_glitch")
+        assert rg_res["subsystems"]["rc"]["rssi_mode"] == "pct" and rg_res["subsystems"]["rc"]["status"] == "FAIL"
+
+        # D-20c: --min-active-curr-a respected (no fallback to low-current rows)
+        bat_lo = write_csv(
+            td / "w2_bat_lo.csv",
+            "time_s,volt,curr",
+            [f"{i * 0.2:.2f},{22.0 - 0.05 * (12.0 if i < 3 else 2.0):.3f},{12.0 if i < 3 else 2.0:.1f}" for i in range(20)],
+        )
+        bl_res = run_json(["battery", "--csv", str(bat_lo), "--min-active-curr-a", "10.0", "--json"], "D20c_min_active")
+        assert bl_res["battery"]["pack_ir_estimable"] is False, bl_res["battery"]
+
+        # D-20d: FFT on acc_x does not apply gyro rad/s FAIL gate
+        acc_csv = write_csv(
+            td / "w2_fft_acc.csv",
+            "time_s,gyro_x,gyro_y,gyro_z,acc_x",
+            [f"{i * 0.002:.6f},0.0,0.0,0.0,{1.0 * math.sin(2.0 * math.pi * 80.0 * i * 0.002):.4f}" for i in range(256)],
+        )
+        fa_res = run_json(["fft", "--csv", str(acc_csv), "--columns", "acc_x", "--json"], "D20d_fft_acc")
+        assert fa_res["fft"]["status"] == "PASS", fa_res["fft"]
+
+        # G-08: log_analyzer.main() narrows except tuple and includes struct.error
+        la_src_txt = (ROOT / "skills/flight-log-analysis/scripts/log_analyzer.py").read_text(encoding="utf-8")
+        main_exc = la_src_txt.split("def main()", 1)[1]
+        assert "struct.error" in main_exc and "AttributeError" not in main_exc and "KeyError" not in main_exc
 

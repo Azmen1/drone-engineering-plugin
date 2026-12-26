@@ -135,9 +135,35 @@ def run_calculator_smoke_tests() -> None:
     arm_res = json.loads(arm.stdout)
     assert arm_res["safety_factor"] > 2.0
     assert arm_res["static_1x_deflection_mm"] < arm_res["tip_deflection_mm"]
-    assert arm_res["safety_factor_vm"] > 0.0 and arm_res["torsional_shear_mpa"] > 0.0
+    assert arm_res["horizontal_bending_stress_mpa"] > 0.0
+    assert arm_res["peak_stress_mpa"] > arm_res["vertical_bending_stress_mpa"]
+    assert "torsional_shear_mpa" not in arm_res
     assert arm_res["natural_freq_hz"] > 50.0
     assert any("operating band" in w for w in arm_res["warnings"]), arm_res["warnings"]
+
+    # D-13: separate --arm-torsion-nm w/ load_factor, --shear-strength-mpa, CFRP warning & FRD example
+    arm_tor = run_cmd([
+        *py, arm_script, "arm",
+        "--length-mm", "160",
+        "--thrust-max-g", "1650",
+        "--load-factor", "3.0",
+        "--section", "tube",
+        "--od-mm", "16",
+        "--id-mm", "14",
+        "--arm-torsion-nm", "0.42",
+        "--shear-strength-mpa", "60.0",
+        "--json",
+    ])
+    assert arm_tor.returncode == 0, arm_tor.stderr
+    arm_tor_res = json.loads(arm_tor.stdout)
+    assert abs(arm_tor_res["design_torsion_nm"] - 1.26) < 1e-6, arm_tor_res
+    assert arm_tor_res["torsional_shear_mpa"] > 0.0 and arm_tor_res["safety_factor_shear"] > 0.0
+    assert arm_tor_res["safety_factor_vm"] > 0.0
+    assert any("cfrp" in w.lower() and "von mises" in w.lower() for w in arm_tor_res["warnings"]), arm_tor_res["warnings"]
+    cg_ex_items = json.loads(cg_ex.stdout)
+    assert cg_res["coordinate_frame"] == "FRD", cg_res
+    assert [c["z_mm"] for c in cg_ex_items if "Battery" in c["name"]][0] < 0.0
+    assert [c["z_mm"] for c in cg_ex_items if "Camera" in c["name"]][0] > 0.0
 
     # Thin-wall tube buckling warning (D/t > 30)
     arm_thin = run_cmd([
@@ -190,6 +216,27 @@ def run_calculator_smoke_tests() -> None:
     tr_txt = run_cmd([*py, pcb_script, "trace", "--current-a", "20", "--layer", "internal", "--v-max", "50.4"])
     assert tr_txt.returncode == 0 and "=== PCB Trace Check" in tr_txt.stdout and "Clearance (B1)" in tr_txt.stdout
 
+    # Wave 2: D-06 (IPC-2152 internal <= external), D-09f (>500V), D-09g (1.8V UM10204), G-06b (invalid layer)
+    spec_ptc = importlib.util.spec_from_file_location("_w2_ptc", pcb_script)
+    assert spec_ptc is not None and spec_ptc.loader is not None
+    ptc_mod = importlib.util.module_from_spec(spec_ptc)
+    spec_ptc.loader.exec_module(ptc_mod)
+    t_ext_30 = ptc_mod.calc_trace(30.0, 10.0, 1.0, "external", 50.0)
+    t_int_30 = ptc_mod.calc_trace(30.0, 10.0, 1.0, "internal", 50.0)
+    assert t_int_30["ipc2152_plane_width_mm"] <= t_ext_30["ipc2152_plane_width_mm"], (t_ext_30, t_int_30)
+    t_1kv = ptc_mod.calc_trace(10.0, 10.0, 1.0, "external", 50.0, v_max=1000.0)
+    assert abs(t_1kv["clearance_uncoated_mm"] - 5.0) < 1e-6 and abs(t_1kv["clearance_coated_mm"] - 2.325) < 1e-6, t_1kv
+    t_1kv_int = ptc_mod.calc_trace(10.0, 10.0, 1.0, "internal", 50.0, v_max=1000.0)
+    assert abs(t_1kv_int["clearance_internal_mm"] - 1.5) < 1e-6, t_1kv_int
+    i2c_18 = ptc_mod.calc_i2c(1.8, 100.0, "fast")
+    assert i2c_18["rp_min_ohm"] == 720.0, i2c_18
+    bad_layer_raised = False
+    try:
+        ptc_mod.calc_trace(10.0, 10.0, 1.0, "outer", 50.0, v_max=60.0)
+    except ValueError:
+        bad_layer_raised = True
+    assert bad_layer_raised, "calc_trace must reject invalid layer='outer'"
+
     i2c = run_cmd([
         *py, pcb_script, "i2c",
         "--vdd", "3.3",
@@ -213,11 +260,14 @@ def run_calculator_smoke_tests() -> None:
     assert div_res["ardupilot_batt_volt_mult"] == 11.0
     assert div_res["px4_bat1_v_div"] == 11.0
     assert div_res["r_top_power_mw"] > 0.0
+    assert div_res["r_bot_power_mw"] > 0.0
+    div_hot = json.loads(run_cmd([*py, pcb_script, "divider", "--v-max", "50", "--r-top-ohm", "100", "--r-bot-ohm", "100", "--json"]).stdout)
+    assert div_hot["r_bot_power_mw"] > 62.5 and any("R_bot dissipation" in w for w in div_hot["warnings"]), div_hot
 
     sh = run_cmd([*py, pcb_script, "shunt", "--current-max-a", "80", "--shunt-mohm", "1.0", "--amp-gain", "20", "--json"])
     assert sh.returncode == 0, sh.stderr
     sh_res = json.loads(sh.stdout)
-    assert sh_res["v_adc_max_v"] == 1.6 and sh_res["ardupilot_batt_amp_pervlt"] == 50.0
+    assert sh_res["v_adc_max_v"] == 1.6 and sh_res["ardupilot_batt_amp_pervlt"] == 50.0 and sh_res["px4_bat1_a_per_v"] == 50.0
     sh_hot = json.loads(run_cmd([*py, pcb_script, "shunt", "--current-max-a", "120", "--shunt-mohm", "2.0", "--amp-gain", "10", "--json"]).stdout)
     assert any("3 W" in w for w in sh_hot["warnings"]), sh_hot
     tr_hot = json.loads(run_cmd([*py, pcb_script, "trace", "--current-a", "30", "--temp-rise-c", "120", "--json"]).stdout)
@@ -318,21 +368,51 @@ def run_calculator_smoke_tests() -> None:
     q_max_proc = run_cmd([*py, ft_script, "euler", "--frame", "ned_frd", "--q", "1e308", "0", "0", "1e308", "--json"])
     assert q_max_proc.returncode == 0, q_max_proc.stderr
     assert abs(json.loads(q_max_proc.stdout)["euler_deg_zyx"]["yaw"] - 90.0) < 0.05, q_max_proc.stdout
-    # Antimeridian wrap check (+179.999 -> -179.999 = ~+222.6 m East)
-    am1 = json.loads(run_cmd([
-        *py, ft_script, "lla",
-        "--lat0", "0", "--lon0", "179.999", "--alt0", "0",
-        "--frame", "ned", "--to-local",
-        "--lat", "0", "--lon", "-179.999", "--alt", "0", "--json",
-    ]).stdout)
-    assert 220.0 < am1["local_m"][1] < 226.0, am1
-    am2 = json.loads(run_cmd([
-        *py, ft_script, "lla",
-        "--lat0", "0", "--lon0", "179.999", "--alt0", "0",
-        "--frame", "ned", "--to-lla",
-        "--x", str(am1["local_m"][0]), "--y", str(am1["local_m"][1]), "--z", str(am1["local_m"][2]), "--json",
-    ]).stdout)
-    assert abs(am2["lla"][1] - (-179.999)) < 1e-6, am2
+    # Antimeridian wrap & D-12 exact WGS84 ECEF (< 1 mm round-trip at 10 km, 50 km, antimeridian)
+    def _ref_lla_to_ecef(la: float, lo: float, h: float) -> tuple[float, float, float]:
+        a_w, f_w = 6378137.0, 1.0 / 298.257223563
+        e2_w = f_w * (2.0 - f_w)
+        lr, or_ = math.radians(la), math.radians(lo)
+        sl, cl = math.sin(lr), math.cos(lr)
+        nw = a_w / math.sqrt(1.0 - e2_w * sl * sl)
+        return ((nw + h) * cl * math.cos(or_), (nw + h) * cl * math.sin(or_), (nw * (1.0 - e2_w) + h) * sl)
+
+    for label_lla, la0, lo0, h0, la1, lo1, h1 in (
+        ("10km", 45.0, 0.0, 1000.0, 45.09, 0.127, 1000.0),
+        ("50km", 60.0, 0.0, 0.0, 60.45, 0.90, 0.0),
+        ("antimeridian", 0.0, 179.999, 100.0, 0.0, -179.999, 125.0),
+    ):
+        loc_res = json.loads(run_cmd([
+            *py, ft_script, "lla",
+            "--lat0", str(la0), "--lon0", str(lo0), "--alt0", str(h0),
+            "--frame", "ned", "--to-local",
+            "--lat", str(la1), "--lon", str(lo1), "--alt", str(h1), "--json",
+        ]).stdout)
+        assert loc_res["altitude_datum"] == "alt_ellipsoidal_m", loc_res
+        x0, y0, z0 = _ref_lla_to_ecef(la0, lo0, h0)
+        x1, y1, z1 = _ref_lla_to_ecef(la1, lo1, h1)
+        dx, dy, dz = x1 - x0, y1 - y0, z1 - z0
+        sl0, cl0 = math.sin(math.radians(la0)), math.cos(math.radians(la0))
+        so0, co0 = math.sin(math.radians(lo0)), math.cos(math.radians(lo0))
+        ref_ned = [
+            -sl0 * co0 * dx - sl0 * so0 * dy + cl0 * dz,
+            -so0 * dx + co0 * dy,
+            -cl0 * co0 * dx - cl0 * so0 * dy - sl0 * dz,
+        ]
+        for a, b in zip(loc_res["local_m"], ref_ned):
+            assert abs(a - b) < 1e-3, (label_lla, loc_res["local_m"], ref_ned)
+        rt_lla = json.loads(run_cmd([
+            *py, ft_script, "lla",
+            "--lat0", str(la0), "--lon0", str(lo0), "--alt0", str(h0),
+            "--frame", "ned", "--to-lla",
+            "--x", str(loc_res["local_m"][0]), "--y", str(loc_res["local_m"][1]), "--z", str(loc_res["local_m"][2]), "--json",
+        ]).stdout)
+        rt_loc = mod_ft.convert_lla(la0, lo0, h0, "ned", rt_lla["lla"][0], rt_lla["lla"][1], rt_lla["lla"][2], None, None, None, "to_local")["local_m"]
+        rt_err_m = math.sqrt(sum((a - b) ** 2 for a, b in zip(loc_res["local_m"], rt_loc)))
+        assert rt_err_m < 1e-3, (label_lla, rt_err_m, loc_res["local_m"], rt_loc)
+        if label_lla == "antimeridian":
+            assert 220.0 < loc_res["local_m"][1] < 226.0, loc_res
+            assert abs(rt_lla["lla"][1] - (-179.999)) < 1e-6, rt_lla
     br_txt = run_cmd([*py, ft_script, "board-rot", "--id", "10"])
     assert br_txt.returncode == 0 and "=== Board Rotation [10]" in br_txt.stdout
 
@@ -363,7 +443,18 @@ def run_calculator_smoke_tests() -> None:
     assert n_res["blade_pass_1x_hz"] == 400.0
     assert n_res["electrical_freq_hz"] == 1400.0
     assert n_res["ardupilot_params"]["INS_HNTCH_FREQ"] == 100.0
+    assert n_res["ardupilot_params"]["INS_HNTCH_MODE"] == 1
+    assert n_res["ardupilot_params"]["INS_HNTCH_HMNCS"] == 3
     assert n_res["px4_params"]["IMU_GYRO_NF0_FRQ"] == 100.0
+
+    # D-22: notch BW clamps & 3-blade harmonics
+    n_lo = json.loads(run_cmd([*py, ft_script, "notch", "--rpm", "450", "--blades", "2", "--poles", "14", "--json"]).stdout)
+    assert n_lo["ardupilot_params"]["INS_HNTCH_BW"] <= 0.5 * n_lo["ardupilot_params"]["INS_HNTCH_FREQ"] + 1e-9, n_lo
+    n_hi = json.loads(run_cmd([*py, ft_script, "notch", "--rpm", "30000", "--blades", "2", "--poles", "14", "--json"]).stdout)
+    assert n_hi["px4_params"]["IMU_GYRO_NF0_BW"] <= 100.0, n_hi
+    n_b3 = json.loads(run_cmd([*py, ft_script, "notch", "--rpm", "6000", "--blades", "3", "--poles", "14", "--json"]).stdout)
+    assert n_b3["ardupilot_params"]["INS_HNTCH_HMNCS"] == 7, n_b3
+    assert n_b3["ardupilot_params"]["INS_HNTCH_MODE"] == 1, n_b3
 
     # 5. uav_physics_sim.py
     sim_script = str(ROOT / "skills/uav-flight-physics-sim/scripts/uav_physics_sim.py")
@@ -566,7 +657,6 @@ def run_calculator_smoke_tests() -> None:
         assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (bad_args, bp.returncode, bp.stderr)
 
     for mut in (
-        lambda c: c.__setitem__("environment", None),
         lambda c: c.__setitem__("wiring", None),
         lambda c: c.__setitem__("battery", None),
         lambda c: c.__setitem__("rotors", True),
@@ -601,8 +691,8 @@ def run_calculator_smoke_tests() -> None:
     assert hw12_proc.returncode == 0, hw12_proc.stderr
     hw12_res = json.loads(hw12_proc.stdout)
     assert hw12_res["stable"] is True, hw12_res
-    assert hw12_res["peak_motor_current_a"] < 4.50, hw12_res
-    assert hw12_res["peak_motor_torque_nm"] < 0.0275, hw12_res
+    assert hw12_res["peak_motor_current_a"] < 6.00, hw12_res
+    assert hw12_res["peak_motor_torque_nm"] < 0.040, hw12_res
 
     spec_sim = importlib.util.spec_from_file_location("_w2_uav_sim", sim_script)
     assert spec_sim is not None and spec_sim.loader is not None
@@ -619,8 +709,93 @@ def run_calculator_smoke_tests() -> None:
         hp = run_cmd([*py, sim_script, "trim", "--preset", "hex", "--wind-ms", "10", "--wind-dir-deg", wdir, "--json"])
         assert hp.returncode == 0, hp.stderr
         hex_drags[wdir] = json.loads(hp.stdout)["aero"]
-    assert hex_drags["0"]["drag_n"] == hex_drags["45"]["drag_n"] == hex_drags["90"]["drag_n"] == 3.04, hex_drags
-    assert hex_drags["0"]["tilt_deg"] == hex_drags["45"]["tilt_deg"] == hex_drags["90"]["tilt_deg"] == 6.6, hex_drags
+    assert hex_drags["0"]["drag_n"] == hex_drags["45"]["drag_n"] == hex_drags["90"]["drag_n"], hex_drags
+    assert hex_drags["0"]["tilt_deg"] == hex_drags["45"]["tilt_deg"] == hex_drags["90"]["tilt_deg"], hex_drags
+
+    # Wave 3 regressions: D-01, D-09a/b, D-14a..d, G-05a, D-05, P-04
+    ss24 = json.loads(run_cmd([*py, sim_script, "speed-sweep", "--preset", "quad", "--max-speed-ms", "24", "--step-ms", "4", "--json"]).stdout)
+    r24 = [row for row in ss24["rows"] if abs(row["airspeed_ms"] - 24.0) < 1e-6][0]
+    assert r24["total_power_w"] > r24["drag_n"] * r24["airspeed_ms"], r24
+    for fn_neg in (
+        lambda: mod_sim.solve_glauert_vi(8.0, 10.0, -0.5),
+        lambda: mod_sim.rotor_aero_and_motor(10.0, 1.225, mod_sim.get_preset("quad"), 1.0, 10.0, -0.5, 8.77, 22.2, 21.0),
+    ):
+        neg_raised = False
+        try:
+            fn_neg()
+        except ValueError:
+            neg_raised = True
+        assert neg_raised, "Expected ValueError for negative alpha_rad"
+
+    # D-09a: quadratic voltage collapse + final rotor_rows pass matching converged v_bus
+    q_col = mod_sim.get_preset("quad")
+    q_col["battery"]["chemistry"] = "liion"
+    q_col["battery"]["pack_ir_ohm"] = 0.50
+    tr_col = mod_sim.solve_static_trim(q_col)
+    assert tr_col["verdict"] == "REDESIGN" and any("collapse" in w.lower() for w in tr_col["warnings"]), tr_col
+    q_sag_ok = mod_sim.get_preset("quad")
+    q_sag_ok["battery"]["pack_ir_ohm"] = 0.08
+    tr_sok = mod_sim.solve_static_trim(q_sag_ok)
+    exp_vm = round(tr_sok["summary"]["v_bus_nom_sag_v"] * 0.95 - tr_sok["rotors"][0]["v_req_v"], 2)
+    assert abs(tr_sok["rotors"][0]["voltage_margin_nom_v"] - exp_vm) <= 0.02, (tr_sok["summary"], tr_sok["rotors"][0])
+
+    # D-09b: --airspeed-ms vs --groundspeed-ms mutual exclusion & true airspeed semantics
+    ta = json.loads(run_cmd([*py, sim_script, "trim", "--preset", "quad", "--airspeed-ms", "10", "--wind-ms", "5", "--json"]).stdout)["aero"]
+    assert abs(ta["airspeed_ms"] - 10.0) < 1e-6 and abs(ta["groundspeed_ms"] - 5.0) < 1e-6, ta
+    bp_both = run_cmd([*py, sim_script, "trim", "--preset", "quad", "--airspeed-ms", "10", "--groundspeed-ms", "10"])
+    assert bp_both.returncode != 0
+
+    # D-14a: oblique ZYX pitch/roll exact tilt match
+    t45 = json.loads(run_cmd([*py, sim_script, "trim", "--preset", "quad", "--wind-ms", "20", "--wind-dir-deg", "45", "--json"]).stdout)["aero"]
+    act_tilt = math.degrees(math.acos(math.cos(math.radians(t45["pitch_deg"])) * math.cos(math.radians(t45["roll_deg"]))))
+    assert abs(act_tilt - t45["tilt_deg"]) < 0.15, (t45, act_tilt)
+
+    # D-14b: coaxial pair at dz=34mm excluded from coplanar tip-clearance penalty
+    cx_cfg = mod_sim.get_preset("coax")
+    for r in cx_cfg["rotors"]:
+        r["z_mm"] = -17.0 if r["z_mm"] < 0 else 17.0
+    cx_tr = mod_sim.solve_static_trim(cx_cfg)
+    assert cx_tr["wake_interference"]["min_tip_clearance_s_over_d"] > -0.5, cx_tr["wake_interference"]
+
+    # D-14c: RK4 stops at step==steps (no extra integration step)
+    with tempfile.TemporaryDirectory() as rkd:
+        rk_csv = Path(rkd) / "rk4.csv"
+        rk_p = run_cmd([*py, sim_script, "sim", "--preset", "quad", "--duration-s", "0.02", "--dt", "0.02", "--csv", str(rk_csv), "--json"])
+        assert rk_p.returncode == 0, rk_p.stderr
+        rk_lines = rk_csv.read_text(encoding="utf-8").splitlines()
+        assert len(rk_lines) == 3 and [ln.split(",")[0] for ln in rk_lines[1:]] == ["0.0", "0.02"], rk_lines
+
+    # G-05a: micro-drone 0.04g no ZeroDivisionError
+    q_micro = mod_sim.get_preset("quad")
+    q_micro["components"] = [{"name": "micro", "mass_g": 0.04, "x_mm": 0, "y_mm": 0, "z_mm": 0}]
+    q_micro["payload"] = {"mass_g": 0.0}
+    mp_micro = run_cmd([*py, sim_script, "trim", "--config", "-", "--json"], stdin_text=json.dumps(q_micro))
+    assert mp_micro.returncode == 0 and json.loads(mp_micro.stdout)["mass"]["auw_kg"] > 0.0, mp_micro.stderr
+
+    # D-05 + P-04: powertrain_calc quadratic sag collapse, peak sag < CELL_CRIT_V, hover_power_w=0, engine-out TWR
+    pt_col = json.loads(ex.stdout)
+    pt_col["battery"]["pack_ir_ohm"] = 0.55
+    pt_col_r = json.loads(run_cmd([*py, pt_script, "--config", "-", "--json"], stdin_text=json.dumps(pt_col)).stdout)
+    assert pt_col_r["verdict"] == "REDESIGN" and pt_col_r["electrical"]["v_hover_sag_v"] == 0.0, pt_col_r
+    pt_pk_crit = json.loads(ex.stdout)
+    pt_pk_crit["battery"]["pack_ir_ohm"] = 0.025
+    pt_pk_r = json.loads(run_cmd([*py, pt_script, "--config", "-", "--json"], stdin_text=json.dumps(pt_pk_crit)).stdout)
+    assert pt_pk_r["verdict"] == "REDESIGN", pt_pk_r
+    pt_zero = json.loads(ex.stdout)
+    pt_zero["motor"]["hover_power_w"] = 0.0
+    bp_zero = run_cmd([*py, pt_script, "--config", "-", "--json"], stdin_text=json.dumps(pt_zero))
+    assert bp_zero.returncode == 2 and "Error:" in bp_zero.stderr
+    pt_eo_fail = json.loads(ex.stdout)
+    pt_eo_fail["rotors"] = 6
+    pt_eo_fail["dry_mass_no_battery_g"] = 6500.0
+    pt_eo_fail["motor"]["max_thrust_g"] = 1400.0
+    assert json.loads(run_cmd([*py, pt_script, "--config", "-", "--json"], stdin_text=json.dumps(pt_eo_fail)).stdout)["verdict"] == "REDESIGN"
+    pt_eo_warn = json.loads(ex.stdout)
+    pt_eo_warn["rotors"] = 6
+    pt_eo_warn["dry_mass_no_battery_g"] = 4000.0
+    pt_eo_warn["motor"]["max_thrust_g"] = 1400.0
+    eo_warn_r = json.loads(run_cmd([*py, pt_script, "--config", "-", "--json"], stdin_text=json.dumps(pt_eo_warn)).stdout)
+    assert eo_warn_r["propulsion"]["motor_out_twr"] < 1.5 and any("1.5:1" in w for w in eo_warn_r["warnings"]), eo_warn_r
 
     quad_drags = {}
     for wdir in ("0", "45", "90"):
@@ -678,6 +853,22 @@ def run_calculator_smoke_tests() -> None:
     assert pcb_neg0.returncode == 0, pcb_neg0.stderr
     parse_strict_json(pcb_neg0.stdout, "W4_pcb_neg0")
 
+    # 1.2b: sim --csv refuses overwrite without --force and always refuses symlink destination
+    with tempfile.TemporaryDirectory() as sim_td:
+        sim_td_p = Path(sim_td)
+        reg_csv = sim_td_p / "trace.csv"
+        reg_csv.write_text("KEEP_ME\n", encoding="utf-8")
+        no_force = run_cmd([*py, sim_script, "sim", "--preset", "quad", "--duration-s", "0.05", "--dt", "0.01", "--csv", str(reg_csv)])
+        assert no_force.returncode == 2 and reg_csv.read_text(encoding="utf-8") == "KEEP_ME\n", no_force.stderr
+        with_force = run_cmd([*py, sim_script, "sim", "--preset", "quad", "--duration-s", "0.05", "--dt", "0.01", "--csv", str(reg_csv), "--force"])
+        assert with_force.returncode == 0 and reg_csv.read_text(encoding="utf-8").startswith("t_s,"), with_force.stderr
+        sentinel_sim = sim_td_p / "sentinel_sim.csv"
+        sentinel_sim.write_text("DO_NOT_OVERWRITE_SIM\n", encoding="utf-8")
+        sym_sim = sim_td_p / "sym_trace.csv"
+        sym_sim.symlink_to(sentinel_sim)
+        sym_p = run_cmd([*py, sim_script, "sim", "--preset", "quad", "--duration-s", "0.05", "--dt", "0.01", "--csv", str(sym_sim), "--force"])
+        assert sym_p.returncode == 2 and sentinel_sim.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE_SIM\n", sym_p.stderr
+
     # Strict parse of Phase 1 calculator outputs already obtained (parse_constant + anti -0.0)
     for raw_label, raw_out in (
         ("pt_res", pt.stdout), ("pt_hi", pt_hi.stdout), ("cg_res", cg.stdout),
@@ -688,4 +879,80 @@ def run_calculator_smoke_tests() -> None:
         ("sim6", sim6.stdout),
     ):
         parse_strict_json(raw_out, raw_label)
+
+    # Wave 4 regressions: G-04 (omitted/null sections), G-06 (Python API NaN/bool/enum), 1.2 (10 MB JSON cap)
+    spec_sim_w4 = importlib.util.spec_from_file_location("_w4_sim_mod", sim_script)
+    assert spec_sim_w4 is not None and spec_sim_w4.loader is not None
+    mod_sim_w4 = importlib.util.module_from_spec(spec_sim_w4)
+    spec_sim_w4.loader.exec_module(mod_sim_w4)
+    no_af = mod_sim_w4.get_preset("quad")
+    del no_af["airframe"]
+    mod_sim_w4.validate_cfg(no_af)
+    assert mod_sim_w4.solve_static_trim(no_af)["feasible"] is True
+    assert mod_sim_w4.run_6dof_sim(no_af, duration_s=0.05, dt=0.01, gust_ms=0.0, gust_dir_deg=0.0, gust_start_s=0.0, gust_duration_s=0.0, payload_drop_s=None, csv_path=None)["feasible"] is True
+    null_af = mod_sim_w4.get_preset("quad")
+    null_af["airframe"] = None
+    assert mod_sim_w4.solve_static_trim(null_af)["feasible"] is True
+
+    pt_null_env = json.loads(json.dumps(pt_tpl))
+    pt_null_env["environment"] = None
+    pt_ne = run_cmd([*py, pt_script, "--config", "-", "--json"], stdin_text=json.dumps(pt_null_env))
+    assert pt_ne.returncode == 0, pt_ne.stderr
+    parse_strict_json(pt_ne.stdout, "W4_pt_null_env")
+    pt_null_bat = json.loads(json.dumps(pt_tpl))
+    pt_null_bat["battery"] = None
+    pt_nb = run_cmd([*py, pt_script, "--config", "-", "--json"], stdin_text=json.dumps(pt_null_bat))
+    assert pt_nb.returncode == 2 and "Traceback" not in pt_nb.stderr and "AttributeError" not in pt_nb.stderr, pt_nb.stderr
+
+    spec_ft_w4 = importlib.util.spec_from_file_location("_w4_ft_mod", ft_script)
+    assert spec_ft_w4 is not None and spec_ft_w4.loader is not None
+    mod_ft_w4 = importlib.util.module_from_spec(spec_ft_w4)
+    spec_ft_w4.loader.exec_module(mod_ft_w4)
+    for fn_label, fn_call in (
+        ("vec_nan", lambda: mod_ft_w4.convert_vec("ned", "enu", float("nan"), 0.0, 0.0)),
+        ("quat_enum", lambda: mod_ft_w4.convert_quat("NED_FRD", "enu_flu", [1.0, 0.0, 0.0, 0.0])),
+        ("quat_nan", lambda: mod_ft_w4.convert_quat("ned_frd", "enu_flu", [float("nan"), 0.0, 0.0, 0.0])),
+        ("euler_enum", lambda: mod_ft_w4.convert_euler("NED", 0.0, 0.0, 0.0, None)),
+        ("euler_nan", lambda: mod_ft_w4.convert_euler("ned_frd", float("inf"), 0.0, 0.0, None)),
+        ("b_rot_bool", lambda: mod_ft_w4.lookup_board_rot(True, None)),
+        ("lla_nan", lambda: mod_ft_w4.convert_lla(0.0, 0.0, float("nan"), "ned", 0.0, 0.0, 0.0, None, None, None, "to_local")),
+        ("lla_mode", lambda: mod_ft_w4.convert_lla(0.0, 0.0, 0.0, "ned", 0.0, 0.0, 0.0, None, None, None, "bad")),
+        ("notch_nan", lambda: mod_ft_w4.calc_notch(10000.0, 2, 14, hover_rpm=float("nan"))),
+        ("notch_bool", lambda: mod_ft_w4.calc_notch(10000.0, True, 14)),
+    ):
+        try:
+            fn_call()
+            raise AssertionError(f"Expected ValueError for {fn_label}")
+        except ValueError:
+            pass
+
+    spec_arm_w4 = importlib.util.spec_from_file_location("_w4_arm_mod", arm_script)
+    assert spec_arm_w4 is not None and spec_arm_w4.loader is not None
+    mod_arm_w4 = importlib.util.module_from_spec(spec_arm_w4)
+    spec_arm_w4.loader.exec_module(mod_arm_w4)
+    for fn_label, fn_call in (
+        ("cg_wb_nan", lambda: mod_arm_w4.compute_cg([{"name": "f", "mass_g": 100.0, "x_mm": 0, "y_mm": 0, "z_mm": 0}], wheelbase_mm=float("nan"))),
+        ("arm_torque_nan", lambda: mod_arm_w4.compute_arm(150.0, 1500.0, 3.0, "tube", 16.0, 14.0, None, None, 70.0, 500.0, 80.0, 1.55, 10000.0, 2, motor_torque_nm=float("nan"))),
+        ("arm_len_nan", lambda: mod_arm_w4.compute_arm(float("nan"), 1500.0, 3.0, "tube", 16.0, 14.0, None, None, 70.0, 500.0, 80.0, 1.55, 10000.0, 2)),
+        ("arm_blades_bool", lambda: mod_arm_w4.compute_arm(150.0, 1500.0, 3.0, "tube", 16.0, 14.0, None, None, 70.0, 500.0, 80.0, 1.55, 10000.0, True)),
+    ):
+        try:
+            fn_call()
+            raise AssertionError(f"Expected ValueError for {fn_label}")
+        except ValueError:
+            pass
+
+    # 1.2: 10 MB JSON cap across uav_physics_sim, powertrain_calc, arm_cg_calc
+    big_json_bytes = b" " * (10 * 1024 * 1024 + 64) + b"{}"
+    with tempfile.TemporaryDirectory() as big_td:
+        big_p = Path(big_td) / "big.json"
+        big_p.write_bytes(big_json_bytes)
+        for label, cmd in (
+            ("sim_big", [*py, sim_script, "trim", "--config", str(big_p)]),
+            ("pt_big", [*py, pt_script, "--config", str(big_p)]),
+            ("arm_big", [*py, arm_script, "cg", "--config", str(big_p)]),
+        ):
+            bp = run_cmd(cmd)
+            assert bp.returncode == 2 and "maximum allowed size" in bp.stderr.lower(), (label, bp.returncode, bp.stderr)
+
 

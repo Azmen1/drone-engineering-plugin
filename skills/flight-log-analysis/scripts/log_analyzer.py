@@ -14,6 +14,7 @@ import json
 import math
 import re
 import statistics
+import struct
 import sys
 from pathlib import Path
 from typing import Any
@@ -245,9 +246,9 @@ THRESHOLD_CATALOG: dict[str, dict[str, Any]] = {
     "notch_bw_ratio": {
         "default": 0.5,
         "unit": "ratio",
-        "formula": "BW_Hz = max(10.0, notch_bw_ratio * INS_HNTCH_FREQ)",
+        "formula": "BW_Hz = min(0.5 * f_notch, max(10.0, notch_bw_ratio * f_ref)) (PX4 capped at 100.0 Hz)",
         "provenance": "initial_estimate",
-        "source": "Conservative FFT-driven ArduPilot harmonic notch bandwidth (0.5 * f_notch, min 10 Hz; frame_transform.py uses a narrower 0.25 * f_notch analytical baseline)",
+        "source": "Conservative FFT-driven ArduPilot harmonic notch bandwidth (0.5 * f_ref clamped to <= 0.5 * INS_HNTCH_FREQ; frame_transform.py uses a narrower 0.25 * f_notch analytical baseline)",
         "override_key": "notch_bw_ratio",
     },
     "dt_jitter_caution_pct": {
@@ -437,7 +438,7 @@ THRESHOLD_CATALOG: dict[str, dict[str, Any]] = {
     "ins_hntch_mode_rpm_ref": {
         "default": 3,
         "unit": "enum",
-        "formula": "INS_HNTCH_MODE = 3 when ESC/RPM telemetry is present or --has-esc-telemetry is set",
+        "formula": "INS_HNTCH_MODE=3, INS_HNTCH_REF=1.0, INS_HNTCH_FREQ=max(10.0, 0.5 * f_1x) when ESC/RPM telemetry is present or --has-esc-telemetry is set",
         "provenance": "verified_reference",
         "source": "docs/roadmap-melhorias.md Phase 6a & docs/analise-referencias.md §3.1 (arXiv:2606.19929)",
         "override_key": None,
@@ -490,6 +491,7 @@ class ChannelSeries:
     columns: dict[str, list[float]]
     source: str
     meta: dict[str, Any] = dataclasses.field(default_factory=dict)
+    sparse_columns: dict[str, tuple[list[float], list[float]]] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -797,6 +799,17 @@ def _place_events_csv(
     return [ev_map.get(t, default_val) for t in t_dst]
 
 
+_OPTIONAL_NAN_CSV_FIELDS = frozenset({
+    ("gnss", "hdop"),
+    ("battery", "curr"),
+    ("battery", "volt_r"),
+    ("ekf", "vel_ratio"),
+    ("ekf", "pos_ratio"),
+    ("ekf", "hgt_ratio"),
+    ("ekf", "mag_ratio"),
+})
+
+
 def _read_csv_stream(
     text_stream: io.TextIOBase,
     source_label: str,
@@ -805,6 +818,7 @@ def _read_csv_stream(
     gyro_unit: str,
     max_rows: int,
     allow_xyz_gyro: bool = False,
+    expected_topic: str | None = None,
 ) -> tuple[dict[str, ChannelSeries], str]:
     reader = csv.reader(text_stream, delimiter=delimiter)
     try:
@@ -850,6 +864,9 @@ def _read_csv_stream(
         if nh in ALIAS_TO_FIELD:
             target = ALIAS_TO_FIELD[nh]
             prio = ALIAS_PRIORITY[(target[0], target[1], nh)]
+            if expected_topic == "rc" and target[0] == "motors" and re.fullmatch(r"c[1-8]", nh):
+                target = ("rc", f"rc_ch{nh[1:]}")
+                prio = 50
         elif allow_xyz_gyro and nh in GYRO_XYZ_FALLBACK:
             target = GYRO_XYZ_FALLBACK[nh]
             prio = 99
@@ -897,6 +914,7 @@ def _read_csv_stream(
     # Per-field accumulation (supports sparse multi-rate unified CSV)
     field_times: dict[str, dict[str, list[float]]] = {}
     field_vals: dict[str, dict[str, list[float]]] = {}
+    opt_had_nan: set[tuple[str, str]] = set()
     px4_motor_rows: list[tuple[float, dict[str, float]]] = []
 
     def _record_pt(sub: str, fld: str, t_val: float, val: float) -> None:
@@ -954,7 +972,14 @@ def _read_csv_stream(
                     cell = row[cidx].strip()
                     if not cell:
                         continue
-                    val = _parse_finite_float(cell, f"'{source_label}' line {line_no} col '{norm_headers[cidx]}'")
+                    col_lbl = f"'{source_label}' line {line_no} col '{norm_headers[cidx]}'"
+                    if (sub, fld) in _OPTIONAL_NAN_CSV_FIELDS:
+                        val = _parse_float_allow_nan(cell, col_lbl)
+                        if math.isnan(val):
+                            opt_had_nan.add((sub, fld))
+                            continue
+                    else:
+                        val = _parse_finite_float(cell, col_lbl)
                     if sub == "imu" and fld.startswith("gyro_"):
                         val *= gyro_scale
                     _record_pt(sub, fld, t_val, val)
@@ -1039,10 +1064,15 @@ def _read_csv_stream(
             continue
         fields = list(f_times.keys())
         first_t_list = f_times[fields[0]]
-        if all(f_times[fld] == first_t_list for fld in fields[1:]):
+        aligned_cols: dict[str, list[float]] = {}
+        sparse_cols: dict[str, tuple[list[float], list[float]]] = {}
+        if all(f_times[fld] == first_t_list for fld in fields[1:]) and not any(
+            (sub, fld) in opt_had_nan for fld in fields
+        ):
             aligned_t = first_t_list
             aligned_cols = {fld: f_vals[fld] for fld in fields}
         else:
+            dense_fields = [fld for fld in fields if (sub, fld) not in opt_had_nan]
             if sub == "imu":
                 gyro_flds = [f for f in ("gyro_x", "gyro_y", "gyro_z") if f in f_times]
                 acc_flds = [f for f in ("acc_x", "acc_y", "acc_z") if f in f_times]
@@ -1060,15 +1090,24 @@ def _read_csv_stream(
             elif sub == "battery":
                 base_t = f_times["volt"] if "volt" in f_times else max(f_times.values(), key=len)
                 aligned_t = list(base_t)
-                aligned_cols = {
-                    fld: (list(f_vals[fld]) if f_times[fld] == aligned_t else _interp_clamped_csv(f_times[fld], f_vals[fld], aligned_t))
-                    for fld in fields
-                }
-            else:
-                aligned_t = sorted({t for tl in f_times.values() for t in tl})
-                aligned_cols = {}
                 for fld in fields:
                     tl, yl = f_times[fld], f_vals[fld]
+                    if (sub, fld) in opt_had_nan and len(tl) < len(aligned_t):
+                        if len(tl) >= max(2, int(0.5 * len(aligned_t))):
+                            sparse_cols[fld] = (list(tl), list(yl))
+                    elif tl == aligned_t:
+                        aligned_cols[fld] = list(yl)
+                    else:
+                        aligned_cols[fld] = _interp_clamped_csv(tl, yl, aligned_t)
+            else:
+                t_pool = dense_fields if dense_fields else fields
+                aligned_t = sorted({t for fld in t_pool for t in f_times[fld]})
+                for fld in fields:
+                    tl, yl = f_times[fld], f_vals[fld]
+                    if (sub, fld) in opt_had_nan and tl != aligned_t:
+                        if len(tl) >= max(2, int(0.5 * len(aligned_t))):
+                            sparse_cols[fld] = (list(tl), list(yl))
+                        continue
                     if tl == aligned_t:
                         aligned_cols[fld] = list(yl)
                     elif sub == "vibe" and fld.startswith("clip_"):
@@ -1097,6 +1136,7 @@ def _read_csv_stream(
             columns=aligned_cols,
             source=source_label,
             meta={"time_unit_used": unit_used},
+            sparse_columns=sparse_cols,
         )
     if not result:
         raise LogError(f"CSV file '{source_label}' yielded zero valid subsystem rows.")
@@ -1111,6 +1151,7 @@ def _load_single_csv_source(
     max_file_mb: float,
     max_rows: int,
     allow_xyz_gyro: bool = False,
+    expected_topic: str | None = None,
 ) -> tuple[dict[str, ChannelSeries], str]:
     max_bytes = int(max_file_mb * 1024 * 1024)
     if path_str == "-":
@@ -1132,6 +1173,7 @@ def _load_single_csv_source(
             gyro_unit=gyro_unit,
             max_rows=max_rows,
             allow_xyz_gyro=allow_xyz_gyro,
+            expected_topic=expected_topic,
         )
 
     p = Path(path_str)
@@ -1172,6 +1214,7 @@ def _load_single_csv_source(
                 gyro_unit=gyro_unit,
                 max_rows=max_rows,
                 allow_xyz_gyro=allow_xyz_gyro,
+                expected_topic=expected_topic,
             )
     except OSError as exc:
         raise LogError(f"Unable to read CSV file '{path_str}': {exc}") from exc
@@ -1224,11 +1267,17 @@ def _slice_time_window(
         for sub, cs in log.subsystems.items():
             idxs = [i for i, t in enumerate(cs.time_s) if win_lo <= t <= win_hi]
             if idxs:
+                new_sparse: dict[str, tuple[list[float], list[float]]] = {}
+                for sk, (st, sv) in cs.sparse_columns.items():
+                    s_idxs = [i for i, t in enumerate(st) if win_lo <= t <= win_hi]
+                    if s_idxs:
+                        new_sparse[sk] = ([st[i] for i in s_idxs], [sv[i] for i in s_idxs])
                 sliced[sub] = ChannelSeries(
                     time_s=[cs.time_s[i] for i in idxs],
                     columns={k: [v[i] for i in idxs] for k, v in cs.columns.items()},
                     source=cs.source,
                     meta=dict(cs.meta),
+                    sparse_columns=new_sparse,
                 )
         if not sliced:
             raise LogError(
@@ -1314,6 +1363,7 @@ def _wrap_decoded_binary(decoded: Any) -> ParsedFlightLog:
             columns=ds.columns,
             source=ds.source,
             meta=dict(ds.meta),
+            sparse_columns=dict(getattr(ds, "sparse_columns", {})),
         )
         for k, ds in decoded.subsystems.items()
     }
@@ -1591,13 +1641,14 @@ def _load_flight_log(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[Par
                 max_file_mb=max_file_mb,
                 max_rows=max_rows,
                 allow_xyz_gyro=(topic_name == "imu"),
+                expected_topic=topic_name,
             )
             sources.append(Path(tpath).name)
             if u_used not in units_seen:
                 units_seen.append(u_used)
             if topic_name in subs:
                 merged[topic_name] = subs[topic_name]
-            else:
+            elif topic_name != "rc":
                 for k, cs in subs.items():
                     if k not in merged:
                         merged[k] = cs
@@ -1987,7 +2038,7 @@ def _analyze_fft_axis(
         p_c = pxx_avg[k]
         if p_c <= LOG_FLOOR:
             continue
-        if p_c >= pxx_avg[k - 1] and p_c >= pxx_avg[k + 1]:
+        if (p_c > pxx_avg[k - 1] and p_c >= pxx_avg[k + 1]) or (p_c >= pxx_avg[k - 1] and p_c > pxx_avg[k + 1]):
             snr_db = 10.0 * math.log10(max(p_c, LOG_FLOOR) / p_floor)
             if snr_db < min_snr_db:
                 continue
@@ -2102,6 +2153,24 @@ def _analyze_fft(
         seg_jitter_pct = 0.0
 
     if dt_jitter_pct > jitter_caution_pct or seg_jitter_pct > jitter_caution_pct or seg_dup > 0:
+        if seg_times[-1] <= seg_times[0]:
+            diagnostics.append(_diag(
+                "INFO", "fft", "PASS", "FFT_INSUFFICIENT_SAMPLES",
+                f"Longest contiguous IMU segment has zero time span ({seg_len} samples); FFT skipped.",
+                "Provide gyro samples with strictly increasing timestamps for spectral analysis.",
+                "docs/roadmap-melhorias.md Phase 6a",
+            ))
+            return {
+                "status": "NOT_PRESENT",
+                "reason": "insufficient_samples",
+                "sample_count": seg_len,
+                "min_required_samples": MIN_FFT_SIZE,
+                "fs_hz": _round_clean(fs_hz, 4),
+                "dt_jitter_pct": _round_clean(dt_jitter_pct, 4),
+                "gap_count": gap_count,
+                "duplicate_timestamps": dup_count,
+                "resampled": False,
+            }
         n_uniform = int(math.floor((seg_times[-1] - seg_times[0]) / dt_med)) + 1
         max_rows_cap = int(opts["max_rows"])
         if n_uniform > max_rows_cap:
@@ -2203,11 +2272,11 @@ def _analyze_fft(
         f_1x = None
         f_1x_source = "none"
 
-    # Label harmonics (1x, 2x, 3x, 4x, 8x, blade_pass)
+    # Label harmonics across all detected peaks (1x, 2x, 3x, 4x, 8x, blade_pass); display top 12
     interactional_detected: list[str] = []
     detected_harmonic_orders: set[int] = set()
     labeled_peaks: list[dict[str, Any]] = []
-    for p in all_peaks[:12]:
+    for idx_p, p in enumerate(all_peaks):
         label = "broadband_or_other"
         if f_1x is not None and f_1x > 0.0:
             for h in (1, 2, 3, 4, 8):
@@ -2222,15 +2291,17 @@ def _analyze_fft(
                 bpf = blades * f_1x
                 if abs(p["freq_hz"] - bpf) / bpf <= harm_tol:
                     label = "blade_pass"
-        labeled = {
-            "axis": p["axis"],
-            "freq_hz": p["freq_hz"],
-            "amplitude": p["amplitude"],
-            "psd": p["psd"],
-            "snr_db": p["snr_db"],
-            "harmonic_label": label,
-        }
-        labeled_peaks.append(labeled)
+                    if 1 <= blades <= 8:
+                        detected_harmonic_orders.add(blades)
+        if idx_p < 12:
+            labeled_peaks.append({
+                "axis": p["axis"],
+                "freq_hz": p["freq_hz"],
+                "amplitude": p["amplitude"],
+                "psd": p["psd"],
+                "snr_db": p["snr_db"],
+                "harmonic_label": label,
+            })
 
     # Sort interactional labels deterministically
     interactional_detected.sort(key=lambda s: int(s[:-1]))
@@ -2284,7 +2355,24 @@ def _analyze_fft(
             ))
         else:
             rec_freq = min(max(10.0, f_1x), safe_max_freq)
-            rec_bw = min(safe_max_freq, max(10.0, bw_ratio * rec_freq))
+            if hntch_mode == 3:
+                ap_ref = 1.0
+                ap_freq = min(safe_max_freq, max(10.0, 0.5 * rec_freq))
+                ap_bw = min(safe_max_freq, 0.5 * ap_freq, max(10.0, bw_ratio * rec_freq))
+                mode_rationale = (
+                    "ESC/RPM telemetry detected or declared (reinforced by arXiv:2606.19929); "
+                    "INS_HNTCH_REF=1.0 and INS_HNTCH_FREQ set to ~0.5x hover fundamental as minimum tracking floor."
+                )
+            elif hntch_mode == 4:
+                ap_ref = 1.0
+                ap_freq = rec_freq
+                ap_bw = min(safe_max_freq, 0.5 * ap_freq, max(10.0, bw_ratio * ap_freq))
+            else:
+                ap_ref = _round_clean(thr_est, 2)
+                ap_freq = rec_freq
+                ap_bw = min(safe_max_freq, 0.5 * ap_freq, max(10.0, bw_ratio * ap_freq))
+            px_freq = rec_freq
+            px_bw = min(100.0, safe_max_freq, 0.5 * px_freq, max(10.0, bw_ratio * px_freq))
             hmncs_orders = {1} | {h for h in detected_harmonic_orders if (h * f_1x) < safe_max_freq}
             hmncs_mask = sum(1 << (h - 1) for h in hmncs_orders)
             above_safe = sorted(h for h in detected_harmonic_orders if (h * f_1x) >= safe_max_freq)
@@ -2306,16 +2394,16 @@ def _analyze_fft(
                 "ardupilot": {
                     "INS_HNTCH_ENABLE": 1,
                     "INS_HNTCH_MODE": hntch_mode,
-                    "INS_HNTCH_FREQ": _round_clean(rec_freq, 1),
-                    "INS_HNTCH_BW": _round_clean(rec_bw, 1),
+                    "INS_HNTCH_FREQ": _round_clean(ap_freq, 1),
+                    "INS_HNTCH_BW": _round_clean(ap_bw, 1),
                     "INS_HNTCH_HMNCS": hmncs_mask,
                     "INS_HNTCH_ATT": 40.0,
-                    "INS_HNTCH_REF": _round_clean(thr_est, 2),
+                    "INS_HNTCH_REF": _round_clean(ap_ref, 2),
                     "mode_rationale": mode_rationale,
                 },
                 "px4": {
-                    "IMU_GYRO_NF0_FRQ": _round_clean(rec_freq, 1),
-                    "IMU_GYRO_NF0_BW": _round_clean(rec_bw, 1),
+                    "IMU_GYRO_NF0_FRQ": _round_clean(px_freq, 1),
+                    "IMU_GYRO_NF0_BW": _round_clean(px_bw, 1),
                     "IMU_GYRO_DNF_EN": 1,
                 },
             }
@@ -2340,8 +2428,17 @@ def _analyze_fft(
             "docs/roadmap-melhorias.md Phase 6a",
         ))
 
-    strong_fail = [p for p in labeled_peaks if p["snr_db"] >= fail_snr and p["amplitude"] >= fail_amp]
-    strong_caution = [p for p in labeled_peaks if p["snr_db"] >= caution_snr and p["amplitude"] >= caution_amp]
+    gyro_peaks = [p for p in labeled_peaks if str(p["axis"]).startswith("gyro_")]
+    non_gyro_axes = sorted({c for c in cols_to_run if not c.startswith("gyro_")})
+    if non_gyro_axes:
+        diagnostics.append(_diag(
+            "INFO", "fft", "PASS", "FFT_NON_GYRO_UNITS",
+            f"Non-gyro FFT column(s) {', '.join(non_gyro_axes)} are in m/s^2 (not rad/s); gyro amplitude FAIL/CAUTION gates skipped for these axes.",
+            "Interpret accel spectral peaks relative to VIBE m/s^2 limits rather than gyro rad/s thresholds.",
+            "docs/roadmap-melhorias.md Phase 6a",
+        ))
+    strong_fail = [p for p in gyro_peaks if p["snr_db"] >= fail_snr and p["amplitude"] >= fail_amp]
+    strong_caution = [p for p in gyro_peaks if p["snr_db"] >= caution_snr and p["amplitude"] >= caution_amp]
     if strong_fail:
         status = "FAIL"
         top = strong_fail[0]
@@ -2409,7 +2506,17 @@ def _analyze_battery(
 
     times = bat_cs.time_s
     volts = bat_cs.columns["volt"]
-    currs = bat_cs.columns.get("curr")
+    if "curr" in bat_cs.columns:
+        currs: list[float] | None = bat_cs.columns["curr"]
+        c_times = times
+        c_volts = volts
+    elif "curr" in bat_cs.sparse_columns:
+        c_times, currs = bat_cs.sparse_columns["curr"]
+        c_volts = _interp_clamped_csv(times, volts, c_times)
+    else:
+        currs = None
+        c_times = []
+        c_volts = []
 
     v_min = min(volts)
     v_max = max(volts)
@@ -2441,33 +2548,31 @@ def _analyze_battery(
     soc_drift_v_per_s: float | None = None
     ir_reason: str | None = None
 
-    if currs is not None and len(currs) == len(volts):
+    if currs is not None and len(currs) >= 2:
         i_mean = sum(currs) / len(currs)
         i_peak = max(currs)
         mah_acc = 0.0
         wh_acc = 0.0
-        for idx in range(1, len(times)):
-            dt = times[idx] - times[idx - 1]
+        for idx in range(1, len(c_times)):
+            dt = c_times[idx] - c_times[idx - 1]
             if dt <= 0.0:
                 continue
             mah_acc += 0.5 * (currs[idx] + currs[idx - 1]) * dt * (1000.0 / 3600.0)
-            wh_acc += 0.5 * (volts[idx] * currs[idx] + volts[idx - 1] * currs[idx - 1]) * dt / 3600.0
+            wh_acc += 0.5 * (c_volts[idx] * currs[idx] + c_volts[idx - 1] * currs[idx - 1]) * dt / 3600.0
         mah_used = mah_acc
         wh_used = wh_acc
 
         min_active = float(opts["min_active_curr_a"])
         min_std = float(opts["min_current_std_a"])
         active_idx = [i for i, c in enumerate(currs) if c >= min_active]
-        if len(active_idx) < 5:
-            active_idx = list(range(len(currs)))
 
-        t_act = [times[i] - times[active_idx[0]] for i in active_idx]
+        t_act = [c_times[i] - c_times[active_idx[0]] for i in active_idx] if active_idx else []
         i_act = [currs[i] for i in active_idx]
-        v_act = [volts[i] for i in active_idx]
+        v_act = [c_volts[i] for i in active_idx]
         n_act = len(active_idx)
 
         if n_act < 5:
-            ir_reason = f"too_few_samples ({n_act} < 5)"
+            ir_reason = f"too_few_active_samples ({n_act} < 5 with curr >= {min_active:.2f} A)"
         else:
             i_bar = sum(i_act) / n_act
             v_bar = sum(v_act) / n_act
@@ -2652,9 +2757,12 @@ def _analyze_ekf(
     status = "PASS"
 
     for ch in ("vel_ratio", "pos_ratio", "hgt_ratio", "mag_ratio"):
-        if ch not in ekf_cs.columns:
+        if ch in ekf_cs.columns:
+            vals = ekf_cs.columns[ch]
+        elif ch in ekf_cs.sparse_columns:
+            vals = ekf_cs.sparse_columns[ch][1]
+        else:
             continue
-        vals = ekf_cs.columns[ch]
         st = basic_stats(vals)
         n = len(vals)
         frac_c = sum(1 for v in vals if v >= caut_r) / n
@@ -2815,6 +2923,8 @@ def _analyze_gnss(
         return {"status": "NOT_PRESENT"}
 
     hdop_vals = gnss_cs.columns.get("hdop")
+    if hdop_vals is None and "hdop" in gnss_cs.sparse_columns:
+        hdop_vals = gnss_cs.sparse_columns["hdop"][1]
     nsats_vals = gnss_cs.columns.get("nsats")
     fix_vals = gnss_cs.columns.get("fix_type")
     if hdop_vals is None and nsats_vals is None and fix_vals is None:
@@ -2935,7 +3045,7 @@ def _analyze_rc(
         if valid_rssi:
             rssi_min = min(valid_rssi)
             if rssi_mode_req == "auto":
-                rssi_mode = "dbm" if rssi_min < 0.0 else "pct"
+                rssi_mode = "dbm" if (statistics.median(valid_rssi) < 0.0 or rssi_min <= -20.0) else "pct"
             else:
                 rssi_mode = rssi_mode_req
 
@@ -3697,15 +3807,11 @@ def main() -> int:
         LogError,
         ValueError,
         OverflowError,
-        ZeroDivisionError,
-        AttributeError,
-        IndexError,
-        RecursionError,
-        KeyError,
-        TypeError,
         OSError,
         UnicodeDecodeError,
+        json.JSONDecodeError,
         csv.Error,
+        struct.error,
     ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2

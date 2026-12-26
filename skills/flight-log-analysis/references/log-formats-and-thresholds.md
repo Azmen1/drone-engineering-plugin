@@ -28,10 +28,10 @@ Auxiliary streams (`rpm`, `throttle`, separate `sensor_accel`) are linearly inte
 - **PX4 Topic Mapping:**
   - `imu`: `sensor_gyro` (+ `sensor_accel`) or `sensor_combined`; auxiliary `rpm` (`esc_status.esc[i].esc_rpm` / `rpm.indicated_frequency_rpm`), `throttle` (`-vehicle_thrust_setpoint.xyz[2]` / `actuator_controls_0.control[3]`).
   - `vibe`: `vehicle_imu_status` (`vibe_x/y/z`, `accel_vibration_metrics[0..2]`, or scalar `accel_vibration_metric` → `vibe_x`, plus `accel_clipping[0..2]`).
-  - `battery`: `battery_status` (`voltage_filtered_v`/`voltage_v`, `current_filtered_a`/`current_a`).
+  - `battery`: `battery_status` (prefers unfiltered `voltage_v`/`current_a`, falling back to `voltage_filtered_v`/`current_filtered_a`; ignores PX4 invalid sentinel `current_a == -1.0`).
   - `ekf`: `estimator_status` or `estimator_innovation_test_ratios`.
-  - `motors`: `actuator_outputs` (skips `noutputs == 0` disarmed rows; rejects `NaN` in any slot `< max(noutputs)` across active rows) or fallback `actuator_motors` (persistently all-`NaN` slots ignored as inactive; mid-stream `NaN` in an active slot fails closed with `exit 2`; zero active slots omits `motors` as `NOT_PRESENT`). `Inf`/`-Inf` rejected everywhere.
-  - `gnss`: `vehicle_gps_position` or `sensor_gps`.
+  - `motors`: `actuator_outputs` (skips `noutputs == 0` disarmed rows; filters only persistently inactive channels with global `max(col) <= 0.0` so unused AUX outputs are ignored while mid-flight motor drops to `0.0` still trigger `FAIL`; rejects `NaN` in active slots) or fallback `actuator_motors` (persistently all-`NaN` slots ignored as inactive; mid-stream `NaN` in an active slot fails closed with `exit 2`; zero active slots omits `motors` as `NOT_PRESENT`). `Inf`/`-Inf` rejected everywhere.
+  - `gnss`: `vehicle_gps_position` or `sensor_gps` (optional `NaN` channels such as `hdop`/`eph` are filtered per-channel without discarding valid `fix_type`/`nsats` samples).
   - `rc`: `input_rc` (`rssi`, `rc_failsafe` / `rc_lost`).
 
 ### 1.4 ArduPilot DataFlash (`.bin`) Binary Layout
@@ -48,7 +48,7 @@ Auxiliary streams (`rpm`, `throttle`, separate `sensor_accel`) are linearly inte
 - **`--time-unit auto`:** Resolved strictly by column name (`*_us`, `timeus`, `timestamp` -> `us`; `*_ms` -> `ms`; `*_s` and generic fallback `t`/`time` -> `s`). Override explicitly via `--time-unit s|ms|us`.
 - **Duplicate timestamps (`t_i == t_{i-1}`):** Allowed on load (strictly decreasing `t_i < t_{i-1}` and zero-duration logs where `t[-1] <= t[0]` exit `2`). Interpolation returns `y_right` when `t_right == t_left` (zero division impossible).
 - **`--motor-scale auto`:** Values `> 2.0` select PWM normalization `u = clamp((pwm - motor_pwm_min) / (motor_pwm_max - motor_pwm_min), 0.0, 1.0)` (default `1000..2000 us`, validated `motor_pwm_min < motor_pwm_max`).
-- **`--rc-rssi-mode auto`:** Any negative value selects `dBm`; otherwise `%`.
+- **`--rc-rssi-mode auto`:** Ignores PX4 invalid sentinel `-1`; selects `dBm` when `median < 0` or `min <= -20`, else `%`.
 
 ## 2. Core Column Aliases (Case-Insensitive)
 

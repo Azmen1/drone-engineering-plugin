@@ -36,7 +36,7 @@ Compute total **All-Up Weight (AUW)** in `g` and `kg`, and weight force `W = AUW
 - Maximum static thrust total: `T_max_total = N * T_max_per_motor` (from actual motor-prop thrust-stand data if available; flag if estimated).
 - **Thrust-to-Weight Ratio (`TWR = T_max_total / AUW`)**:
   - Mapping / endurance multirotor: `>= 2.0:1` (target `2.2 - 2.8:1`, hover around `35-45%` throttle).
-  - Heavy-lift / windy conditions / redundancy: `>= 2.5:1` (or `>= 1.5:1` engine-out for hex/octo).
+  - Heavy-lift / windy conditions / redundancy: `>= 2.5:1` (engine-out TWR `>= 1.5:1` recommended for hex/octo; `< 1.0:1` is `REDESIGN`; explicit human confirmation required below `1.5:1`).
   - Agile / FPV / dynamic maneuvers: `>= 4.0:1`.
 - Flag designs where hover throttle exceeds `55%` (poor control authority, high thermal stress, poor wind rejection).
 
@@ -54,7 +54,7 @@ Compute total **All-Up Weight (AUW)** in `g` and `kg`, and weight force `W = AUW
 
 ## 5. Wiring, Connectors & Thermal Check
 
-- Gather optional environment and wiring details (`environment.altitude_m`, `environment.temp_c`, `battery.pack_ir_ohm`, `wiring.main_lead_length_m`) so `powertrain_calc.py` applies ISA air-density thrust derating, temperature-aware tip Mach, pack voltage sag, disk loading (`g/dm^2`), motor-out TWR (`N >= 6`), and main-lead voltage drop (`%`).
+- Gather optional environment and wiring details (`environment.altitude_m`, `environment.temp_c` as local OAT — defaults to ISA `15 - 6.5*alt_km` when omitted, `battery.pack_ir_ohm`, `wiring.main_lead_length_m`) so `powertrain_calc.py` applies ISA air-density thrust derating, temperature-aware tip Mach, pack voltage sag, disk loading (`g/dm^2`), motor-out TWR (`N >= 6`), and main-lead voltage drop (`%`).
 - Verify main battery connector rating (`XT30` ~30A, `XT60` ~60A, `XT90` ~90A continuous) and wire AWG against `I_hover` and `I_peak_total`.
 - Verify bulk low-ESR capacitor sizing on ESC power rails (especially for `6S+` or long battery leads).
 

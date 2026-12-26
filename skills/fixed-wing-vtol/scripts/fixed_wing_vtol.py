@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "1.0"
+MAX_JSON_BYTES = 10 * 1024 * 1024
 G_ACCEL = 9.80665
 P0_PA = 101325.0
 T0_K = 288.15
@@ -56,7 +57,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "architecture": "fixed_wing",
         "environment": {
             "altitude_m": 0.0,
-            "temp_c": 15.0,
+            "temp_c": None,
             "headwind_ms": 0.0,
         },
         "airframe": {
@@ -117,7 +118,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "architecture": "quadplane",
         "environment": {
             "altitude_m": 0.0,
-            "temp_c": 15.0,
+            "temp_c": None,
             "headwind_ms": 0.0,
         },
         "airframe": {
@@ -295,12 +296,27 @@ def _validate_architecture(arch: Any) -> str:
 
 def _load_config_from_path(path_str: str) -> dict[str, Any]:
     if path_str == "-":
-        raw = sys.stdin.read()
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            raw_bytes = buf.read(MAX_JSON_BYTES + 1)
+            if len(raw_bytes) > MAX_JSON_BYTES:
+                raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+            raw = raw_bytes.decode("utf-8")
+        else:
+            raw = sys.stdin.read(MAX_JSON_BYTES + 1)
+            if len(raw.encode("utf-8")) > MAX_JSON_BYTES:
+                raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
     else:
         cfg_path = Path(path_str)
         if not cfg_path.is_file():
             raise ValueError(f"Config file not found: {path_str}")
-        raw = cfg_path.read_text(encoding="utf-8")
+        if cfg_path.stat().st_size > MAX_JSON_BYTES:
+            raise ValueError(f"JSON file '{path_str}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+        with cfg_path.open("rb") as f:
+            raw_bytes = f.read(MAX_JSON_BYTES + 1)
+        if len(raw_bytes) > MAX_JSON_BYTES:
+            raise ValueError(f"JSON file '{path_str}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+        raw = raw_bytes.decode("utf-8")
     data = json.loads(raw, parse_constant=_reject_json_constant)
     if not isinstance(data, dict):
         raise ValueError("Configuration JSON root must be an object.")
@@ -325,6 +341,8 @@ def _apply_common_overrides(cfg: dict[str, Any], args: argparse.Namespace, is_co
         if arch == "quadplane" and cfg.get("quadplane") is None:
             cfg["quadplane"] = _deep_copy_json(PRESETS["quadplane_mapping"]["quadplane"])
 
+    if "environment" in cfg and cfg["environment"] is None:
+        cfg["environment"] = {}
     env = cfg.setdefault("environment", {})
     if not isinstance(env, dict):
         raise ValueError("environment must be a JSON object.")
@@ -391,6 +409,8 @@ def _apply_common_overrides(cfg: dict[str, Any], args: argparse.Namespace, is_co
                 qp["delta_cd0_lift_rotors_override"] = args.delta_cd0_lift_rotors
             if getattr(args, "lift_rotor_state", None) is not None:
                 qp["lift_rotor_cruise_state"] = args.lift_rotor_state
+                if getattr(args, "delta_cd0_lift_rotors", None) is None:
+                    qp["delta_cd0_lift_rotors_override"] = None
             if getattr(args, "lift_rotor_layout", None) is not None:
                 qp["lift_rotor_layout"] = args.lift_rotor_layout
             if getattr(args, "ld_sensitivity_delta", None) is not None:
@@ -413,10 +433,14 @@ def _apply_common_overrides(cfg: dict[str, Any], args: argparse.Namespace, is_co
         total_t = _as_nonneg_float(args.transition_time_s, "--transition-time-s")
         mission["transition_fwd_s"] = total_t / 2.0
         mission["transition_back_s"] = total_t / 2.0
+    if getattr(args, "cruise_time_min", None) is not None and getattr(args, "target_range_km", None) is not None:
+        raise ValueError("Specify at most one of --cruise-time-min or --target-range-km, not both.")
     if getattr(args, "cruise_time_min", None) is not None:
         mission["cruise_time_min"] = args.cruise_time_min
+        mission["target_range_km"] = None
     if getattr(args, "target_range_km", None) is not None:
         mission["target_range_km"] = args.target_range_km
+        mission["cruise_time_min"] = None
     if getattr(args, "reserve_fraction", None) is not None:
         mission["reserve_mode"] = "fraction"
         mission["reserve_fraction"] = args.reserve_fraction
@@ -453,29 +477,49 @@ def _resolve_wing_geometry(af: dict[str, Any]) -> tuple[float, float, float, flo
     return b, s, ar, mac_m
 
 
-def _compute_isa(altitude_m: float, temp_c: float) -> dict[str, Any]:
-    """Compute ISA troposphere properties using sea-level reference temp_c.
+VALID_TEMP_MODES = ("local_oat_c", "sea_level_isa_ref")
 
-    Matches uav_physics_sim.py, battery_opt.py, and powertrain_calc.py:
-    T_local = max(180.0, (273.15 + temp_c) - 0.0065 * h),
-    P = 101325.0 * (1.0 - 0.0065 * h / 288.15) ** 5.25588.
+
+def _compute_isa(
+    altitude_m: float,
+    temp_c: float | None = None,
+    *,
+    temp_c_mode: str = "local_oat_c",
+) -> dict[str, Any]:
+    """Compute ISA troposphere properties.
+
+    - temp_c_mode="local_oat_c" (default): temp_c is local OAT (deg C); when None,
+      uses standard ISA local temperature 15.0 - 0.0065 * h.
+    - temp_c_mode="sea_level_isa_ref" (legacy opt-in): temp_c is sea-level reference
+      temperature (deg C) and applies -0.0065 K/m lapse rate.
     """
+    if temp_c_mode not in VALID_TEMP_MODES:
+        raise ValueError(f"environment.temp_c_mode must be one of {VALID_TEMP_MODES}, got {temp_c_mode!r}.")
     if not (-500.0 <= altitude_m <= 11000.0):
         raise ValueError(f"environment.altitude_m must be in [-500, 11000] m, got {altitude_m}.")
-    if not (-60.0 <= temp_c <= 60.0):
+    if temp_c is not None and not (-60.0 <= temp_c <= 60.0):
         raise ValueError(f"environment.temp_c must be in [-60, 60] C, got {temp_c}.")
-    temp_k = max(ISA_TEMP_MIN_K, (273.15 + temp_c) - LAPSE_K_PER_M * altitude_m)
+    t_isa_c = 15.0 - LAPSE_K_PER_M * altitude_m
+    if temp_c_mode == "local_oat_c":
+        t_local_raw = t_isa_c if temp_c is None else float(temp_c)
+        temp_k = max(ISA_TEMP_MIN_K, 273.15 + t_local_raw)
+    else:
+        t_sl_c = 15.0 if temp_c is None else float(temp_c)
+        temp_k = max(ISA_TEMP_MIN_K, (273.15 + t_sl_c) - LAPSE_K_PER_M * altitude_m)
     base = 1.0 - (LAPSE_K_PER_M * altitude_m) / T0_K
     if base <= 0.0:
         raise ValueError(f"Invalid ISA base for altitude_m={altitude_m}.")
     pressure_pa = P0_PA * (base ** ISA_PRESSURE_EXP)
     rho_kg_m3 = pressure_pa / (R_AIR * temp_k)
     mu_pa_s = MU_REF * ((temp_k / T_REF_SUTH) ** 1.5) * ((T_REF_SUTH + S_SUTH) / (temp_k + S_SUTH))
+    temp_local_c = temp_k - 273.15
+    isa_deviation_c = temp_local_c - t_isa_c
     return {
         "altitude_m": altitude_m,
         "temp_c": temp_c,
-        "temp_local_c": temp_k - 273.15,
-        "temp_c_convention": "sea_level_reference_isa_lapse",
+        "temp_local_c": temp_local_c,
+        "isa_deviation_c": isa_deviation_c,
+        "temp_c_convention": temp_c_mode,
         "pressure_pa": pressure_pa,
         "rho_kg_m3": rho_kg_m3,
         "mu_pa_s": mu_pa_s,
@@ -548,11 +592,14 @@ def _validate_and_analyze(cfg: dict[str, Any]) -> dict[str, Any]:
     arch = _validate_architecture(cfg.get("architecture"))
     is_qp = arch == "quadplane"
 
-    env_cfg = _as_dict(cfg.get("environment", {}), "environment")
+    env_raw = cfg.get("environment")
+    env_cfg = _as_dict({} if env_raw is None else env_raw, "environment")
     altitude_m = _as_float(env_cfg.get("altitude_m", 0.0), "environment.altitude_m")
-    temp_c = _as_float(env_cfg.get("temp_c", 15.0), "environment.temp_c")
+    raw_temp = env_cfg.get("temp_c")
+    temp_c = _as_float(raw_temp, "environment.temp_c") if raw_temp is not None else None
+    temp_c_mode = str(env_cfg.get("temp_c_mode") or "local_oat_c")
     headwind_ms = _as_nonneg_float(env_cfg.get("headwind_ms", 0.0), "environment.headwind_ms")
-    isa = _compute_isa(altitude_m, temp_c)
+    isa = _compute_isa(altitude_m, temp_c, temp_c_mode=temp_c_mode)
     rho = isa["rho_kg_m3"]
     mu = isa["mu_pa_s"]
 
@@ -927,6 +974,12 @@ def _validate_and_analyze(cfg: dict[str, Any]) -> dict[str, Any]:
         v_trans_ms = v_trans_override if v_trans_override is not None else (v_trans_factor * v_stall_ms)
         q_assist_ms = q_assist_factor * v_stall_ms
 
+        if q_assist_ms >= v_cruise or q_assist_ms > v_trans_ms:
+            failures.append(
+                f"QuadPlane Q_ASSIST_SPEED={q_assist_ms:.2f} m/s invalid "
+                f"(must be < V_cruise={v_cruise:.2f} m/s and <= V_trans={v_trans_ms:.2f} m/s)."
+            )
+
         if twr_hover < 1.50:
             failures.append(f"QuadPlane hover TWR={twr_hover:.2f} < 1.50 (insufficient vertical margin).")
         elif twr_hover < 1.80:
@@ -1191,34 +1244,38 @@ def _validate_and_analyze(cfg: dict[str, Any]) -> dict[str, Any]:
         else:
             c_rating_status = "PASS"
 
-    # Autopilot parameters (PX4 m/s & ArduPlane 4.x m/s)
+    # Autopilot parameters (PX4 m/s & ArduPlane 4.x m/s in EAS/CAS)
+    eas_factor = math.sqrt(rho / RHO_SL)
     px4_params: dict[str, Any] = {
-        "FW_AIRSPD_STALL": round(v_stall_ms, 2),
-        "FW_AIRSPD_MIN": round(1.15 * v_stall_ms, 2),
-        "FW_AIRSPD_TRIM": round(v_cruise, 2),
-        "FW_AIRSPD_MAX": round(max(1.35 * v_carson_ms, 1.20 * v_cruise), 2),
+        "FW_AIRSPD_STALL": round(v_stall_ms * eas_factor, 2),
+        "FW_AIRSPD_MIN": round(1.15 * v_stall_ms * eas_factor, 2),
+        "FW_AIRSPD_TRIM": round(v_cruise * eas_factor, 2),
+        "FW_AIRSPD_MAX": round(max(1.35 * v_carson_ms, 1.20 * v_cruise) * eas_factor, 2),
     }
     ardu_params: dict[str, Any] = {
-        "AIRSPEED_MIN": round(1.15 * v_stall_ms, 2),
-        "AIRSPEED_CRUISE": round(v_cruise, 2),
+        "AIRSPEED_MIN": round(1.15 * v_stall_ms * eas_factor, 2),
+        "AIRSPEED_CRUISE": round(v_cruise * eas_factor, 2),
     }
     autopilot_notes = [
-        "ArduPlane 4.x AIRSPEED_MIN and AIRSPEED_CRUISE are in m/s (legacy TRIM_ARSPD_CM was in cm/s).",
-        "PX4 FW_AIRSPD_* and VT_ARSP_* parameters are in m/s; validate with a calibrated airspeed sensor before flight.",
-        "Keep safety checks enabled (never set ARMING_CHECK=0 or non-zero CBRK_* for flight).",
+        f"All autopilot airspeed parameters are converted to EAS/CAS m/s (TAS * sqrt(rho/rho_0) = {eas_factor:.4f}).",
+        "ArduPlane 4.x AIRSPEED_MIN and AIRSPEED_CRUISE are in m/s EAS/CAS (legacy TRIM_ARSPD_CM was in cm/s).",
+        "PX4 FW_AIRSPD_* and VT_ARSP_* parameters are in m/s EAS/CAS; validate with a calibrated airspeed sensor before flight.",
+        "Keep safety checks enabled (never set ARMING_CHECK != 1 or non-zero CBRK_* for flight).",
     ]
     if is_qp and v_trans_ms is not None and q_assist_ms is not None:
-        vt_blend = min(v_trans_ms, max(1.05 * v_stall_ms, 0.85 * v_trans_ms))
-        px4_params["VT_ARSP_TRANS"] = round(v_trans_ms, 2)
-        px4_params["VT_ARSP_BLEND"] = round(vt_blend, 2)
+        vt_blend = min(v_trans_ms, max(1.15 * v_stall_ms, 0.85 * v_trans_ms))
+        px4_params["VT_ARSP_TRANS"] = round(v_trans_ms * eas_factor, 2)
+        px4_params["VT_ARSP_BLEND"] = round(vt_blend * eas_factor, 2)
         t_fwd_eff = max(5.0, transition_fwd_s)
+        q_transition_ms = int(round(min(5.0, max(3.0, 0.5 * transition_fwd_s)) * 1000.0))
         ardu_params["Q_ENABLE"] = 1
-        ardu_params["Q_ASSIST_SPEED"] = round(q_assist_ms, 2)
-        ardu_params["Q_TRANSITION_MS"] = int(round(t_fwd_eff * 1000.0))
+        ardu_params["Q_ASSIST_SPEED"] = round(q_assist_ms * eas_factor, 2)
+        ardu_params["Q_TRANSITION_MS"] = q_transition_ms
         ardu_params["Q_TRANS_FAIL"] = int(max(15, math.ceil(1.5 * t_fwd_eff)))
         autopilot_notes.append(
-            "PX4 VT_ARSP_BLEND is bounded <= VT_ARSP_TRANS; tune transition pitch/throttle on a calm test day "
-            "to mitigate pitch-up and windmilling (Mathur & Atkins arXiv:2301.12316)."
+            "PX4 VT_ARSP_BLEND is bounded in [FW_AIRSPD_MIN, VT_ARSP_TRANS]; ArduPlane Q_TRANSITION_MS is the "
+            "post-AIRSPEED_MIN lift-motor ramp-down window (3000-5000 ms, default 5000 ms). Tune transition pitch/throttle "
+            "on a calm test day to mitigate pitch-up and windmilling (Mathur & Atkins arXiv:2301.12316)."
         )
 
     if failures:
@@ -1409,6 +1466,8 @@ def _validate_and_analyze(cfg: dict[str, Any]) -> dict[str, Any]:
             },
         },
         "autopilot_params": {
+            "airspeed_convention": "EAS_CAS_m_s",
+            "tas_to_eas_factor": round(eas_factor, 6),
             "px4": px4_params,
             "ardupilot": ardu_params,
             "notes": autopilot_notes,
@@ -1491,6 +1550,10 @@ def run_speed_sweep(
 
 
 def run_compare(cfg: dict[str, Any], *, explicit_vtol_times: bool = False) -> dict[str, Any]:
+    _validate_architecture(cfg.get("architecture"))
+    if "mission" in cfg and not isinstance(cfg["mission"], dict):
+        raise ValueError("mission must be a JSON object.")
+
     fw_cfg = _deep_copy_json(cfg)
     fw_cfg["architecture"] = "fixed_wing"
     fw_cfg["quadplane"] = None
@@ -1580,8 +1643,8 @@ def _format_analyze_text(res: dict[str, Any]) -> str:
     lines = [
         f"=== Fixed-Wing / VTOL Analysis ({res['architecture']}) — Verdict: {res['verdict']} ===",
         f"Config: {res['name']}",
-        f"Env: alt={_fmt_f(res['environment']['altitude_m'], 0)} m | temp_sl={_fmt_f(res['environment']['temp_c'], 1)} C "
-        f"(OAT={_fmt_f(res['environment']['temp_local_c'], 1)} C) | "
+        f"Env: alt={_fmt_f(res['environment']['altitude_m'], 0)} m | OAT={_fmt_f(res['environment']['temp_local_c'], 1)} C "
+        f"(ISA{_fmt_f(res['environment']['isa_deviation_c'], 1, signed=True)} C) | "
         f"rho={res['environment']['rho_kg_m3']:.4f} kg/m3 | headwind={_fmt_f(res['environment']['headwind_ms'], 2)} m/s",
         f"Wing: m={g['mass_kg']:.2f} kg ({g['weight_n']:.2f} N) | b={g['wingspan_m']:.3f} m | "
         f"S={g['wing_area_m2']:.3f} m2 | AR={g['aspect_ratio']:.2f} | W/S={g['wing_loading_n_m2']:.2f} N/m2",
@@ -1682,7 +1745,7 @@ def _add_shared_input_args(p: argparse.ArgumentParser, include_arch: bool = True
         "--temp-c",
         type=float,
         default=None,
-        help="Sea-level reference temperature in C (ISA lapse -6.5 C/km applied with altitude).",
+        help="Local outside air temperature (OAT) in C; omit/null for standard ISA (15 - 6.5 C/km).",
     )
     p.add_argument("--delta-cd0-boom", type=float, default=None)
     p.add_argument("--delta-cd0-lift-rotors", type=float, default=None)

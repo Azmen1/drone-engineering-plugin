@@ -31,6 +31,7 @@ Values below are practical UAV air-cooled guidelines for short `200 deg C` silic
 
 | Wire Gauge (`AWG`) | Cross Section (`mm^2`) | DC Resistance (`mOhm/m` @ 20 C) | Practical Continuous (`A`) | Short Burst (`A`) | Typical Use |
 | --- | --- | --- | --- | --- | --- |
+| **8 AWG** | `8.37` | `2.06` | `130 - 170` | `220+` | High-current heavy-lift / `AS150` main battery leads |
 | **10 AWG** | `5.26` | `3.28` | `90 - 120` | `160+` | Main battery leads on heavy-lift (`XT90`/`AS150`) |
 | **12 AWG** | `3.31` | `5.21` | `60 - 80` | `120` | Main battery leads `5"-10"` (`XT60`/`XT90`) |
 | **14 AWG** | `2.08` | `8.29` | `40 - 55` | `85` | Sub-micro/5" battery (`XT60`) or large ESC motor leads |

@@ -44,7 +44,7 @@ Override any initial estimate (`tx_power_dbm`, `rx_sensitivity_dbm`, gains, cabl
    ```bash
    python3 -B scripts/rf_link_calc.py coexistence --tx-freq-mhz 1250 --tx2-freq-mhz 915 --tx-power-dbm 27 --separation-m 0.15
    ```
-   Audits TX harmonics (1st–5th), **IMD2** ($|f_1 \pm f_2|$), **IMD3** ($|2f_1 - f_2|$, $|2f_2 - f_1|$), near-field boundary, out-of-band coupling, and in-band GNSS spurious power against configurable thresholds (`--gnss-oob-blocking-dbm`, `--gnss-jam-threshold-dbm`).
+   Audits TX harmonics (1st–5th), **IMD2** ($|f_1 \pm f_2|$), **IMD3** ($|2f_1 - f_2|$, $|2f_2 - f_1|$, $2f_1 + f_2$, $2f_2 + f_1$), near-field boundary, out-of-band coupling, and in-band GNSS spurious power against configurable thresholds (`--gnss-oob-blocking-dbm`, `--gnss-jam-threshold-dbm`).
 
 ## 3. Mandatory Safety, Regulatory & Validity Gates
 

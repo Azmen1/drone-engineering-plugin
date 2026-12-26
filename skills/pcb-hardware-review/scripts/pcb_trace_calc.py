@@ -19,7 +19,7 @@ E24_OHM = [
 
 
 def _ipc2221b_clearance_mm(v_max: float, layer: str) -> dict[str, float]:
-    """IPC-2221B Table 6-1 minimum conductor spacing (B1 internal, B2/B4 external)."""
+    """IPC-2221B Table 6-1 minimum conductor spacing (B1 internal, B2/B4 external, <= 3050 m)."""
     if layer == "internal":
         if v_max <= 30.0:
             c_int = 0.05
@@ -27,8 +27,10 @@ def _ipc2221b_clearance_mm(v_max: float, layer: str) -> dict[str, float]:
             c_int = 0.10
         elif v_max <= 300.0:
             c_int = 0.20
-        else:
+        elif v_max <= 500.0:
             c_int = 0.25
+        else:
+            c_int = round(0.25 + 0.0025 * (v_max - 500.0), 4)
         return {"clearance_internal_mm": c_int}
     if v_max <= 30.0:
         c_unc, c_coat = 0.10, 0.05
@@ -38,9 +40,21 @@ def _ipc2221b_clearance_mm(v_max: float, layer: str) -> dict[str, float]:
         c_unc, c_coat = 0.60, 0.40
     elif v_max <= 300.0:
         c_unc, c_coat = 1.25, 0.40
-    else:
+    elif v_max <= 500.0:
         c_unc, c_coat = 2.50, 0.80
+    else:
+        c_unc = round(2.50 + 0.005 * (v_max - 500.0), 4)
+        c_coat = round(0.80 + 0.00305 * (v_max - 500.0), 4)
     return {"clearance_uncoated_mm": c_unc, "clearance_coated_mm": c_coat}
+
+
+def _check_finite_num(val: Any, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{label} must be a finite number, got {val!r}")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{label} must be finite, got {val!r}")
+    return fval
 
 
 def calc_trace(
@@ -53,6 +67,14 @@ def calc_trace(
     via_amp_a: float = 1.2,
     v_max: float | None = None,
 ) -> dict[str, Any]:
+    if layer not in ("external", "internal"):
+        raise ValueError(f"layer must be 'external' or 'internal', got {layer!r}")
+    current_a = _check_finite_num(current_a, "current_a")
+    temp_rise_c = _check_finite_num(temp_rise_c, "temp_rise_c")
+    copper_oz = _check_finite_num(copper_oz, "copper_oz")
+    length_mm = _check_finite_num(length_mm, "length_mm")
+    ambient_c = _check_finite_num(ambient_c, "ambient_c")
+    via_amp_a = _check_finite_num(via_amp_a, "via_amp_a")
     if current_a <= 0 or temp_rise_c <= 0 or copper_oz <= 0 or length_mm <= 0 or via_amp_a <= 0:
         raise ValueError("All trace parameters must be > 0")
 
@@ -62,7 +84,10 @@ def calc_trace(
     thickness_mil = copper_oz * 1.378  # 1 oz = 35 um = 1.378 mil
     width_mil = area_mils2 / thickness_mil
     width_mm = width_mil * 0.0254
-    ipc2152_plane_width_mm = width_mm * (0.65 if layer == "external" else 0.75)
+    # IPC-2152 plane-coupled reference: internal planes dissipate heat at least as well as external layers
+    area_ext_mils2 = (current_a / (0.048 * (temp_rise_c**0.44))) ** (1.0 / 0.725)
+    width_ext_mm = (area_ext_mils2 / thickness_mil) * 0.0254
+    ipc2152_plane_width_mm = width_ext_mm * (0.65 if layer == "external" else 0.55)
     min_stitching_vias = max(1, int(math.ceil(current_a / via_amp_a)))
 
     area_m2 = area_mils2 * (0.0254e-3) ** 2
@@ -96,6 +121,7 @@ def calc_trace(
         "warnings": warnings,
     }
     if v_max is not None:
+        v_max = _check_finite_num(v_max, "v_max")
         if v_max < 0:
             raise ValueError("v_max must be >= 0")
         out["v_max_v"] = v_max
@@ -117,13 +143,22 @@ def calc_i2c(
     vdd: float,
     bus_cap_pf: float,
     mode: str,
-    vol_max: float = 0.4,
+    vol_max: float | None = None,
     iol_ma: float | None = None,
     existing_pullups_ohm: str | None = None,
 ) -> dict[str, Any]:
-    if vol_max < 0.0:
+    if mode not in ("standard", "fast", "fast_plus"):
+        raise ValueError(f"mode must be one of ('standard', 'fast', 'fast_plus'), got {mode!r}")
+    vdd = _check_finite_num(vdd, "vdd")
+    bus_cap_pf = _check_finite_num(bus_cap_pf, "bus_cap_pf")
+    # NXP UM10204: for VDD <= 2.0 V, VOL_max = 0.2 * VDD and IOL = 2 mA (standard/fast)
+    if vol_max is None:
+        vol_max_eff = 0.2 * vdd if vdd <= 2.0 else 0.4
+    else:
+        vol_max_eff = _check_finite_num(vol_max, "vol_max")
+    if vol_max_eff < 0.0:
         raise ValueError("vol_max must be >= 0.")
-    if vdd <= vol_max or bus_cap_pf <= 0:
+    if vdd <= vol_max_eff or bus_cap_pf <= 0:
         raise ValueError("vdd must exceed vol_max and bus_cap_pf must be > 0")
 
     mode_specs = {
@@ -131,15 +166,17 @@ def calc_i2c(
         "fast": (300e-9, 3.0),
         "fast_plus": (120e-9, 20.0),
     }
-    tr_s, default_iol = mode_specs[mode]
-    iol_a = (iol_ma if iol_ma is not None else default_iol) / 1000.0
+    tr_s, base_iol = mode_specs[mode]
+    default_iol = 2.0 if (vdd <= 2.0 and mode in ("standard", "fast")) else base_iol
+    iol_ma_eff = _check_finite_num(iol_ma, "iol_ma") if iol_ma is not None else default_iol
+    iol_a = iol_ma_eff / 1000.0
     if iol_a <= 0.0:
         raise ValueError("iol_ma must be > 0.")
     c_bus_f = bus_cap_pf * 1e-12
     if not (math.isfinite(iol_a) and iol_a > 0.0 and math.isfinite(c_bus_f) and c_bus_f > 0.0):
         raise ValueError("I2C parameters underflowed denominator to zero.")
 
-    rp_min = (vdd - vol_max) / iol_a
+    rp_min = (vdd - vol_max_eff) / iol_a
     rp_max = tr_s / (0.8473 * c_bus_f)
 
     candidates = [r for r in E24_OHM if rp_min <= r <= rp_max]
@@ -185,6 +222,15 @@ def calc_divider(
     adc_max_v: float,
     adc_bits: int = 12,
 ) -> dict[str, Any]:
+    r_top_ohm = _check_finite_num(r_top_ohm, "r_top_ohm")
+    r_bot_ohm = _check_finite_num(r_bot_ohm, "r_bot_ohm")
+    adc_max_v = _check_finite_num(adc_max_v, "adc_max_v")
+    if isinstance(adc_bits, bool) or not isinstance(adc_bits, int):
+        raise ValueError(f"adc_bits must be an integer, got {adc_bits!r}")
+    if cells_s is not None and (isinstance(cells_s, bool) or not isinstance(cells_s, int)):
+        raise ValueError(f"cells_s must be an integer, got {cells_s!r}")
+    if v_max is not None:
+        v_max = _check_finite_num(v_max, "v_max")
     if r_top_ohm <= 0 or r_bot_ohm <= 0 or adc_max_v <= 0 or adc_bits <= 0:
         raise ValueError("Resistances, adc_max_v, and adc_bits must be > 0")
     if adc_bits > 32:
@@ -204,6 +250,7 @@ def calc_divider(
     i_div_a = v_max / (r_top_ohm + r_bot_ohm)
     i_div_ma = i_div_a * 1000.0
     r_top_power_mw = (i_div_a**2) * r_top_ohm * 1000.0
+    r_bot_power_mw = (i_div_a**2) * r_bot_ohm * 1000.0
     r_thev_ohm = (r_top_ohm * r_bot_ohm) / (r_top_ohm + r_bot_ohm)
     margin_v = adc_max_v - v_adc_max
     adc_res_mv_per_lsb = (adc_max_v / (2**adc_bits - 1)) * 1000.0
@@ -217,6 +264,8 @@ def calc_divider(
         warnings.append(f"Thevenin source impedance ({r_thev_ohm:.0f} ohm) > 10 kOhm; add >= 10 nF ADC shunt cap.")
     if r_top_power_mw > 62.5:
         warnings.append(f"R_top dissipation ({r_top_power_mw:.1f} mW) exceeds 50% derating for 1/8 W (0603/0805) resistor.")
+    if r_bot_power_mw > 62.5:
+        warnings.append(f"R_bot dissipation ({r_bot_power_mw:.1f} mW) exceeds 50% derating for 1/8 W (0603/0805) resistor.")
 
     return {
         "v_max_v": round(v_max, 2),
@@ -230,6 +279,7 @@ def calc_divider(
         "adc_resolution_mv_per_lsb": round(adc_res_mv_per_lsb, 3),
         "divider_current_ma": round(i_div_ma, 3),
         "r_top_power_mw": round(r_top_power_mw, 2),
+        "r_bot_power_mw": round(r_bot_power_mw, 2),
         "r_thevenin_ohm": round(r_thev_ohm, 1),
         "warnings": warnings,
     }
@@ -241,6 +291,10 @@ def calc_shunt(
     amp_gain: float = 20.0,
     adc_max_v: float = 3.3,
 ) -> dict[str, Any]:
+    current_max_a = _check_finite_num(current_max_a, "current_max_a")
+    shunt_mohm = _check_finite_num(shunt_mohm, "shunt_mohm")
+    amp_gain = _check_finite_num(amp_gain, "amp_gain")
+    adc_max_v = _check_finite_num(adc_max_v, "adc_max_v")
     if current_max_a <= 0 or shunt_mohm <= 0 or amp_gain <= 0 or adc_max_v <= 0:
         raise ValueError("All shunt parameters must be > 0")
     r_ohm = shunt_mohm / 1000.0
@@ -275,6 +329,7 @@ def calc_shunt(
         "recommended_shunt_rating_w": round(rec_rating_w, 2),
         "v_adc_max_v": round(v_adc_max_v, 3),
         "ardupilot_batt_amp_pervlt": round(amp_per_volt, 4),
+        "px4_bat1_a_per_v": round(amp_per_volt, 4),
         "warnings": warnings,
     }
 
@@ -314,13 +369,13 @@ def format_pcb_report(cmd: str, res: dict[str, Any]) -> str:
             f"=== Battery ADC Divider (V_max={res['v_max_v']} V) ===",
             f"Ratio / Scale    : {res['scale_v_per_v']} (BATT_VOLT_MULT / BAT1_V_DIV = {res['ardupilot_batt_volt_mult']})",
             f"ADC Max / Margin : {res['v_adc_max_v']} V (headroom {res['adc_headroom_v']} V, {res['adc_resolution_mv_per_lsb']} mV/LSB)",
-            f"Impedance/Power  : R_th={res['r_thevenin_ohm']} ohm | I_div={res['divider_current_ma']} mA | P_top={res['r_top_power_mw']} mW",
+            f"Impedance/Power  : R_th={res['r_thevenin_ohm']} ohm | I_div={res['divider_current_ma']} mA | P_top={res['r_top_power_mw']} mW | P_bot={res['r_bot_power_mw']} mW",
         ]
     else:
         lines = [
             f"=== Current Shunt ({res['current_max_a']} A max, {res['shunt_mohm']} mOhm, gain={res['amp_gain']}x) ===",
             f"Shunt Drop/Power : {res['v_shunt_max_mv']} mV | {res['p_loss_max_w']} W (rate >= {res['recommended_shunt_rating_w']} W)",
-            f"ADC Out / Scale  : {res['v_adc_max_v']} V max | BATT_AMP_PERVLT = {res['ardupilot_batt_amp_pervlt']}",
+            f"ADC Out / Scale  : {res['v_adc_max_v']} V max | BATT_AMP_PERVLT / BAT1_A_PER_V = {res['ardupilot_batt_amp_pervlt']}",
         ]
     warnings = res.get("warnings", [])
     if warnings:
@@ -374,7 +429,7 @@ def main() -> int:
     p_i2c.add_argument("--vdd", type=float, default=3.3)
     p_i2c.add_argument("--bus-cap-pf", type=float, default=100.0)
     p_i2c.add_argument("--mode", choices=["standard", "fast", "fast_plus"], default="fast")
-    p_i2c.add_argument("--vol-max", type=float, default=0.4)
+    p_i2c.add_argument("--vol-max", type=float, default=None, help="Max V_OL (default: 0.2*VDD for VDD<=2.0 V per UM10204, else 0.4 V).")
     p_i2c.add_argument("--iol-ma", type=float)
     p_i2c.add_argument("--existing-pullups-ohm", help="Comma-separated existing pull-up resistors (e.g. 4700,4700).")
     p_i2c.add_argument("--json", action="store_true")

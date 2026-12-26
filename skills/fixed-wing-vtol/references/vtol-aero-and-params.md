@@ -6,8 +6,11 @@
 
 ### 1.1 Atmosphere (ISA 1976) & Reynolds Number
 - Constants: $g = 9.80665\text{ m/s}^2$, $P_0 = 101325\text{ Pa}$, $T_0 = 288.15\text{ K}$, $L = 0.0065\text{ K/m}$, $R_{\text{air}} = 287.058\text{ J/(kg·K)}$, $\rho_0 = 1.225\text{ kg/m}^3$.
-- Local pressure and density ($h \in [-500, 11000]\text{ m}$, $T = T_{\text{amb,C}} + 273.15\text{ K}$):
-  $$P(h) = P_0 \left(1 - \frac{L h}{T_0}\right)^{\frac{g}{R_{\text{air}} L}}, \qquad \rho = \frac{P(h)}{R_{\text{air}} T}$$
+- Temperature convention:
+  - Default **`temp_c_mode = "local_oat_c"`**: `temp_c` is local outside air temperature (OAT, `deg C`) at altitude $h$. When `temp_c` is `null`/omitted (preset default), standard ISA applies: $T_{\text{local}}(h) = 15.0 - 0.0065\,h$.
+  - Legacy opt-in **`temp_c_mode = "sea_level_isa_ref"`**: `temp_c` is the sea-level reference temperature (`deg C`) and $T_{\text{local}}(h) = (273.15 + T_{\text{sl}}) - 0.0065\,h$.
+- Local pressure and density ($h \in [-500, 11000]\text{ m}$, $T = \max(180.0,\ T_{\text{local,K}})$):
+  $$P(h) = P_0 \left(1 - \frac{L h}{T_0}\right)^{5.25588}, \qquad \rho = \frac{P(h)}{R_{\text{air}} T}$$
 - Sutherland dynamic viscosity and mean-chord Reynolds number ($\bar{c} = S/b$ unless overridden):
   $$\mu(T) = 1.716\times 10^{-5}\left(\frac{T}{273.15}\right)^{3/2}\frac{383.55}{T + 110.4}\ [\text{Pa·s}], \qquad Re(V) = \frac{\rho V \bar{c}}{\mu(T)}$$
 - Flag `low_reynolds_warning` when $Re < 10^5$ (typical $C_{L,\max}$ and $C_{D0}$ estimates lose accuracy; Westcott et al. `arXiv:2609.07665` tested $Re \in [52\text{k}, 377\text{k}]$).
@@ -63,17 +66,19 @@ A clean parabolic polar with fixed $C_{D0}$ overpredicts QuadPlane cruise and tr
 
 ## 4. Autopilot Parameter Map & Units
 
+All autopilot airspeed parameters below are reported in **`EAS/CAS` (`m/s`)**: $V_{\text{EAS}} = V_{\text{TAS}}\sqrt{\rho / \rho_0}$.
+
 | Firmware | Parameter | Unit | Formula / Bound |
 | --- | --- | --- | --- |
-| PX4 | `FW_AIRSPD_STALL` | `m/s` | $V_{\text{stall}}$ |
-| PX4 | `FW_AIRSPD_MIN` | `m/s` | $1.15\,V_{\text{stall}}$ |
-| PX4 | `FW_AIRSPD_TRIM` | `m/s` | $V_{\text{cruise}}$ |
-| PX4 | `FW_AIRSPD_MAX` | `m/s` | $\max(1.35\,V_{\text{Carson}},\ 1.20\,V_{\text{cruise}})$ |
-| PX4 (QP) | `VT_ARSP_TRANS` | `m/s` | $V_{\text{trans}}$ (default $1.25\,V_{\text{stall}}$) |
-| PX4 (QP) | `VT_ARSP_BLEND` | `m/s` | $\min(V_{\text{trans}}, \max(1.05\,V_{\text{stall}}, 0.85\,V_{\text{trans}}))$ (`<= VT_ARSP_TRANS`) |
-| ArduPlane 4.x | `AIRSPEED_MIN` | `m/s` | $1.15\,V_{\text{stall}}$ |
-| ArduPlane 4.x | `AIRSPEED_CRUISE` | `m/s` | $V_{\text{cruise}}$ *(note: legacy ArduPlane used `TRIM_ARSPD_CM` in `cm/s`)* |
+| PX4 | `FW_AIRSPD_STALL` | `m/s` (EAS/CAS) | $V_{\text{stall,EAS}}$ |
+| PX4 | `FW_AIRSPD_MIN` | `m/s` (EAS/CAS) | $1.15\,V_{\text{stall,EAS}}$ |
+| PX4 | `FW_AIRSPD_TRIM` | `m/s` (EAS/CAS) | $V_{\text{cruise,EAS}}$ |
+| PX4 | `FW_AIRSPD_MAX` | `m/s` (EAS/CAS) | $\max(1.35\,V_{\text{Carson}},\ 1.20\,V_{\text{cruise}}) \cdot \sqrt{\rho/\rho_0}$ |
+| PX4 (QP) | `VT_ARSP_TRANS` | `m/s` (EAS/CAS) | $V_{\text{trans,EAS}}$ (default $1.25\,V_{\text{stall,EAS}}$) |
+| PX4 (QP) | `VT_ARSP_BLEND` | `m/s` (EAS/CAS) | $\min(V_{\text{trans}}, \max(1.15\,V_{\text{stall}}, 0.85\,V_{\text{trans}})) \cdot \sqrt{\rho/\rho_0}$ (`[FW_AIRSPD_MIN, VT_ARSP_TRANS]`) |
+| ArduPlane 4.x | `AIRSPEED_MIN` | `m/s` (EAS/CAS) | $1.15\,V_{\text{stall,EAS}}$ |
+| ArduPlane 4.x | `AIRSPEED_CRUISE` | `m/s` (EAS/CAS) | $V_{\text{cruise,EAS}}$ *(note: legacy ArduPlane used `TRIM_ARSPD_CM` in `cm/s`)* |
 | ArduPlane (QP) | `Q_ENABLE` | flag | `1` |
-| ArduPlane (QP) | `Q_ASSIST_SPEED` | `m/s` | $1.15\,V_{\text{stall}}$ |
-| ArduPlane (QP) | `Q_TRANSITION_MS` | `ms` | $\max(5000,\ 1000\,t_{\text{fwd,trans}})$ |
+| ArduPlane (QP) | `Q_ASSIST_SPEED` | `m/s` (EAS/CAS) | $1.15\,V_{\text{stall,EAS}}$ (must satisfy `Q_ASSIST_SPEED <= V_trans` and `< V_cruise`) |
+| ArduPlane (QP) | `Q_TRANSITION_MS` | `ms` | Post-`AIRSPEED_MIN` lift-motor ramp-down window (`3000–5000 ms`, default `5000 ms`) |
 | ArduPlane (QP) | `Q_TRANS_FAIL` | `s` | $\max(15,\ \lceil 1.5 \max(5, t_{\text{fwd,trans}})\rceil)$ |

@@ -86,11 +86,29 @@ def rot_to_rpy_deg(r: tuple[tuple[float, ...], ...]) -> tuple[float, float, floa
     return (math.degrees(roll), math.degrees(pitch), math.degrees(yaw))
 
 
+def _check_finite_num(val: Any, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{label} must be a finite number, got {val!r}.")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{label} must be finite, got {val!r}.")
+    return fval
+
+
+def _check_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{label} must be an integer, got {val!r}.")
+    return val
+
+
 def convert_vec(src: str, dst: str, x: float, y: float, z: float) -> dict[str, Any]:
     world = {"ned", "enu"}
     body = {"frd", "flu"}
     if not ((src in world and dst in world) or (src in body and dst in body)):
         raise ValueError(f"Cannot convert directly between {src} and {dst} (must both be world or both body).")
+    x = _check_finite_num(x, "x")
+    y = _check_finite_num(y, "y")
+    z = _check_finite_num(z, "z")
 
     if src == dst:
         ox, oy, oz = x, y, z
@@ -103,12 +121,16 @@ def convert_vec(src: str, dst: str, x: float, y: float, z: float) -> dict[str, A
 
 
 def convert_quat(src: str, dst: str, q_vals: list[float]) -> dict[str, Any]:
-    if len(q_vals) != 4:
+    valid_frames = ("ned_frd", "enu_flu")
+    if src not in valid_frames or dst not in valid_frames:
+        raise ValueError(f"src/dst must be one of {valid_frames}, got src={src!r}, dst={dst!r}.")
+    if not isinstance(q_vals, (list, tuple)) or len(q_vals) != 4:
         raise ValueError("Provide exactly 4 quaternion components.")
+    q_clean = [_check_finite_num(v, f"q[{i}]") for i, v in enumerate(q_vals)]
     if src == "ned_frd":
-        w, x, y, z = q_vals
+        w, x, y, z = q_clean
     else:
-        x, y, z, w = q_vals
+        x, y, z, w = q_clean
 
     r_src = quat_wxyz_to_rot(w, x, y, z)
     if src == dst:
@@ -172,16 +194,52 @@ BOARD_ROTATION_ALIASES: dict[str, int] = {
 }
 
 WGS84_A = 6378137.0
-WGS84_E2 = 6.69437999014e-3
+WGS84_F = 1.0 / 298.257223563
+WGS84_B = WGS84_A * (1.0 - WGS84_F)
+WGS84_E2 = WGS84_F * (2.0 - WGS84_F)
+WGS84_EP2 = (WGS84_A * WGS84_A - WGS84_B * WGS84_B) / (WGS84_B * WGS84_B)
 
 
-def _wgs84_radii(lat0_deg: float) -> tuple[float, float]:
-    lat_r = math.radians(lat0_deg)
-    s = math.sin(lat_r)
-    denom = math.sqrt(1.0 - WGS84_E2 * s * s)
-    rn = WGS84_A / denom  # prime vertical
-    rm = WGS84_A * (1.0 - WGS84_E2) / (denom**3)  # meridional
-    return rm, rn
+def _lla_to_ecef(lat_deg: float, lon_deg: float, alt_m: float) -> tuple[float, float, float]:
+    lat = math.radians(lat_deg)
+    lon = math.radians(lon_deg)
+    s_lat = math.sin(lat)
+    c_lat = math.cos(lat)
+    s_lon = math.sin(lon)
+    c_lon = math.cos(lon)
+    n = WGS84_A / math.sqrt(1.0 - WGS84_E2 * s_lat * s_lat)
+    x = (n + alt_m) * c_lat * c_lon
+    y = (n + alt_m) * c_lat * s_lon
+    z = (n * (1.0 - WGS84_E2) + alt_m) * s_lat
+    return (x, y, z)
+
+
+def _ecef_to_lla(x: float, y: float, z: float) -> tuple[float, float, float]:
+    """Convert ECEF (m) to WGS84 (lat_deg, lon_deg, alt_ellipsoidal_m) via Bowring refinement."""
+    lon = math.atan2(y, x)
+    p = math.hypot(x, y)
+    if p < 1e-12:
+        lat = math.copysign(math.pi / 2.0, z)
+        alt = abs(z) - WGS84_B
+        return (math.degrees(lat), math.degrees(lon), alt)
+    theta = math.atan2(z * WGS84_A, p * WGS84_B)
+    st, ct = math.sin(theta), math.cos(theta)
+    lat = math.atan2(
+        z + WGS84_EP2 * WGS84_B * (st**3),
+        p - WGS84_E2 * WGS84_A * (ct**3),
+    )
+    for _ in range(3):
+        s_lat = math.sin(lat)
+        c_lat = math.cos(lat)
+        n = WGS84_A / math.sqrt(1.0 - WGS84_E2 * s_lat * s_lat)
+        alt = (p / c_lat - n) if abs(c_lat) > 1e-6 else (z / s_lat - n * (1.0 - WGS84_E2))
+        lat = math.atan2(z + WGS84_E2 * n * s_lat, p)
+    s_lat = math.sin(lat)
+    c_lat = math.cos(lat)
+    n = WGS84_A / math.sqrt(1.0 - WGS84_E2 * s_lat * s_lat)
+    alt = (p / c_lat - n) if abs(c_lat) > 1e-6 else (z / s_lat - n * (1.0 - WGS84_E2))
+    lon_deg = ((math.degrees(lon) + 180.0) % 360.0) - 180.0
+    return (math.degrees(lat), lon_deg, alt)
 
 
 def convert_euler(
@@ -191,24 +249,30 @@ def convert_euler(
     yaw_deg: float | None,
     q_vals: list[float] | None,
 ) -> dict[str, Any]:
+    if frame not in ("ned_frd", "enu_flu"):
+        raise ValueError(f"frame must be 'ned_frd' or 'enu_flu', got {frame!r}.")
     order = "w,x,y,z" if frame == "ned_frd" else "x,y,z,w"
     has_rpy = any(v is not None for v in (roll_deg, pitch_deg, yaw_deg))
     if q_vals is not None and has_rpy:
         raise ValueError("Provide either --q or (--roll-deg, --pitch-deg, --yaw-deg), not both.")
     if q_vals is not None:
-        if len(q_vals) != 4:
+        if not isinstance(q_vals, (list, tuple)) or len(q_vals) != 4:
             raise ValueError("Provide exactly 4 quaternion components.")
-        w, x, y, z = q_vals if frame == "ned_frd" else (q_vals[3], q_vals[0], q_vals[1], q_vals[2])
+        q_clean = [_check_finite_num(v, f"q[{i}]") for i, v in enumerate(q_vals)]
+        w, x, y, z = q_clean if frame == "ned_frd" else (q_clean[3], q_clean[0], q_clean[1], q_clean[2])
         r_mat = quat_wxyz_to_rot(w, x, y, z)
         r_deg, p_deg, y_deg = rot_to_rpy_deg(r_mat)
         return {
             "frame": frame,
             "input_order": order,
-            "quaternion": [round(v, 6) for v in q_vals],
+            "quaternion": [round(v, 6) for v in q_clean],
             "euler_deg_zyx": {"roll": round(r_deg, 3), "pitch": round(p_deg, 3), "yaw": round(y_deg, 3)},
         }
     if roll_deg is None or pitch_deg is None or yaw_deg is None:
         raise ValueError("Provide --roll-deg, --pitch-deg, and --yaw-deg, or --q.")
+    roll_deg = _check_finite_num(roll_deg, "roll_deg")
+    pitch_deg = _check_finite_num(pitch_deg, "pitch_deg")
+    yaw_deg = _check_finite_num(yaw_deg, "yaw_deg")
     r_mat = rpy_deg_to_rot(roll_deg, pitch_deg, yaw_deg)
     qw, qx, qy, qz = rot_to_quat_wxyz(r_mat)
     q_out = [qw, qx, qy, qz] if frame == "ned_frd" else [qx, qy, qz, qw]
@@ -225,6 +289,7 @@ def lookup_board_rot(enum_id: int | None, name: str | None) -> dict[str, Any]:
     if enum_id is not None and name is not None:
         raise ValueError("Provide either --id or --name, not both.")
     if enum_id is not None:
+        enum_id = _check_int(enum_id, "enum_id")
         if enum_id not in BOARD_ROTATIONS:
             raise ValueError(f"Unsupported board rotation ID {enum_id}. Known IDs: {sorted(BOARD_ROTATIONS)}")
         found_id = enum_id
@@ -269,44 +334,62 @@ def convert_lla(
     z: float | None,
     mode: str,
 ) -> dict[str, Any]:
+    lat0 = _check_finite_num(lat0, "lat0")
+    lon0 = _check_finite_num(lon0, "lon0")
+    alt0 = _check_finite_num(alt0, "alt0")
+    if mode not in ("to_local", "to_lla"):
+        raise ValueError(f"Unsupported mode '{mode}'. Use 'to_local' or 'to_lla'.")
     if not (-90.0 <= lat0 <= 90.0) or not (-180.0 <= lon0 <= 180.0):
         raise ValueError("Origin lat0 must be in [-90, 90] and lon0 in [-180, 180].")
-    rm, rn = _wgs84_radii(lat0)
-    cos_lat0 = math.cos(math.radians(lat0))
-    if abs(cos_lat0) < 1e-6:
-        raise ValueError("lat0 too close to poles for local tangent plane conversion.")
+    if frame not in ("ned", "enu"):
+        raise ValueError(f"Unsupported local frame '{frame}'. Use 'ned' or 'enu'.")
+    lat0_r = math.radians(lat0)
+    lon0_r = math.radians(lon0)
+    sl, cl = math.sin(lat0_r), math.cos(lat0_r)
+    so, co = math.sin(lon0_r), math.cos(lon0_r)
+    x0, y0, z0 = _lla_to_ecef(lat0, lon0, alt0)
 
     if mode == "to_local":
         if lat is None or lon is None or alt is None:
             raise ValueError("Provide --lat, --lon, --alt for --to-local.")
+        lat = _check_finite_num(lat, "lat")
+        lon = _check_finite_num(lon, "lon")
+        alt = _check_finite_num(alt, "alt")
         if not (-90.0 <= lat <= 90.0) or not (-180.0 <= lon <= 180.0):
             raise ValueError("Target lat must be in [-90, 90] and lon in [-180, 180].")
-        dlon = ((lon - lon0 + 180.0) % 360.0) - 180.0
-        north = math.radians(lat - lat0) * rm
-        east = math.radians(dlon) * rn * cos_lat0
-        up = alt - alt0
+        xt, yt, zt = _lla_to_ecef(lat, lon, alt)
+        dx, dy, dz = xt - x0, yt - y0, zt - z0
+        east = -so * dx + co * dy
+        north = -sl * co * dx - sl * so * dy + cl * dz
+        up = cl * co * dx + cl * so * dy + sl * dz
         out = [north, east, -up] if frame == "ned" else [east, north, up]
         return {
             "mode": "lla_to_local",
             "frame": frame,
+            "method": "wgs84_ecef_bowring",
+            "altitude_datum": "alt_ellipsoidal_m",
             "origin_lla": [lat0, lon0, alt0],
             "input_lla": [lat, lon, alt],
             "local_m": [round(v, 4) for v in out],
         }
     if x is None or y is None or z is None:
         raise ValueError("Provide --x, --y, --z for --to-lla.")
+    x = _check_finite_num(x, "x")
+    y = _check_finite_num(y, "y")
+    z = _check_finite_num(z, "z")
     north, east, up = (x, y, -z) if frame == "ned" else (y, x, z)
-    out_lat = lat0 + math.degrees(north / rm)
-    if not (-90.0 <= out_lat <= 90.0):
-        raise ValueError("Converted latitude exceeds valid range [-90, 90].")
-    out_lon = ((lon0 + math.degrees(east / (rn * cos_lat0)) + 180.0) % 360.0) - 180.0
-    out_alt = alt0 + up
+    dx = -so * east - sl * co * north + cl * co * up
+    dy = co * east - sl * so * north + cl * so * up
+    dz = cl * north + sl * up
+    out_lat, out_lon, out_alt = _ecef_to_lla(x0 + dx, y0 + dy, z0 + dz)
     return {
         "mode": "local_to_lla",
         "frame": frame,
+        "method": "wgs84_ecef_bowring",
+        "altitude_datum": "alt_ellipsoidal_m",
         "origin_lla": [lat0, lon0, alt0],
         "input_local_m": [x, y, z],
-        "lla": [round(out_lat, 8), round(out_lon, 8), round(out_alt, 4)],
+        "lla": [round(out_lat, 9), round(out_lon, 9), round(out_alt, 4)],
     }
 
 
@@ -317,6 +400,12 @@ def calc_notch(
     hover_rpm: float | None = None,
     hover_throttle: float = 0.40,
 ) -> dict[str, Any]:
+    rpm = _check_finite_num(rpm, "rpm")
+    blades = _check_int(blades, "blades")
+    poles = _check_int(poles, "poles")
+    if hover_rpm is not None:
+        hover_rpm = _check_finite_num(hover_rpm, "hover_rpm")
+    hover_throttle = _check_finite_num(hover_throttle, "hover_throttle")
     if rpm <= 0 or blades <= 0 or poles <= 0 or poles % 2 != 0:
         raise ValueError("rpm > 0, blades > 0, and poles must be a positive even integer.")
     if hover_rpm is not None and hover_rpm <= 0:
@@ -330,7 +419,14 @@ def calc_notch(
     f_elec = f_1x * (poles / 2.0)
     ref_rpm = hover_rpm if hover_rpm is not None else rpm
     ref_1x = ref_rpm / 60.0
-    bw_hz = round(max(10.0, ref_1x * 0.25), 1)
+    ap_freq_hz = round(ref_1x, 1)
+    raw_ap_bw = min(0.5 * ref_1x, max(10.0, ref_1x * 0.25))
+    ap_bw_hz = math.floor(min(raw_ap_bw, 0.5 * ap_freq_hz) * 10.0 + 1e-9) / 10.0
+    px_bw_hz = round(min(100.0, ap_bw_hz), 1)
+    hmncs_set = {1, 2}
+    if 1 <= blades <= 8:
+        hmncs_set.add(blades)
+    hmncs_mask = sum(1 << (h - 1) for h in hmncs_set)
     return {
         "rpm": rpm,
         "hover_rpm": round(ref_rpm, 1),
@@ -344,14 +440,15 @@ def calc_notch(
         "electrical_freq_hz": round(f_elec, 2),
         "ardupilot_params": {
             "INS_HNTCH_ENABLE": 1,
-            "INS_HNTCH_FREQ": round(ref_1x, 1),
-            "INS_HNTCH_BW": bw_hz,
+            "INS_HNTCH_MODE": 1,
+            "INS_HNTCH_FREQ": ap_freq_hz,
+            "INS_HNTCH_BW": ap_bw_hz,
             "INS_HNTCH_REF": round(hover_throttle, 2),
-            "INS_HNTCH_HMNCS": 3,
+            "INS_HNTCH_HMNCS": hmncs_mask,
         },
         "px4_params": {
-            "IMU_GYRO_NF0_FRQ": round(ref_1x, 1),
-            "IMU_GYRO_NF0_BW": bw_hz,
+            "IMU_GYRO_NF0_FRQ": ap_freq_hz,
+            "IMU_GYRO_NF0_BW": px_bw_hz,
             "IMU_GYRO_DNF_EN": 1,
         },
     }
@@ -406,7 +503,7 @@ def format_transform_report(cmd: str, res: dict[str, Any]) -> str:
         f"=== Harmonic Notch ({res['rpm']} RPM, {res['blades']} blades, {res['motor_poles']} poles) ===",
         f"Motor Harmonics  : 1x={res['motor_1x_hz']} Hz | 2x={res['motor_2x_hz']} Hz | 3x={res['motor_3x_hz']} Hz",
         f"BPF / Electrical : BPF1={res['blade_pass_1x_hz']} Hz | BPF2={res['blade_pass_2x_hz']} Hz | Elec={res['electrical_freq_hz']} Hz",
-        f"ArduPilot Params : INS_HNTCH_ENABLE={ap['INS_HNTCH_ENABLE']} INS_HNTCH_FREQ={ap['INS_HNTCH_FREQ']} INS_HNTCH_BW={ap['INS_HNTCH_BW']} INS_HNTCH_REF={ap['INS_HNTCH_REF']} INS_HNTCH_HMNCS={ap['INS_HNTCH_HMNCS']}",
+        f"ArduPilot Params : INS_HNTCH_ENABLE={ap['INS_HNTCH_ENABLE']} INS_HNTCH_MODE={ap['INS_HNTCH_MODE']} INS_HNTCH_FREQ={ap['INS_HNTCH_FREQ']} INS_HNTCH_BW={ap['INS_HNTCH_BW']} INS_HNTCH_REF={ap['INS_HNTCH_REF']} INS_HNTCH_HMNCS={ap['INS_HNTCH_HMNCS']}",
         f"PX4 Params       : IMU_GYRO_NF0_FRQ={px['IMU_GYRO_NF0_FRQ']} IMU_GYRO_NF0_BW={px['IMU_GYRO_NF0_BW']} IMU_GYRO_DNF_EN={px['IMU_GYRO_DNF_EN']}",
     ])
 
@@ -466,17 +563,17 @@ def main() -> int:
     p_br.add_argument("--name")
     p_br.add_argument("--json", action="store_true")
 
-    p_lla = sub.add_parser("lla", help="Convert GPS WGS84 (lat, lon, alt) <-> local NED/ENU (m).")
+    p_lla = sub.add_parser("lla", help="Convert GPS WGS84 (lat, lon, alt_ellipsoidal_m) <-> local NED/ENU (m).")
     p_lla.add_argument("--lat0", type=float, required=True)
     p_lla.add_argument("--lon0", type=float, required=True)
-    p_lla.add_argument("--alt0", type=float, default=0.0)
+    p_lla.add_argument("--alt0", type=float, default=0.0, help="Origin WGS84 ellipsoidal altitude (alt_ellipsoidal_m).")
     p_lla.add_argument("--frame", choices=["ned", "enu"], default="ned")
     dir_grp = p_lla.add_mutually_exclusive_group(required=True)
     dir_grp.add_argument("--to-local", action="store_true")
     dir_grp.add_argument("--to-lla", action="store_true")
     p_lla.add_argument("--lat", type=float)
     p_lla.add_argument("--lon", type=float)
-    p_lla.add_argument("--alt", type=float)
+    p_lla.add_argument("--alt", type=float, help="Target WGS84 ellipsoidal altitude (alt_ellipsoidal_m).")
     p_lla.add_argument("--x", type=float)
     p_lla.add_argument("--y", type=float)
     p_lla.add_argument("--z", type=float)

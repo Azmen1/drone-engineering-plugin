@@ -25,7 +25,7 @@ python3 -B scripts/uav_physics_sim.py example --preset quad > my_uav.json
 Verify key geometry and propulsion inputs:
 - **Components (`components`)**: Each item has `name`, `mass_g`, and FRD coordinates `(x_mm, y_mm, z_mm)` (`+X` forward, `+Y` right, `+Z` down).
 - **Rotors (`rotors`)**: Each rotor has `id`, position `(x_mm, y_mm, z_mm)`, `spin` (`1` = CCW viewed from above producing `+Mz` yaw reaction, `-1` = CW producing `-Mz`), and `enabled` (`true`/`false`).
-- **Propeller & Motor**: Diameter, pitch, blade count, `k_T`/`k_Q` or `max_thrust_g` + `max_rpm`, `kv`, winding resistance `r_ohm`, no-load current `i0_a`, and ESC/battery specs (`cells_s`, `pack_ir_ohm`).
+- **Propeller & Motor**: `diameter_in`, `pitch_in`, `blades`, `solidity`, `cd0`, `kappa_ind`, `max_thrust_g`, `max_rpm`, motor `kv`, winding resistance `r_ohm`, no-load current `i0_a`, and ESC/battery specs (`cells_s`, `pack_ir_ohm`).
 - **Airframe Drag**: Parasitic `cd_area_top_m2`, `cd_area_side_m2`, `cd_area_front_m2`, plus payload frontal/top area and arm blockage factor.
 
 ## 2. Run the 4 Simulation Modes
@@ -58,5 +58,5 @@ Verify key geometry and propulsion inputs:
 
 - **Tight tip clearance (`s/D < 0.15`) or coaxial overlap**: Expect measurable induced power loss (`kappa_wake > 1.05`) and acoustic/structural vibration—increase arm wheelbase or validate on a thrust stand.
 - **Asymmetric CG (`xy_offset > 3%` wheelbase)**: Front/rear or left/right motors saturate early in wind gusts and lose yaw authority; shift battery/payload or verify via `sim --gust-ms`.
-- **Voltage saturation at low SoC**: Even if static TWR > 2.0 at nominal voltage, check `voltage_margin_low_soc_v > 0` before clearing high-speed or high-altitude flights.
+- **Voltage saturation at low SoC**: Even if static TWR > 2.0 at nominal voltage, check `min_voltage_margin_low_v > 0` before clearing high-speed or high-altitude flights.
 - **Next fidelity step**: Once `uav_physics_sim.py` reports `PASS`, verify closed-loop EKF/autopilot behavior in Gazebo SITL (`flight-software-sitl`) and bench thrust-stand testing.

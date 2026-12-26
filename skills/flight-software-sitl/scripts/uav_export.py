@@ -7,6 +7,7 @@ import argparse
 import importlib.util
 import json
 import math
+import os
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -22,6 +23,7 @@ MAX_ROTOR_MASS_FRACTION = 0.01
 MIN_ROTOR_LINK_MASS_KG = 1e-6
 ALTITUDE_MIN_M = -500.0
 ALTITUDE_MAX_M = 50000.0
+MAX_JSON_BYTES = 10 * 1024 * 1024
 
 _SIM_MODULE: Any = None
 
@@ -104,8 +106,11 @@ def _validate_cfg_strict(cfg: dict[str, Any], altitude_m: float | None) -> None:
     for i, rot in enumerate(cfg.get("rotors") or []):
         _check_mapping_nums(rot, f"rotors[{i}]", frozenset({"id", "name", "enabled", "turning_direction"}))
 
-    env = cfg.get("environment", {})
-    raw_alt = altitude_m if altitude_m is not None else (env.get("altitude_m", 0.0) if isinstance(env, dict) else 0.0)
+    env_raw = cfg.get("environment")
+    if env_raw is not None and not isinstance(env_raw, dict):
+        raise ValueError("environment must be a JSON object.")
+    env = env_raw or {}
+    raw_alt = altitude_m if altitude_m is not None else env.get("altitude_m", 0.0)
     alt = _reject_bool_num(raw_alt, "environment.altitude_m" if altitude_m is None else "--altitude-m")
     if not (ALTITUDE_MIN_M <= alt <= ALTITUDE_MAX_M):
         raise ValueError(f"altitude_m must be in [{ALTITUDE_MIN_M:g}, {ALTITUDE_MAX_M:g}] m, got {alt!r}.")
@@ -149,13 +154,36 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant rejected: {token}")
 
 
+def _fmt_mass(val: float, digits: int = 6) -> str:
+    return _fmt_e(val, digits) if (val != 0.0 and abs(val) < 1e-3) else _fmt_f(val, digits)
+
+
+def _read_bounded_json_text(config_arg: str) -> str:
+    if config_arg == "-":
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            raw_bytes = buf.read(MAX_JSON_BYTES + 1)
+            if len(raw_bytes) > MAX_JSON_BYTES:
+                raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+            return raw_bytes.decode("utf-8")
+        raw = sys.stdin.read(MAX_JSON_BYTES + 1)
+        if len(raw.encode("utf-8")) > MAX_JSON_BYTES:
+            raise ValueError(f"JSON input exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+        return raw
+    p = Path(config_arg)
+    if p.stat().st_size > MAX_JSON_BYTES:
+        raise ValueError(f"JSON file '{config_arg}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+    with p.open("rb") as f:
+        raw_bytes = f.read(MAX_JSON_BYTES + 1)
+    if len(raw_bytes) > MAX_JSON_BYTES:
+        raise ValueError(f"JSON file '{config_arg}' exceeds maximum allowed size ({MAX_JSON_BYTES} bytes).")
+    return raw_bytes.decode("utf-8")
+
+
 def _load_cfg(config_arg: str | None, preset: str, sim: Any) -> dict[str, Any]:
     if config_arg is None:
         return sim.get_preset(preset)
-    if config_arg == "-":
-        raw = sys.stdin.read()
-    else:
-        raw = Path(config_arg).read_text(encoding="utf-8")
+    raw = _read_bounded_json_text(config_arg)
     data = json.loads(raw, parse_constant=_reject_json_constant)
     if not isinstance(data, dict):
         raise ValueError("Config JSON root must be an object.")
@@ -294,74 +322,135 @@ def _subtract_steiner(
     return m_base, r_base, (ixx, iyy, izz, ixy, ixz, iyz)
 
 
-def detect_ardupilot_frame(active_rotors: list[dict[str, Any]]) -> tuple[int, int, str] | None:
-    """Detect exact standard ArduCopter FRAME_CLASS/FRAME_TYPE or return None for custom layouts."""
+# Canonical ArduCopter AP_MotorsMatrix.cpp tables in SERVO1..SERVOn order.
+# Each spec tuple: (angle_deg_frd_cw_from_plus_x, spin [+1 CCW / -1 CW], layer ["single"|"top"|"bottom"]).
+ARDUPILOT_FRAME_SPECS: list[tuple[int, int, str, bool, list[tuple[float, int, str]]]] = [
+    (1, 0, "Quad Plus", False, [(90.0, -1, "single"), (270.0, -1, "single"), (0.0, 1, "single"), (180.0, 1, "single")]),
+    (1, 1, "Quad X", False, [(45.0, 1, "single"), (225.0, 1, "single"), (315.0, -1, "single"), (135.0, -1, "single")]),
+    (2, 0, "Hexa Plus", False, [(0.0, -1, "single"), (180.0, 1, "single"), (240.0, -1, "single"), (60.0, 1, "single"), (300.0, 1, "single"), (120.0, -1, "single")]),
+    (2, 1, "Hexa X", False, [(90.0, -1, "single"), (270.0, 1, "single"), (330.0, -1, "single"), (150.0, 1, "single"), (30.0, 1, "single"), (210.0, -1, "single")]),
+    (3, 0, "Octa Plus", False, [(0.0, -1, "single"), (180.0, -1, "single"), (45.0, 1, "single"), (135.0, 1, "single"), (315.0, 1, "single"), (225.0, 1, "single"), (90.0, -1, "single"), (270.0, -1, "single")]),
+    (3, 1, "Octa X", False, [(22.5, -1, "single"), (202.5, -1, "single"), (67.5, 1, "single"), (157.5, 1, "single"), (337.5, 1, "single"), (247.5, 1, "single"), (112.5, -1, "single"), (292.5, -1, "single")]),
+    (4, 0, "OctaQuad Plus", True, [
+        (0.0, 1, "top"), (270.0, -1, "top"), (180.0, 1, "top"), (90.0, -1, "top"),
+        (270.0, 1, "bottom"), (0.0, -1, "bottom"), (90.0, 1, "bottom"), (180.0, -1, "bottom"),
+    ]),
+    (4, 1, "OctaQuad X", True, [
+        (45.0, 1, "top"), (315.0, -1, "top"), (225.0, 1, "top"), (135.0, -1, "top"),
+        (315.0, 1, "bottom"), (45.0, -1, "bottom"), (135.0, 1, "bottom"), (225.0, -1, "bottom"),
+    ]),
+    (5, 0, "Y6A", True, [
+        (300.0, -1, "top"), (60.0, 1, "top"), (180.0, 1, "top"),
+        (300.0, 1, "bottom"), (60.0, -1, "bottom"), (180.0, -1, "bottom"),
+    ]),
+    (5, 10, "Y6B", True, [
+        (60.0, -1, "top"), (300.0, 1, "top"), (180.0, 1, "top"),
+        (180.0, -1, "bottom"), (60.0, 1, "bottom"), (300.0, -1, "bottom"),
+    ]),
+]
+
+
+def _circ_angle_err_deg(a_deg: float, b_deg: float) -> float:
+    diff = (a_deg - b_deg) % 360.0
+    return min(diff, 360.0 - diff)
+
+
+def _match_ardupilot_spec(
+    active_rotors: list[dict[str, Any]],
+    spec: tuple[int, int, str, bool, list[tuple[float, int, str]]],
+) -> list[dict[str, Any]] | None:
+    _fc, _ft, _label, is_coax, servo_specs = spec
     n = len(active_rotors)
-    if n < 4:
+    if n != len(servo_specs):
         return None
     radii = [math.hypot(float(r["x_mm"]), float(r["y_mm"])) for r in active_rotors]
     mean_r = sum(radii) / n
     if mean_r <= 1.0:
         return None
+    if any(abs(rad - mean_r) > max(15.0, 0.15 * mean_r) for rad in radii):
+        return None
+
     tol_mm = max(15.0, 0.05 * mean_r)
-
-    # Cluster rotors by XY position
-    clusters: list[list[dict[str, Any]]] = []
-    for r in active_rotors:
-        rx, ry = float(r["x_mm"]), float(r["y_mm"])
-        placed = False
-        for cl in clusters:
-            cx = sum(float(item["x_mm"]) for item in cl) / len(cl)
-            cy = sum(float(item["y_mm"]) for item in cl) / len(cl)
-            if math.hypot(rx - cx, ry - cy) <= tol_mm:
-                cl.append(r)
-                placed = True
-                break
-        if not placed:
-            clusters.append([r])
-
-    sizes = sorted(len(cl) for cl in clusters)
-    num_arms = len(clusters)
-
-    if num_arms == 4 and sizes == [1, 1, 1, 1]:
-        frame_class, class_name = 1, "Quad"
-    elif num_arms == 6 and sizes == [1, 1, 1, 1, 1, 1]:
-        frame_class, class_name = 2, "Hexa"
-    elif num_arms == 8 and sizes == [1, 1, 1, 1, 1, 1, 1, 1]:
-        frame_class, class_name = 3, "Octa"
-    elif num_arms == 4 and sizes == [2, 2, 2, 2]:
-        frame_class, class_name = 4, "OctaQuad"
-    elif num_arms == 3 and sizes == [2, 2, 2]:
-        frame_class, class_name = 5, "Y6"
-    else:
-        return None
-
-    # Verify radial and angular regularity of arm clusters
-    arm_angles: list[float] = []
-    arm_radii: list[float] = []
-    for cl in clusters:
-        cx = sum(float(item["x_mm"]) for item in cl) / len(cl)
-        cy = sum(float(item["y_mm"]) for item in cl) / len(cl)
-        arm_radii.append(math.hypot(cx, cy))
-        arm_angles.append(math.degrees(math.atan2(cy, cx)) % 360.0)
-
-    avg_arm_r = sum(arm_radii) / num_arms
-    if any(abs(ar - avg_arm_r) > max(15.0, 0.15 * avg_arm_r) for ar in arm_radii):
-        return None
-
-    arm_angles.sort()
-    expected_step = 360.0 / num_arms
-    for i in range(num_arms):
-        nxt = arm_angles[(i + 1) % num_arms]
-        diff = (nxt - arm_angles[i]) % 360.0
-        if abs(diff - expected_step) > 10.0:
+    rotor_meta: list[dict[str, Any]] = []
+    if is_coax:
+        # Cluster into XY coaxial pairs and verify strict vertical separation (FRD: z_top < z_bottom)
+        clusters: list[list[dict[str, Any]]] = []
+        for r in active_rotors:
+            rx, ry = float(r["x_mm"]), float(r["y_mm"])
+            placed = False
+            for cl in clusters:
+                cx = sum(float(item["x_mm"]) for item in cl) / len(cl)
+                cy = sum(float(item["y_mm"]) for item in cl) / len(cl)
+                if math.hypot(rx - cx, ry - cy) <= tol_mm:
+                    cl.append(r)
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([r])
+        if any(len(cl) != 2 for cl in clusters) or len(clusters) * 2 != n:
             return None
+        for cl in clusters:
+            r0, r1 = sorted(cl, key=lambda item: float(item["z_mm"]))
+            if float(r1["z_mm"]) - float(r0["z_mm"]) <= 1e-6:
+                return None
+            cx = 0.5 * (float(r0["x_mm"]) + float(r1["x_mm"]))
+            cy = 0.5 * (float(r0["y_mm"]) + float(r1["y_mm"]))
+            ang = math.degrees(math.atan2(cy, cx)) % 360.0
+            rotor_meta.append({"rotor": r0, "angle_deg": ang, "spin": int(r0["spin"]), "layer": "top"})
+            rotor_meta.append({"rotor": r1, "angle_deg": ang, "spin": int(r1["spin"]), "layer": "bottom"})
+    else:
+        for r in active_rotors:
+            ang = math.degrees(math.atan2(float(r["y_mm"]), float(r["x_mm"]))) % 360.0
+            rotor_meta.append({"rotor": r, "angle_deg": ang, "spin": int(r["spin"]), "layer": "single"})
 
-    # Frame type: 0 = Plus if any arm sits within +-5 deg of +X axis, else 1 = X
-    is_plus = any(min(ang, 360.0 - ang) <= 5.0 for ang in arm_angles)
-    frame_type = 0 if is_plus else 1
-    type_name = "Plus" if is_plus else "X"
-    return (frame_class, frame_type, f"{class_name} {type_name}")
+    used: set[int] = set()
+    servo_map: list[dict[str, Any]] = []
+    for servo_idx, (exp_ang, exp_spin, exp_layer) in enumerate(servo_specs, start=1):
+        match_i: int | None = None
+        best_err = 999.0
+        for i, rm in enumerate(rotor_meta):
+            if i in used:
+                continue
+            if rm["layer"] != exp_layer or rm["spin"] != exp_spin:
+                continue
+            err = _circ_angle_err_deg(rm["angle_deg"], exp_ang)
+            if err <= 5.0 and err < best_err:
+                best_err = err
+                match_i = i
+        if match_i is None:
+            return None
+        used.add(match_i)
+        matched = rotor_meta[match_i]
+        servo_map.append(
+            {
+                "servo": servo_idx,
+                "rotor_id": str(matched["rotor"]["id"]),
+                "angle_deg": round(float(exp_ang), 1),
+                "spin": int(exp_spin),
+                "layer": exp_layer,
+            }
+        )
+    return servo_map
+
+
+def map_ardupilot_servo_order(
+    active_rotors: list[dict[str, Any]],
+    frame_class: int,
+    frame_type: int,
+) -> list[dict[str, Any]] | None:
+    """Return SERVO1..SERVOn mapping when active_rotors exactly match AP_MotorsMatrix.cpp."""
+    for spec in ARDUPILOT_FRAME_SPECS:
+        if spec[0] == frame_class and spec[1] == frame_type:
+            return _match_ardupilot_spec(active_rotors, spec)
+    return None
+
+
+def detect_ardupilot_frame(active_rotors: list[dict[str, Any]]) -> tuple[int, int, str] | None:
+    """Detect exact standard ArduCopter FRAME_CLASS/FRAME_TYPE (angles, spin, layer) or None."""
+    for spec in ARDUPILOT_FRAME_SPECS:
+        if _match_ardupilot_spec(active_rotors, spec) is not None:
+            return (spec[0], spec[1], spec[2])
+    return None
 
 
 def _pwm_from_thrust_expo(u_thrust: float, expo: float) -> float:
@@ -444,10 +533,14 @@ def derive_export_model(
     if not trim.get("feasible", False):
         raise ValueError(f"Trim infeasible: {trim.get('reason', 'unknown error')}")
 
-    env = cfg.get("environment", {})
+    env_raw = cfg.get("environment")
+    if env_raw is not None and not isinstance(env_raw, dict):
+        raise ValueError("environment must be a JSON object.")
+    env = env_raw or {}
     alt = float(altitude_m if altitude_m is not None else env.get("altitude_m", 0.0))
-    temp_c = float(env.get("temp_c", 20.0))
-    rho = float(sim.isa_air_density(alt, temp_c))
+    temp_c_raw = env.get("temp_c")
+    temp_c_mode = str(env.get("temp_c_mode") or "local_oat_c")
+    rho = float(sim.isa_air_density(alt, temp_c_raw, temp_c_mode=temp_c_mode))
 
     active_cfg_rotors = [dict(r) for r in cfg["rotors"] if r.get("enabled", True)]
     trim_by_id = {r["id"]: r for r in trim["rotors"]}
@@ -455,10 +548,19 @@ def derive_export_model(
     if n_rotors == 0:
         raise ValueError("No active rotors available to export.")
 
-    prop = cfg["propeller"]
-    mot = cfg["motor"]
-    bat = cfg["battery"]
-    af = cfg.get("airframe", {})
+    prop = cfg.get("propeller")
+    mot = cfg.get("motor")
+    bat = cfg.get("battery")
+    if not isinstance(prop, dict):
+        raise ValueError("propeller must be a JSON object.")
+    if not isinstance(mot, dict):
+        raise ValueError("motor must be a JSON object.")
+    if not isinstance(bat, dict):
+        raise ValueError("battery must be a JSON object.")
+    af_raw = cfg.get("airframe")
+    if af_raw is not None and not isinstance(af_raw, dict):
+        raise ValueError("airframe must be a JSON object.")
+    af = af_raw or {}
 
     diam_m = float(prop["diameter_in"]) * 0.0254
     radius_m = diam_m / 2.0
@@ -545,18 +647,27 @@ def derive_export_model(
     m_r, m_base, r_base_flu, i_base_flu, ixy_r, iz_r = chosen
     i_rotor_flu = (ixy_r, ixy_r, iz_r, 0.0, 0.0, 0.0)
 
-    # Per-rotor export descriptors
-    nom_hover_t = (m_tot * float(sim.G_ACCEL)) / n_rotors
+    # Per-rotor export descriptors (fleet mean fallback avoids k_m_est == 0 when a rotor has zero hover thrust)
+    pos_km_samples = [
+        float(trim_by_id[r["id"]]["torque_nm"]) / float(trim_by_id[r["id"]]["thrust_n"])
+        for r in active_cfg_rotors
+        if float(trim_by_id[r["id"]]["thrust_n"]) > 1e-6 and float(trim_by_id[r["id"]]["torque_nm"]) > 1e-9
+    ]
+    km_fleet_fallback = (
+        sum(pos_km_samples) / len(pos_km_samples)
+        if pos_km_samples
+        else max(1e-4, 0.05 * radius_m)
+    )
     rotors_out: list[dict[str, Any]] = []
     for idx, r in enumerate(active_cfg_rotors):
         rr = trim_by_id[r["id"]]
         spin = int(r["spin"])
         t_hover = float(rr["thrust_n"])
         q_hover = float(rr["torque_nm"])
-        if t_hover > 1e-6:
+        if t_hover > 1e-6 and q_hover > 1e-9:
             k_m_est = q_hover / t_hover
         else:
-            k_m_est = q_hover / max(nom_hover_t, 1e-6)
+            k_m_est = km_fleet_fallback
         k_m = float(moment_constant) if moment_constant is not None else k_m_est
         k_m_source = "cli_override" if moment_constant is not None else "estimate"
         x_mm, y_mm, z_mm = float(r["x_mm"]), float(r["y_mm"]), float(r["z_mm"])
@@ -603,18 +714,22 @@ def derive_export_model(
             ft = frame_type if frame_type is not None else detected[1]
         else:
             fc, ft = frame_class, frame_type
+        servo_map = map_ardupilot_servo_order(active_cfg_rotors, fc, ft)
         ardupilot_frame = {
             "frame_class": fc,
             "frame_type": ft,
             "label": f"CLI override ({fc}/{ft})",
             "source": "cli_override",
+            "servo_map": servo_map,
         }
     elif detected is not None:
+        servo_map = map_ardupilot_servo_order(active_cfg_rotors, detected[0], detected[1])
         ardupilot_frame = {
             "frame_class": detected[0],
             "frame_type": detected[1],
             "label": detected[2],
             "source": "auto_detected",
+            "servo_map": servo_map,
         }
     elif require_ardupilot_frame:
         raise ValueError(
@@ -653,7 +768,10 @@ def derive_export_model(
         "hover_only": hover_only,
         "environment": {
             "altitude_m": alt,
-            "temp_c": temp_c,
+            "temp_c": temp_c_raw,
+            "temp_local_c": float(trim["environment"]["temp_local_c"]),
+            "isa_deviation_c": float(trim["environment"]["isa_deviation_c"]),
+            "temp_c_convention": temp_c_mode,
             "rho_kg_m3": rho,
         },
         "geometry": {
@@ -871,7 +989,7 @@ def render_sdf(model: dict[str, Any]) -> str:
         "  Generated by uav_export.py (drone-engineering plugin, Phase 2)",
         f"  Source: {src_cmt} | Regime: {_xml_comment_safe(model['regime'])}",
         "  Frame: FLU (+X Forward, +Y Left, +Z Up), SI units (m, kg, s, rad, N, N*m)",
-        f"  Environment: alt={_fmt_f(env['altitude_m'], 1)} m, temp={_fmt_f(env['temp_c'], 1)} C, rho={_fmt_f(env['rho_kg_m3'], 6)} kg/m^3",
+        f"  Environment: alt={_fmt_f(env['altitude_m'], 1)} m, temp={_fmt_f(env['temp_local_c'], 1)} C, rho={_fmt_f(env['rho_kg_m3'], 6)} kg/m^3",
         f"  Trim summary: AUW={_fmt_f(m['auw_kg'], 4)} kg, TWR={_fmt_f(ts['twr_effective'], 2)}, max_rotor_throttle={_fmt_f(ts['max_rotor_throttle_pct'], 1)}%",
         "  Validity: motorConstant/momentConstant are near-hover constants (NASA-20250010439);",
         "            rotorDragCoefficient/rollingMomentCoefficient are conservative initial",
@@ -886,14 +1004,14 @@ def render_sdf(model: dict[str, Any]) -> str:
         f"        <!-- Composite CG FRD=({_fmt_f(cg_frd[0], 2)}, {_fmt_f(cg_frd[1], 2)}, {_fmt_f(cg_frd[2], 2)}) mm -> FLU=({_fmt_f(cg_flu[0])}, {_fmt_f(cg_flu[1])}, {_fmt_f(cg_flu[2])}) m;",
         f"             base_link mass and Steiner inertia exactly deduct {n_rot} x {_fmt_f(m['rotor_link_mass_kg'])} kg rotor links -->",
         f"        <pose>{_fmt_f(bcx)} {_fmt_f(bcy)} {_fmt_f(bcz)} 0 0 0</pose>",
-        f"        <mass>{_fmt_f(m['base_link_mass_kg'])}</mass>",
+        f"        <mass>{_fmt_mass(m['base_link_mass_kg'])}</mass>",
         "        <inertia>",
-        f"          <ixx>{_fmt_f(bi['ixx'])}</ixx>",
-        f"          <ixy>{_fmt_f(bi['ixy'])}</ixy>",
-        f"          <ixz>{_fmt_f(bi['ixz'])}</ixz>",
-        f"          <iyy>{_fmt_f(bi['iyy'])}</iyy>",
-        f"          <iyz>{_fmt_f(bi['iyz'])}</iyz>",
-        f"          <izz>{_fmt_f(bi['izz'])}</izz>",
+        f"          <ixx>{_fmt_e(bi['ixx'])}</ixx>",
+        f"          <ixy>{_fmt_mass(bi['ixy'])}</ixy>",
+        f"          <ixz>{_fmt_mass(bi['ixz'])}</ixz>",
+        f"          <iyy>{_fmt_e(bi['iyy'])}</iyy>",
+        f"          <iyz>{_fmt_mass(bi['iyz'])}</iyz>",
+        f"          <izz>{_fmt_e(bi['izz'])}</izz>",
         "        </inertia>",
         "      </inertial>",
         '      <collision name="base_link_collision">',
@@ -923,13 +1041,13 @@ def render_sdf(model: dict[str, Any]) -> str:
                 f'    <link name="rotor_{idx}">',
                 f'      <pose relative_to="base_link">{_fmt_f(flu[0])} {_fmt_f(flu[1])} {_fmt_f(flu[2])} 0 0 0</pose>',
                 "      <inertial>",
-                f"        <mass>{_fmt_f(m['rotor_link_mass_kg'])}</mass>",
+                f"        <mass>{_fmt_mass(m['rotor_link_mass_kg'])}</mass>",
                 "        <inertia>",
                 f"          <ixx>{_fmt_e(ri['ixx'])}</ixx>",
-                f"          <ixy>{_fmt_f(ri['ixy'])}</ixy>",
-                f"          <ixz>{_fmt_f(ri['ixz'])}</ixz>",
+                f"          <ixy>{_fmt_mass(ri['ixy'])}</ixy>",
+                f"          <ixz>{_fmt_mass(ri['ixz'])}</ixz>",
                 f"          <iyy>{_fmt_e(ri['iyy'])}</iyy>",
-                f"          <iyz>{_fmt_f(ri['iyz'])}</iyz>",
+                f"          <iyz>{_fmt_mass(ri['iyz'])}</iyz>",
                 f"          <izz>{_fmt_e(ri['izz'])}</izz>",
                 "        </inertia>",
                 "      </inertial>",
@@ -961,7 +1079,7 @@ def render_sdf(model: dict[str, Any]) -> str:
                 f"      <!-- {_xml_comment_safe(_comment_for_motor_constant(p))} -->",
                 f"      <motorConstant>{_fmt_e(p['motor_constant'])}</motorConstant>",
                 f"      <!-- {_xml_comment_safe(_comment_for_moment_constant(r))} -->",
-                f"      <momentConstant>{_fmt_f(r['moment_constant_m'])}</momentConstant>",
+                f"      <momentConstant>{_fmt_e(r['moment_constant_m'])}</momentConstant>",
                 "      <commandSubTopic>command/motor_speed</commandSubTopic>",
                 f"      <motorNumber>{idx}</motorNumber>",
                 f"      <!-- {_xml_comment_safe(_comment_for_rotor_drag(p))} -->",
@@ -1001,9 +1119,9 @@ def render_urdf(model: dict[str, Any]) -> str:
         '  <link name="base_link">',
         "    <inertial>",
         f'      <origin xyz="{_fmt_f(bcx)} {_fmt_f(bcy)} {_fmt_f(bcz)}" rpy="0 0 0"/>',
-        f'      <mass value="{_fmt_f(m["base_link_mass_kg"])}"/>',
-        f'      <inertia ixx="{_fmt_f(bi["ixx"])}" ixy="{_fmt_f(bi["ixy"])}" ixz="{_fmt_f(bi["ixz"])}" '
-        f'iyy="{_fmt_f(bi["iyy"])}" iyz="{_fmt_f(bi["iyz"])}" izz="{_fmt_f(bi["izz"])}"/>',
+        f'      <mass value="{_fmt_mass(m["base_link_mass_kg"])}"/>',
+        f'      <inertia ixx="{_fmt_e(bi["ixx"])}" ixy="{_fmt_mass(bi["ixy"])}" ixz="{_fmt_mass(bi["ixz"])}" '
+        f'iyy="{_fmt_e(bi["iyy"])}" iyz="{_fmt_mass(bi["iyz"])}" izz="{_fmt_e(bi["izz"])}"/>',
         "    </inertial>",
         "    <visual>",
         "      <geometry>",
@@ -1028,9 +1146,9 @@ def render_urdf(model: dict[str, Any]) -> str:
                 f'  <link name="rotor_{idx}">',
                 "    <inertial>",
                 '      <origin xyz="0 0 0" rpy="0 0 0"/>',
-                f'      <mass value="{_fmt_f(m["rotor_link_mass_kg"])}"/>',
-                f'      <inertia ixx="{_fmt_e(ri["ixx"])}" ixy="{_fmt_f(ri["ixy"])}" ixz="{_fmt_f(ri["ixz"])}" '
-                f'iyy="{_fmt_e(ri["iyy"])}" iyz="{_fmt_f(ri["iyz"])}" izz="{_fmt_e(ri["izz"])}"/>',
+                f'      <mass value="{_fmt_mass(m["rotor_link_mass_kg"])}"/>',
+                f'      <inertia ixx="{_fmt_e(ri["ixx"])}" ixy="{_fmt_mass(ri["ixy"])}" ixz="{_fmt_mass(ri["ixz"])}" '
+                f'iyy="{_fmt_e(ri["iyy"])}" iyz="{_fmt_mass(ri["iyz"])}" izz="{_fmt_e(ri["izz"])}"/>',
                 "    </inertial>",
                 "    <visual>",
                 "      <geometry>",
@@ -1054,12 +1172,16 @@ def render_urdf(model: dict[str, Any]) -> str:
 
 
 def render_px4_params(model: dict[str, Any]) -> str:
+    if len(model["rotors"]) > 12:
+        raise ValueError(
+            f"PX4 Control Allocation supports at most 12 rotors (CA_ROTOR0..11), got {len(model['rotors'])}."
+        )
     b = model["battery"]
     env = model["environment"]
     lines = [
         "# Generated by uav_export.py (drone-engineering plugin, Phase 2)",
         f"# Source: {_param_comment_safe(model['source_name'])} | Frame: FRD (+X Forward, +Y Right, +Z Down)",
-        f"# Environment: alt={_fmt_f(env['altitude_m'], 1)} m, temp={_fmt_f(env['temp_c'], 1)} C, rho={_fmt_f(env['rho_kg_m3'], 6)} kg/m^3",
+        f"# Environment: alt={_fmt_f(env['altitude_m'], 1)} m, temp={_fmt_f(env['temp_local_c'], 1)} C, rho={_fmt_f(env['rho_kg_m3'], 6)} kg/m^3",
         "# Rotor positions (PX/PY/PZ) are relative to composite CG in FRD meters.",
         "# CA_ROTOR<i>_KM is signed: + for CCW (spin=+1, +Mz_FRD), - for CW (spin=-1, -Mz_FRD).",
         "# Verify motor ordering and spin direction with PROPS REMOVED before flight.",
@@ -1116,7 +1238,7 @@ def render_ardupilot_parm(model: dict[str, Any]) -> str:
         "# Generated by uav_export.py (drone-engineering plugin, Phase 2)",
         f"# Source: {_param_comment_safe(model['source_name'])} | Frame: FRD (+X Forward, +Y Right, +Z Down)",
         f"# Detected/Selected Frame: {_param_comment_safe(frame['label'])} ({_param_comment_safe(frame['source'])})",
-        f"# Environment: alt={_fmt_f(env['altitude_m'], 1)} m, temp={_fmt_f(env['temp_c'], 1)} C, rho={_fmt_f(env['rho_kg_m3'], 6)} kg/m^3",
+        f"# Environment: alt={_fmt_f(env['altitude_m'], 1)} m, temp={_fmt_f(env['temp_local_c'], 1)} C, rho={_fmt_f(env['rho_kg_m3'], 6)} kg/m^3",
         "# Verify motor order and spin direction against AP_MotorsMatrix diagram with PROPS REMOVED.",
         "# Rotor spin mapping (from above):",
     ]
@@ -1126,6 +1248,15 @@ def render_ardupilot_parm(model: dict[str, Any]) -> str:
             f"#   [{r['index']}] {_param_comment_safe(r['id'])}: {r['turning_direction'].upper()} (spin={r['spin']:+d}, {mz_sign}), "
             f"FRD=({_fmt_f(r['pos_frd_mm'][0], 1)}, {_fmt_f(r['pos_frd_mm'][1], 1)}, {_fmt_f(r['pos_frd_mm'][2], 1)}) mm"
         )
+    servo_map = frame.get("servo_map")
+    if servo_map:
+        lines.append("# AP_MotorsMatrix SERVO1..SERVOn order:")
+        for sm in servo_map:
+            s_dir = "CCW" if sm["spin"] == 1 else "CW"
+            layer_txt = f", {sm['layer']}" if sm["layer"] != "single" else ""
+            lines.append(
+                f"#   SERVO{sm['servo']} -> {_param_comment_safe(sm['rotor_id'])} ({s_dir}, angle={sm['angle_deg']:.1f} deg{layer_txt})"
+            )
 
     lines.extend(
         [
@@ -1178,6 +1309,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preset", choices=["quad", "hex", "coax"], default="quad")
     parser.add_argument("--format", choices=["sdf", "urdf", "px4", "parm", "all"], default="all")
     parser.add_argument("--out-dir", help="Write <model-name>.{sdf,urdf,px4params,parm} into this directory.")
+    parser.add_argument("--force", action="store_true", help="Allow overwriting existing files in --out-dir (never follows symlinks).")
     parser.add_argument("--model-name", help="Override sanitized XML/SDF/URDF model name.")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output (allow_nan=False).")
 
@@ -1244,10 +1376,27 @@ def main() -> int:
         written_files: dict[str, str] = {}
         if args.out_dir:
             out_dir = Path(args.out_dir)
+            if out_dir.is_symlink():
+                raise ValueError(f"Refusing to write to symlink --out-dir: {out_dir}")
             out_dir.mkdir(parents=True, exist_ok=True)
+            planned_dests = {
+                fmt: out_dir / f"{model['model_name']}{_ext_for_format(fmt)}"
+                for fmt in artifacts
+            }
+            for fmt, dest in planned_dests.items():
+                if dest.is_symlink():
+                    raise ValueError(f"Refusing to write through symlink destination: {dest}")
+                if dest.exists() and not args.force:
+                    raise ValueError(f"Refusing to overwrite existing file without --force: {dest}")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_TRUNC if args.force else os.O_EXCL)
             for fmt, content in artifacts.items():
-                dest = out_dir / f"{model['model_name']}{_ext_for_format(fmt)}"
-                dest.write_text(content, encoding="utf-8")
+                dest = planned_dests[fmt]
+                try:
+                    fd = os.open(str(dest), flags, 0o644)
+                except FileExistsError as exc:
+                    raise ValueError(f"Refusing to overwrite existing file without --force: {dest}") from exc
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(content)
                 written_files[fmt] = str(dest)
 
         if args.json:

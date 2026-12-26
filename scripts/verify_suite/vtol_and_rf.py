@@ -81,14 +81,27 @@ def check_fixed_wing_vtol() -> None:
     qpc = qpa["cruise"]
     qpp = qp_res["autopilot_params"]
     qp_blk = qp_res["quadplane"]
+    eas_fac = math.sqrt(qp_res["environment"]["rho_kg_m3"] / 1.225)
+    assert qpp["airspeed_convention"] == "EAS_CAS_m_s"
     assert 8.0 <= qpa["v_stall_ms"] <= 14.0, qpa["v_stall_ms"]
     assert qpc["airspeed_ms"] >= 1.25 * qpa["v_stall_ms"]
-    assert qpp["px4"]["VT_ARSP_TRANS"] >= 1.20 * qpa["v_stall_ms"]
-    assert qpp["px4"]["VT_ARSP_BLEND"] <= qpp["px4"]["VT_ARSP_TRANS"]
-    assert qpa["v_stall_ms"] < qpp["ardupilot"]["Q_ASSIST_SPEED"] < qpp["px4"]["VT_ARSP_TRANS"]
+    assert qpp["px4"]["VT_ARSP_TRANS"] >= round(1.20 * qpa["v_stall_ms"] * eas_fac, 2)
+    assert qpp["px4"]["FW_AIRSPD_MIN"] <= qpp["px4"]["VT_ARSP_BLEND"] <= qpp["px4"]["VT_ARSP_TRANS"]
+    assert qpa["v_stall_ms"] * eas_fac < qpp["ardupilot"]["Q_ASSIST_SPEED"] < qpp["px4"]["VT_ARSP_TRANS"]
     assert qpp["ardupilot"]["Q_ENABLE"] == 1
-    assert abs(qpp["ardupilot"]["AIRSPEED_CRUISE"] - round(qpc["airspeed_ms"], 2)) < 1e-6
+    assert abs(qpp["ardupilot"]["AIRSPEED_CRUISE"] - round(qpc["airspeed_ms"] * eas_fac, 2)) < 1e-6
+    assert qpp["ardupilot"]["Q_TRANSITION_MS"] == 5000, qpp["ardupilot"]
     assert qpp["ardupilot"]["Q_TRANS_FAIL"] > 15.0
+
+    # D-08: 3000 m altitude EAS/CAS conversion & D-21: Q_ASSIST_SPEED > AIRSPEED_CRUISE -> REDESIGN
+    fw_3k = parse_strict(run_cmd([*py, fw_script, "analyze", "--preset", "quadplane_mapping", "--altitude-m", "3000", "--json"]).stdout, "D08_3k")
+    eas_3k = math.sqrt(fw_3k["environment"]["rho_kg_m3"] / 1.225)
+    assert fw_3k["autopilot_params"]["airspeed_convention"] == "EAS_CAS_m_s"
+    assert abs(fw_3k["autopilot_params"]["px4"]["FW_AIRSPD_STALL"] - round(fw_3k["aerodynamics"]["v_stall_ms"] * eas_3k, 2)) < 1e-6
+    qa_bad = json.loads(qp_ex_raw)
+    qa_bad["quadplane"]["q_assist_factor"] = 1.80
+    qa_res = parse_strict(run_cmd([*py, fw_script, "analyze", "--config", "-", "--json"], stdin_text=json.dumps(qa_bad)).stdout, "D21_qa")
+    assert qa_res["verdict"] == "REDESIGN" and qa_res["feasible"] is False, qa_res
     assert qp_blk["twr_hover"] >= 1.8
     exp_roc = (
         qp_res["cruise_power_check"]["p_prop_elec_max_w"] * qpc["eta_cruise_total"] - qpc["p_aero_w"]
@@ -294,7 +307,7 @@ def check_fixed_wing_vtol() -> None:
             bad_args, bp.returncode, bp.stderr
         )
 
-    # Wave 2 regression (P1-03): unified ISA density across all 4 engines at (0, 15C), (3000, 15C), (3000, 35C)
+    # Wave 3 regression (D-03 / Decision #2): unified local OAT ISA density parity < 1e-12 across all 4 engines
     def _load_mod(name: str, path: str) -> Any:
         sp = importlib.util.spec_from_file_location(name, path)
         assert sp is not None and sp.loader is not None
@@ -305,48 +318,58 @@ def check_fixed_wing_vtol() -> None:
     sim_s = str(ROOT / "skills/uav-flight-physics-sim/scripts/uav_physics_sim.py")
     bo_s = str(ROOT / "skills/powertrain-budget/scripts/battery_opt.py")
     pt_s = str(ROOT / "skills/powertrain-budget/scripts/powertrain_calc.py")
-    m_fw = _load_mod("_w2_fw", fw_script)
-    m_sim = _load_mod("_w2_sim", sim_s)
-    m_bo = _load_mod("_w2_bo", bo_s)
-    m_pt = _load_mod("_w2_pt", pt_s)
+    m_fw = _load_mod("_w3_fw", fw_script)
+    m_sim = _load_mod("_w3_sim", sim_s)
+    m_bo = _load_mod("_w3_bo", bo_s)
+    m_pt = _load_mod("_w3_pt", pt_s)
 
-    for alt_m, temp_c, exp_local_c in (
-        (0.0, 15.0, 15.0),
-        (3000.0, 15.0, -4.5),
-        (3000.0, 35.0, 15.5),
+    for alt_m, temp_c, mode_t, exp_local_c, exp_dev_c in (
+        (3000.0, None, "local_oat_c", -4.5, 0.0),
+        (3000.0, -4.5, "local_oat_c", -4.5, 0.0),
+        (3000.0, 15.5, "local_oat_c", 15.5, 20.0),
+        (3000.0, 35.0, "sea_level_isa_ref", 15.5, 20.0),
     ):
-        fw_isa = m_fw._compute_isa(alt_m, temp_c)
+        fw_isa = m_fw._compute_isa(alt_m, temp_c, temp_c_mode=mode_t)
         r_fw = fw_isa["rho_kg_m3"]
-        r_sim = m_sim.isa_air_density(alt_m, temp_c)
-        r_bo = m_bo.isa_air_density(alt_m, temp_c)
-        r_pt, _ = m_pt.isa_atmosphere(alt_m, temp_c)
+        r_sim = m_sim.isa_air_density(alt_m, temp_c, temp_c_mode=mode_t)
+        r_bo = m_bo.isa_air_density(alt_m, temp_c, temp_c_mode=mode_t)
+        r_pt, _ = m_pt.isa_atmosphere(alt_m, temp_c, temp_c_mode=mode_t)
         for label_r, val_r in (("sim", r_sim), ("bo", r_bo), ("pt", r_pt)):
-            assert abs(r_fw - val_r) < 1e-12, (alt_m, temp_c, label_r, r_fw, val_r)
-        assert abs(fw_isa["temp_local_c"] - exp_local_c) < 1e-9, (alt_m, temp_c, fw_isa)
-        assert fw_isa["temp_c_convention"] == "sea_level_reference_isa_lapse", fw_isa
+            assert abs(r_fw - val_r) < 1e-12, (alt_m, temp_c, mode_t, label_r, r_fw, val_r)
+        assert abs(fw_isa["temp_local_c"] - exp_local_c) < 1e-9, (alt_m, temp_c, mode_t, fw_isa)
+        assert abs(fw_isa["isa_deviation_c"] - exp_dev_c) < 1e-9, (alt_m, temp_c, mode_t, fw_isa)
+        assert fw_isa["temp_c_convention"] == mode_t, fw_isa
 
         # CLI JSON cross-check across all 4 scripts
+        fw_in_cfg = json.loads(fw_ex_raw)
+        fw_in_cfg["environment"].update({"altitude_m": alt_m, "temp_c": temp_c, "temp_c_mode": mode_t})
         fw_cli = parse_strict(
-            run_cmd([*py, fw_script, "analyze", "--preset", "fixed_wing_mapping", "--altitude-m", str(alt_m), "--temp-c", str(temp_c), "--json"]).stdout,
-            f"W2_fw_{alt_m}_{temp_c}",
+            run_cmd([*py, fw_script, "analyze", "--config", "-", "--json"], stdin_text=json.dumps(fw_in_cfg)).stdout,
+            f"W3_fw_{alt_m}_{temp_c}_{mode_t}",
         )["environment"]
         assert abs(fw_cli["temp_local_c"] - exp_local_c) < 1e-9, fw_cli
-        assert fw_cli["temp_c_convention"] == "sea_level_reference_isa_lapse", fw_cli
+        assert abs(fw_cli["isa_deviation_c"] - exp_dev_c) < 1e-9, fw_cli
+        assert fw_cli["temp_c_convention"] == mode_t, fw_cli
 
         sim_cfg_isa = m_sim.get_preset("quad")
-        sim_cfg_isa["environment"].update({"altitude_m": alt_m, "temp_c": temp_c})
+        sim_cfg_isa["environment"].update({"altitude_m": alt_m, "temp_c": temp_c, "temp_c_mode": mode_t})
         sim_cli_rho = json.loads(run_cmd([*py, sim_s, "trim", "--config", "-", "--json"], stdin_text=json.dumps(sim_cfg_isa)).stdout)["environment"]["rho_kg_m3"]
 
         bo_cfg_isa = json.loads(run_cmd([*py, bo_s, "example"]).stdout)
-        bo_cfg_isa["environment"].update({"altitude_m": alt_m, "temp_c": temp_c})
+        bo_cfg_isa["environment"].update({"altitude_m": alt_m, "temp_c": temp_c, "temp_c_mode": mode_t})
         bo_cli_rho = json.loads(run_cmd([*py, bo_s, "evaluate", "--config", "-", "--json"], stdin_text=json.dumps(bo_cfg_isa)).stdout)["environment"]["rho_kg_m3"]
 
         pt_cfg_isa = json.loads(run_cmd([*py, pt_s, "--example"]).stdout)
-        pt_cfg_isa.setdefault("environment", {}).update({"altitude_m": alt_m, "temp_c": temp_c})
+        pt_cfg_isa.setdefault("environment", {}).update({"altitude_m": alt_m, "temp_c": temp_c, "temp_c_mode": mode_t})
         pt_cli_rho = json.loads(run_cmd([*py, pt_s, "--config", "-", "--json"], stdin_text=json.dumps(pt_cfg_isa)).stdout)["environment"]["rho_kg_m3"]
 
         for label_c, cli_rho in (("sim", sim_cli_rho), ("bo", bo_cli_rho), ("pt", pt_cli_rho)):
-            assert abs(fw_cli["rho_kg_m3"] - cli_rho) < 1e-4, (alt_m, temp_c, label_c, fw_cli["rho_kg_m3"], cli_rho)
+            assert abs(fw_cli["rho_kg_m3"] - cli_rho) < 1e-4, (alt_m, temp_c, mode_t, label_c, fw_cli["rho_kg_m3"], cli_rho)
+
+    # Confirm (3000, 15.5) local_oat_c == (3000, 35.0) sea_level_isa_ref to < 1e-12
+    rho_local = m_fw._compute_isa(3000.0, 15.5, temp_c_mode="local_oat_c")["rho_kg_m3"]
+    rho_legacy = m_fw._compute_isa(3000.0, 35.0, temp_c_mode="sea_level_isa_ref")["rho_kg_m3"]
+    assert abs(rho_local - rho_legacy) < 1e-12, (rho_local, rho_legacy)
 
     # Wave 2 regression (P1-04): reject hover/transition override < avionics_power_w
     for ov_key in ("hover_power_elec_override_w", "transition_power_elec_override_w"):
@@ -675,4 +698,98 @@ def check_rf_link_budget() -> None:
         assert bp.returncode == 2 and "Error:" in bp.stderr and "Traceback" not in bp.stderr, (
             bad_args, bp.returncode, bp.stderr
         )
+
+    # Wave 2 (v2.2): G-01 (timeout-protected), D-09d/e, D-11, G-07a/b
+    g01_p = run_cmd(
+        [*py, rf_script, "analyze", "--preset", "elrs_915_50hz",
+         "--misc-env-loss-db", "1.0000000000000009e+18",
+         "--atm-loss-db-per-km", "0.1", "--json"],
+        timeout=2.0,
+    )
+    assert g01_p.returncode == 0, g01_p.stderr
+    g01_res = parse_strict(g01_p.stdout, "G01_rf")
+    assert g01_res["link_budget"]["max_range_zero_margin_km"] == 0.0, g01_res["link_budget"]
+
+    imd_res = parse_strict(
+        run_cmd([*py, rf_script, "coexistence", "--tx-freq-mhz", "433", "--tx2-freq-mhz", "700", "--json"]).stdout,
+        "D09d_imd3_sum",
+    )
+    assert imd_res["verdict"] == "REDESIGN" and any("2*f1 + f2" in c["expression"] for c in imd_res["spectral_collisions"]), imd_res
+
+    nf_res = parse_strict(
+        run_cmd([*py, rf_script, "coexistence", "--tx-freq-mhz", "915", "--tx-power-dbm", "30", "--separation-m", "0.02", "--json"]).stdout,
+        "D09e_fspl_clamp",
+    )
+    assert nf_res["coupling"]["isolation_fspl_tx_freq_db"] >= 0.0, nf_res["coupling"]
+    assert nf_res["coupling"]["p_oob_coupled_dbm"] <= 30.0, nf_res["coupling"]
+
+    gr_res = parse_strict(
+        run_cmd([*py, rf_script, "fresnel", "--freq-mhz", "5800", "--distance-km", "70", "--d1-km", "35", "--tx-height-m", "20", "--rx-height-m", "200", "--json"]).stdout,
+        "D11_grazing",
+    )
+    assert gr_res["ground_grazing_check"]["grazing_warning"] is True, gr_res["ground_grazing_check"]
+    assert gr_res["ground_grazing_check"]["clearance_fraction"] < 0.45, gr_res["ground_grazing_check"]
+
+    pol_res = parse_strict(
+        run_cmd([*py, rf_script, "analyze", "--preset", "elrs_915_50hz", "--polarization-angle-deg", "45", "--json"]).stdout,
+        "G07a_pol",
+    )
+    assert abs(pol_res["link_budget"]["polarization_loss_db"] - 3.0103) < 0.01, pol_res["link_budget"]
+
+    obs_p = run_cmd([*py, rf_script, "range-sweep", "--preset", "dji_o3_5800", "--d-min-km", "1", "--d-max-km", "10", "--obstacle-distance-km", "5", "--obstacle-height-m", "20", "--json"])
+    assert obs_p.returncode == 0, obs_p.stderr
+    parse_strict(obs_p.stdout, "G07b_obs_sweep")
+
+    # Wave 4 regressions: GNSS L5 worst-case isolation, 2*lambda / tx2 near-field, FW G-04d/e & CLI overrides, 10 MB JSON cap
+    co_l5 = parse_strict(
+        run_cmd([*py, rf_script, "coexistence", "--tx-freq-mhz", "2450", "--tx2-freq-mhz", "433", "--separation-m", "0.5", "--max-ant-dim-m", "0.1", "--json"]).stdout,
+        "W4_rf_l5_tx2_nf",
+    )
+    assert abs(co_l5["coupling"]["gnss_ref_freq_mhz"] - 1176.45) < 1e-6, co_l5["coupling"]
+    lam_433 = 299_792_458.0 / 433.0e6
+    exp_nf_tx2 = max((2.0 * 0.1 * 0.1) / lam_433, 2.0 * lam_433)
+    assert abs(co_l5["near_field"]["d_far_field_2lambda_m"] - 2.0 * lam_433) < 1e-6, co_l5["near_field"]
+    assert abs(co_l5["near_field"]["near_field_boundary_m"] - exp_nf_tx2) < 1e-6, co_l5["near_field"]
+    assert co_l5["near_field"]["near_field_warning"] is True, co_l5["near_field"]
+
+    fw_script = str(ROOT / "skills/fixed-wing-vtol/scripts/fixed_wing_vtol.py")
+    fw_ex = json.loads(run_cmd([*py, fw_script, "example", "--preset", "quadplane_mapping"]).stdout)
+    fw_null_m = json.loads(json.dumps(fw_ex))
+    fw_null_m["mission"] = None
+    p_fwn = run_cmd([*py, fw_script, "compare", "--config", "-", "--json"], stdin_text=json.dumps(fw_null_m))
+    assert p_fwn.returncode == 2 and "Traceback" not in p_fwn.stderr and "AttributeError" not in p_fwn.stderr, p_fwn.stderr
+
+    for bad_arch in ("tilt_rotor", "tailsitter"):
+        fw_ba = json.loads(json.dumps(fw_ex))
+        fw_ba["architecture"] = bad_arch
+        p_ba = run_cmd([*py, fw_script, "compare", "--config", "-", "--json"], stdin_text=json.dumps(fw_ba))
+        assert p_ba.returncode == 2 and "reserved" in p_ba.stderr.lower(), (bad_arch, p_ba.returncode, p_ba.stderr)
+
+    fw_ct = json.loads(json.dumps(fw_ex))
+    fw_ct["mission"]["cruise_time_min"] = 30.0
+    fw_ct["mission"]["target_range_km"] = None
+    p_rng = run_cmd([*py, fw_script, "analyze", "--config", "-", "--target-range-km", "25", "--json"], stdin_text=json.dumps(fw_ct))
+    assert p_rng.returncode == 0, p_rng.stderr
+    d_rng = parse_strict(p_rng.stdout, "W4_fw_target_range")
+    assert abs(d_rng["energy_budget"]["planned_range_km"] - 25.0) < 1e-3, d_rng["energy_budget"]
+
+    fw_ov = json.loads(json.dumps(fw_ex))
+    fw_ov["quadplane"]["delta_cd0_lift_rotors_override"] = 0.005
+    p_wm = run_cmd([*py, fw_script, "analyze", "--config", "-", "--lift-rotor-state", "windmilling", "--json"], stdin_text=json.dumps(fw_ov))
+    assert p_wm.returncode == 0, p_wm.stderr
+    d_wm = parse_strict(p_wm.stdout, "W4_fw_windmilling_ov")
+    assert d_wm["quadplane"]["delta_cd0_lift_rotors"] > 0.015, d_wm["quadplane"]
+
+    # 1.2: 10 MB JSON cap on fixed_wing_vtol and rf_link_calc
+    big_json_bytes = b" " * (10 * 1024 * 1024 + 64) + b"{}"
+    with tempfile.TemporaryDirectory() as big_td:
+        big_p = Path(big_td) / "big.json"
+        big_p.write_bytes(big_json_bytes)
+        for label, cmd in (
+            ("fw_big", [*py, fw_script, "analyze", "--config", str(big_p)]),
+            ("rf_big", [*py, rf_script, "analyze", "--config", str(big_p)]),
+        ):
+            bp = run_cmd(cmd)
+            assert bp.returncode == 2 and "maximum allowed size" in bp.stderr.lower(), (label, bp.returncode, bp.stderr)
+
 

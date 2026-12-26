@@ -7,6 +7,7 @@ from collections import Counter
 import json
 import math
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,49 +15,42 @@ from typing import Any
 PARAM_EXTENSIONS = {".parm", ".param", ".params", ".px4params"}
 TARGET_TOOLS = {"write_file", "edit_file", "run_command"}
 
-_PROPS_OFF_REASON = r"(?:\s*[:\-]\s*(?:bench(?:\s+(?:test(?:ing)?|only))?|bancada|for\s+props[-\s]+off\s+bench\s+testing\s+only))?"
-PROPS_OFF_LINE_RE = re.compile(
-    rf"^\s*(?:#|//)\s*PROPS[-\s]+OFF{_PROPS_OFF_REASON}\s*$",
-    re.IGNORECASE,
-)
-PROPS_OFF_SHELL_TRAILING_RE = re.compile(
-    rf"(?:^|\s)(?:#|//)\s*PROPS[-\s]+OFF{_PROPS_OFF_REASON}\s*$",
-    re.IGNORECASE,
-)
 CBRK_NAME_RE = re.compile(r"^CBRK_[A-Z0-9_]+$")
 INLINE_COMMENT_RE = re.compile(r"(?:#|//).*$")
 QGC_5COL_RE = re.compile(r"^\s*\d+\s+\d+\s+([A-Za-z_][A-Za-z0-9_]*)\s+(\S+)\s+\d+\s*$")
 KV_SEP_RE = re.compile(r"""^\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1\s*(?:=|,|\s)\s*(\S+)\s*$""")
 TARGET_PARAM_RE = re.compile(r"""^\s*(?:param\s+set(?:-default)?\s+(?:-\S+\s+)*)?(?:["']?)(ARMING_CHECK|CBRK_[A-Z0-9_]+)(?:["']?)(?:\s*=|\s*,|\s+)""", re.IGNORECASE)
 PARAM_EXT_CMD_RE = re.compile(r"\.(?:parm|param|params|px4params)\b", re.IGNORECASE)
-WRITE_OR_CHAIN_RE = re.compile(
-    r"(?:>>?|<<|\btee\b|;|&&|\|\||\||\bsed\s+[^\n]*(?:--in-place(?:=\S+)?|-[A-Za-z]*i\S*)|\b[gm]?awk\b[^\n]*-i\s+inplace\b|\b(?:perl|python3?|ruby|node)\b|\b(?:cp|mv|dd|install|truncate)\b|`|\$\()",
-    re.IGNORECASE,
-)
-SCRIPT_MUTATE_RE = re.compile(
-    r"(?:\bsed\s+[^\n]*(?:--in-place(?:=\S+)?|-[A-Za-z]*i\S*)|\b[gm]?awk\b[^\n]*-i\s+inplace\b|\b(?:perl|python3?|ruby|node)\b)",
-    re.IGNORECASE,
-)
-OPAQUE_COPY_RE = re.compile(r"\b(?:cp|mv|install|dd)\b", re.IGNORECASE)
-SHELL_REDIR_RE = re.compile(r"\d*>>?\s*\S+")
-SHELL_ECHO_PREFIX_RE = re.compile(r"^\s*echo(?:\s+-[enE]+)*\s+", re.IGNORECASE)
-SHELL_PRINTF_PREFIX_RE = re.compile(r"""^\s*printf\s+(?:'[^']*'|"[^"]*"|\S+)\s+""", re.IGNORECASE)
+PARAM_WORD_CMD_RE = re.compile(r"\b(?:parm|param|params|px4params)\b", re.IGNORECASE)
+DYNAMIC_WRITE_TARGET_RE = re.compile(r"(?:>>?|\b(?:tee|cp|mv|ln|rsync|install|dd)\b)[^\n]*\$", re.IGNORECASE)
+SAFE_READONLY_CMDS = frozenset({
+    "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "wc",
+    "ls", "stat", "file", "diff", "cmp", "sha256sum", "md5sum",
+})
+SHELL_META_RE = re.compile(r"[;&|><`$\n\r]")
+SAFE_ECHO_REDIR_RE = re.compile(r"^\s*echo\s+'([^']*)'\s*(?:>>?)\s*([A-Za-z0-9_./-]+)\s*$")
 SAFETY_PARAM_NAME_RE = re.compile(r"\b(ARMING_CHECK|CBRK_[A-Z0-9_]+)\b", re.IGNORECASE)
 MAX_CONTEXT_READ_BYTES = 512 * 1024
 
 
-def _has_props_off_waiver(text: str, *, allow_shell_trailing: bool = False) -> bool:
-    pat = PROPS_OFF_SHELL_TRAILING_RE if allow_shell_trailing else PROPS_OFF_LINE_RE
-    for line in text.splitlines():
-        cleaned = line.lstrip("\ufeff")
-        if pat.search(cleaned):
-            return True
-    return False
+def _sanitize_utf8(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return obj.encode("utf-8", errors="replace").decode("utf-8")
+    if isinstance(obj, dict):
+        return {_sanitize_utf8(k): _sanitize_utf8(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_utf8(v) for v in obj]
+    return obj
 
 
 def _emit(payload: dict[str, Any]) -> int:
-    sys.stdout.write(json.dumps(payload, allow_nan=False) + "\n")
+    clean = _sanitize_utf8(payload)
+    sys.stdout.write(json.dumps(clean, allow_nan=False) + "\n")
     return 0
+
+
+def _force_ask(reason: str) -> int:
+    return _emit({"decision": "force_ask", "reason": reason})
 
 
 def _deny(reason: str) -> int:
@@ -121,18 +115,31 @@ def _parse_param_line(line: str) -> tuple[str, str] | None:
     return None
 
 
-def _is_param_path(path_str: str) -> tuple[bool, Path]:
+def _is_param_path(path_str: str, cwd_val: Any = None) -> tuple[bool, Path, bool, bool]:
+    """Return (is_param, target_path, rel_without_cwd, unresolvable_symlink)."""
     cleaned = path_str.strip()
     raw_p = Path(cleaned)
+    if raw_p.is_absolute():
+        cand_p = raw_p
+        rel_without_cwd = False
+    elif isinstance(cwd_val, str) and cwd_val.strip():
+        cand_p = Path(cwd_val.strip()) / raw_p
+        rel_without_cwd = False
+    else:
+        cand_p = raw_p
+        rel_without_cwd = True
+
     try:
-        resolved_p = raw_p.resolve(strict=False)
-    except OSError:
-        resolved_p = raw_p
+        resolved_p = cand_p.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return True, cand_p, rel_without_cwd, True
+
     is_param = (
         raw_p.suffix.lower() in PARAM_EXTENSIONS
+        or cand_p.suffix.lower() in PARAM_EXTENSIONS
         or resolved_p.suffix.lower() in PARAM_EXTENSIONS
     )
-    return is_param, resolved_p
+    return is_param, resolved_p, rel_without_cwd, False
 
 
 def _extract_edit_pairs(tool_name: str, args: dict[str, Any]) -> tuple[list[tuple[str | None, str]] | None, str | None]:
@@ -227,99 +234,142 @@ def _scan_edit_pair(target: str | None, rep: str, base_text: str | None) -> list
     return findings
 
 
-def _evaluate_run_command(args: dict[str, Any]) -> int:
+def _is_cmd_param_relevant(cmd_val: str, cwd_val: Any) -> tuple[bool, str | None]:
+    if PARAM_EXT_CMD_RE.search(cmd_val):
+        return True, None
+    if PARAM_WORD_CMD_RE.search(cmd_val) and ("$" in cmd_val or "`" in cmd_val):
+        return True, "dynamic-param-extension"
+    if SAFETY_PARAM_NAME_RE.search(cmd_val) and DYNAMIC_WRITE_TARGET_RE.search(cmd_val):
+        return True, "dynamic-safety-param-write"
+    try:
+        tokens = shlex.split(cmd_val, posix=True)
+    except ValueError:
+        tokens = cmd_val.split()
+    for raw_tok in tokens:
+        tok = re.sub(r"^\d*>>?", "", raw_tok.strip())
+        if tok.lower().startswith("of="):
+            tok = tok[3:]
+        tok = tok.strip("'\"")
+        if not tok or tok.startswith("-") or len(tok) >= 1024:
+            continue
+        is_p, _resolved, _rel, unres = _is_param_path(tok, cwd_val)
+        if unres:
+            return True, f"unresolvable-symlink:{tok}"
+        if is_p:
+            return True, None
+    return False, None
+
+
+def _is_allowed_readonly_cmd(cmd_val: str) -> bool:
+    if SHELL_META_RE.search(cmd_val):
+        return False
+    try:
+        tokens = shlex.split(cmd_val, posix=True)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    return Path(tokens[0]).name in SAFE_READONLY_CMDS
+
+
+def _is_allowed_safe_echo_redir(cmd_val: str) -> bool:
+    if "\\" in cmd_val or "\n" in cmd_val or "\r" in cmd_val or ";" in cmd_val or "&" in cmd_val or "|" in cmd_val or "<" in cmd_val or "`" in cmd_val or "$" in cmd_val:
+        return False
+    m = SAFE_ECHO_REDIR_RE.match(cmd_val)
+    if not m:
+        return False
+    payload = m.group(1)
+    for raw_line in payload.split("\n"):
+        stripped = raw_line.lstrip("\ufeff").strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("//"):
+            continue
+        if _parse_param_line(stripped) is None:
+            return False
+    return len(_scan_snippet(payload)) == 0
+
+
+def _evaluate_run_command(args: dict[str, Any], cwd_val: Any) -> int:
     has_cmd, cmd_val = _get_arg(args, "CommandLine", "command")
     if not has_cmd or not isinstance(cmd_val, str):
         return _deny("safety_hook invalid run_command payload: 'CommandLine' must be a string (fail-closed).")
 
-    if not PARAM_EXT_CMD_RE.search(cmd_val):
+    relevant, rel_reason = _is_cmd_param_relevant(cmd_val, cwd_val)
+    if not relevant:
         return _allow()
 
-    # Never apply read-only fast-path when write or chaining operators appear.
-    if not WRITE_OR_CHAIN_RE.search(cmd_val):
+    if _is_allowed_readonly_cmd(cmd_val):
         return _allow()
 
-    if _has_props_off_waiver(cmd_val, allow_shell_trailing=True):
+    if _is_allowed_safe_echo_redir(cmd_val):
         return _allow()
 
-    findings: list[str] = []
-    normalized_text = cmd_val.replace("\\n", "\n").replace("\\r", "\n")
-    candidates: list[str] = [normalized_text]
-    for seg in re.split(r"[;&|`]+|\$\(", normalized_text):
-        candidates.append(seg)
-        no_redir = SHELL_REDIR_RE.sub("", seg).strip()
-        if no_redir:
-            candidates.append(no_redir)
-            echo_stripped = SHELL_ECHO_PREFIX_RE.sub("", no_redir).strip()
-            if echo_stripped and echo_stripped != no_redir:
-                candidates.append(echo_stripped)
-            printf_stripped = SHELL_PRINTF_PREFIX_RE.sub("", no_redir).strip()
-            if printf_stripped and printf_stripped != no_redir:
-                candidates.append(printf_stripped)
-    for m in re.finditer(r"""'([^']*)'|"([^"]*)" """, normalized_text, re.VERBOSE):
-        inner = m.group(1) if m.group(1) is not None else m.group(2)
-        if inner:
-            candidates.append(inner)
-    for cand in candidates:
-        findings.extend(_scan_snippet(cand))
-
-    if not findings and SCRIPT_MUTATE_RE.search(cmd_val):
-        sm = SAFETY_PARAM_NAME_RE.search(cmd_val)
-        if sm:
-            findings.append(f"{sm.group(1).upper()}=<scripted-mutation>")
-
-    if not findings and OPAQUE_COPY_RE.search(cmd_val):
-        findings.append("<opaque-file-copy-to-param>")
-
+    findings = _scan_snippet(cmd_val.replace("\\n", "\n").replace("\\r", "\n"))
     if not findings:
-        sm = SAFETY_PARAM_NAME_RE.search(cmd_val)
-        if sm:
-            has_safe_assignment = False
-            for cand in candidates:
-                for raw_line in cand.splitlines():
-                    parsed = _parse_param_line(raw_line)
-                    if parsed is None:
-                        continue
-                    pname, pval = parsed
-                    ok_num, num = _parse_numeric(pval)
-                    if pname == "ARMING_CHECK" and ok_num and num > 0.0:
-                        has_safe_assignment = True
-                    elif CBRK_NAME_RE.match(pname) and ok_num and num == 0.0:
-                        has_safe_assignment = True
-            if not has_safe_assignment:
-                findings.append(f"{sm.group(1).upper()}=<shell-write-mutation>")
-
-    if findings:
-        unique_findings = ", ".join(dict.fromkeys(findings))
-        return _emit(
-            {
-                "decision": "force_ask",
-                "reason": (
-                    f"Safety gate (flight-param-safety-gate): shell command may modify flight parameters "
-                    f"({unique_findings}) without a dedicated '# PROPS-OFF' comment. "
-                    "Confirm explicitly, or add '# PROPS-OFF' for props-off bench testing only."
-                ),
-            }
-        )
-    return _allow()
+        if rel_reason:
+            findings.append(f"<{rel_reason}>")
+        else:
+            sm = SAFETY_PARAM_NAME_RE.search(cmd_val)
+            if sm:
+                findings.append(f"{sm.group(1).upper()}=<non-allowlisted-shell-command>")
+            else:
+                findings.append("<non-allowlisted-shell-command-on-param-file>")
+    unique_findings = ", ".join(dict.fromkeys(findings))
+    return _force_ask(
+        f"Safety gate (flight-param-safety-gate): shell command may modify flight parameters "
+        f"({unique_findings}). Explicit human confirmation is required "
+        "('# PROPS-OFF' is documentary only and does not bypass this gate)."
+    )
 
 
 def _scan_snippet(snippet: str) -> list[str]:
     findings: list[str] = []
-    for raw_line in snippet.splitlines():
-        parsed = _parse_param_line(raw_line)
-        if parsed is None:
-            continue
-        name, raw_val = parsed
-        is_finite, num = _parse_numeric(raw_val)
+    for raw_line in snippet.split("\n"):
+        sub_lines = [raw_line] if "\r" not in raw_line else [raw_line.replace("\r", " "), *raw_line.split("\r")]
+        for sub in sub_lines:
+            parsed = _parse_param_line(sub)
+            if parsed is None:
+                continue
+            name, raw_val = parsed
+            is_finite, num = _parse_numeric(raw_val)
 
-        if name == "ARMING_CHECK":
-            if not is_finite or num <= 0.0:
-                findings.append(f"{name}={raw_val}")
-        elif CBRK_NAME_RE.match(name):
-            if not is_finite or num != 0.0:
-                findings.append(f"{name}={raw_val}")
+            if name == "ARMING_CHECK":
+                if not is_finite or num != 1.0:
+                    findings.append(f"{name}={raw_val}")
+            elif CBRK_NAME_RE.match(name):
+                if not is_finite or num != 0.0:
+                    findings.append(f"{name}={raw_val}")
     return findings
+
+
+def _apply_simultaneous_edits(
+    base_text: str,
+    pairs: list[tuple[str | None, str]],
+) -> tuple[str | None, bool]:
+    spans: list[tuple[int, int, str]] = []
+    for target, rep in pairs:
+        if not target:
+            continue
+        pos = 0
+        while True:
+            idx = base_text.find(target, pos)
+            if idx == -1:
+                break
+            spans.append((idx, idx + len(target), rep))
+            pos = idx + len(target)
+    if not spans:
+        return base_text, False
+    spans.sort(key=lambda s: (s[0], s[1]))
+    for i in range(1, len(spans)):
+        if spans[i][0] < spans[i - 1][1]:
+            return None, True
+    parts: list[str] = []
+    cursor = 0
+    for start, end, rep in spans:
+        parts.append(base_text[cursor:start])
+        parts.append(rep)
+        cursor = end
+    parts.append(base_text[cursor:])
+    return "".join(parts), False
 
 
 def _evaluate(raw_stdin: str) -> int:
@@ -348,14 +398,21 @@ def _evaluate(raw_stdin: str) -> int:
     if not isinstance(args, dict):
         return _deny("safety_hook missing or invalid 'toolCall.args' object (fail-closed).")
 
+    cwd_val = payload.get("cwd")
+
     if tool_name == "run_command":
-        return _evaluate_run_command(args)
+        return _evaluate_run_command(args, cwd_val)
 
     has_path, path_val = _get_arg(args, "Path", "path")
     if not has_path or not isinstance(path_val, str) or not path_val.strip():
         return _deny("safety_hook missing or invalid 'Path' argument (fail-closed).")
 
-    is_param, target_path = _is_param_path(path_val)
+    is_param, target_path, rel_without_cwd, unresolvable_symlink = _is_param_path(path_val, cwd_val)
+    if unresolvable_symlink:
+        return _force_ask(
+            f"Safety gate (flight-param-safety-gate): cannot safely resolve symlink path '{path_val}'. "
+            "Explicit human confirmation is required ('# PROPS-OFF' is documentary only and does not bypass this gate)."
+        )
     if not is_param:
         return _allow()
 
@@ -372,78 +429,60 @@ def _evaluate(raw_stdin: str) -> int:
         is_append = bool(has_append and append_val is True)
         snippet = pairs[0][1]
         findings = _scan_snippet(snippet)
-        has_waiver = _has_props_off_waiver(snippet)
         if is_append:
             if read_status in ("too_large", "decode_error", "os_error"):
-                return _emit(
-                    {
-                        "decision": "force_ask",
-                        "reason": (
-                            f"Safety gate (flight-param-safety-gate): cannot verify Append on {target_path.name} "
-                            f"({read_status}). Confirm explicitly."
-                        ),
-                    }
+                return _force_ask(
+                    f"Safety gate (flight-param-safety-gate): cannot verify Append on {target_path.name} "
+                    f"({read_status}). Explicit human confirmation is required "
+                    "('# PROPS-OFF' is documentary only and does not bypass this gate)."
                 )
-            if not has_waiver:
-                label = ", ".join(dict.fromkeys(findings)) if findings else "<append-without-context>"
-                return _emit(
-                    {
-                        "decision": "force_ask",
-                        "reason": (
-                            f"Safety gate (flight-param-safety-gate): write_file with Append=true on "
-                            f"{target_path.name} ({label}) requires explicit confirmation or a dedicated "
-                            "'# PROPS-OFF' comment."
-                        ),
-                    }
-                )
-        if findings and not has_waiver:
+            label = ", ".join(dict.fromkeys(findings)) if findings else "<append-without-context>"
+            return _force_ask(
+                f"Safety gate (flight-param-safety-gate): write_file with Append=true on "
+                f"{target_path.name} ({label}). Explicit human confirmation is required "
+                "('# PROPS-OFF' is documentary only and does not bypass this gate)."
+            )
+        if findings:
             unique_findings = ", ".join(dict.fromkeys(findings))
-            return _emit(
-                {
-                    "decision": "force_ask",
-                    "reason": (
-                        f"Safety gate (flight-param-safety-gate): {target_path.name} disables pre-arm/safety checks "
-                        f"({unique_findings}) without a dedicated '# PROPS-OFF' comment in the same edit snippet. "
-                        "Confirm explicitly, or add a dedicated '# PROPS-OFF' (or '// PROPS-OFF') comment for "
-                        "props-off bench testing only."
-                    ),
-                }
+            return _force_ask(
+                f"Safety gate (flight-param-safety-gate): {target_path.name} alters or disables pre-arm/safety checks "
+                f"({unique_findings}). Explicit human confirmation is required "
+                "('# PROPS-OFF' is documentary only and does not bypass this gate)."
             )
         return _allow()
 
     # edit_file: fail-safe force_ask when existing file cannot be safely verified as UTF-8 <= 512 KB
     if read_status in ("too_large", "decode_error", "os_error"):
-        return _emit(
-            {
-                "decision": "force_ask",
-                "reason": (
-                    f"Safety gate (flight-param-safety-gate): cannot read {target_path.name} for context-aware "
-                    f"safety check ({read_status}). Confirm explicitly."
-                ),
-            }
+        return _force_ask(
+            f"Safety gate (flight-param-safety-gate): cannot read {target_path.name} for context-aware "
+            f"safety check ({read_status}). Explicit human confirmation is required "
+            "('# PROPS-OFF' is documentary only and does not bypass this gate)."
+        )
+    if rel_without_cwd and read_status == "missing":
+        return _force_ask(
+            f"Safety gate (flight-param-safety-gate): relative path '{path_val}' cannot be verified on disk "
+            "without workspace 'cwd'. Explicit human confirmation is required "
+            "('# PROPS-OFF' is documentary only and does not bypass this gate)."
         )
 
     unwaived: list[str] = []
     for target, snippet in pairs:
         findings = _scan_edit_pair(target, snippet, base_text)
-        if findings and not _has_props_off_waiver(snippet):
+        if findings:
             unwaived.extend(findings)
 
-    # Composed multi-edit check: catches split edits across Edits[] items.
+    # Composed multi-edit check: catches split/overlapping edits against original text offsets.
     if len(pairs) > 1:
-        all_waived = all(_has_props_off_waiver(snippet) for _, snippet in pairs)
         if base_text is not None:
-            composed = base_text
-            for target, snippet in pairs:
-                if target:
-                    composed = composed.replace(target, snippet)
-            comp_delta = _delta_findings(base_text, composed)
-            if comp_delta and not all_waived:
-                unwaived.extend(comp_delta)
+            composed, overlapping = _apply_simultaneous_edits(base_text, pairs)
+            if overlapping or composed is None:
+                unwaived.append("<overlapping-edits>")
+            else:
+                comp_delta = _delta_findings(base_text, composed)
+                if comp_delta:
+                    unwaived.extend(comp_delta)
         else:
             for i, (_, rep_i) in enumerate(pairs):
-                if _has_props_off_waiver(rep_i):
-                    continue
                 m = SAFETY_PARAM_NAME_RE.search(rep_i)
                 if not m:
                     continue
@@ -458,16 +497,10 @@ def _evaluate(raw_stdin: str) -> int:
 
     if unwaived:
         unique_findings = ", ".join(dict.fromkeys(unwaived))
-        return _emit(
-            {
-                "decision": "force_ask",
-                "reason": (
-                    f"Safety gate (flight-param-safety-gate): {target_path.name} disables pre-arm/safety checks "
-                    f"({unique_findings}) without a dedicated '# PROPS-OFF' comment in the same edit snippet. "
-                    "Confirm explicitly, or add a dedicated '# PROPS-OFF' (or '// PROPS-OFF') comment for "
-                    "props-off bench testing only."
-                ),
-            }
+        return _force_ask(
+            f"Safety gate (flight-param-safety-gate): {target_path.name} alters or disables pre-arm/safety checks "
+            f"({unique_findings}). Explicit human confirmation is required "
+            "('# PROPS-OFF' is documentary only and does not bypass this gate)."
         )
 
     return _allow()
