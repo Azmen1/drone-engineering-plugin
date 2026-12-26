@@ -307,7 +307,7 @@ def check_fixed_wing_vtol() -> None:
             bad_args, bp.returncode, bp.stderr
         )
 
-    # Wave 2 regression (P1-03): unified ISA density across all 4 engines at (0, 15C), (3000, 15C), (3000, 35C)
+    # Wave 3 regression (D-03 / Decision #2): unified local OAT ISA density parity < 1e-12 across all 4 engines
     def _load_mod(name: str, path: str) -> Any:
         sp = importlib.util.spec_from_file_location(name, path)
         assert sp is not None and sp.loader is not None
@@ -318,48 +318,58 @@ def check_fixed_wing_vtol() -> None:
     sim_s = str(ROOT / "skills/uav-flight-physics-sim/scripts/uav_physics_sim.py")
     bo_s = str(ROOT / "skills/powertrain-budget/scripts/battery_opt.py")
     pt_s = str(ROOT / "skills/powertrain-budget/scripts/powertrain_calc.py")
-    m_fw = _load_mod("_w2_fw", fw_script)
-    m_sim = _load_mod("_w2_sim", sim_s)
-    m_bo = _load_mod("_w2_bo", bo_s)
-    m_pt = _load_mod("_w2_pt", pt_s)
+    m_fw = _load_mod("_w3_fw", fw_script)
+    m_sim = _load_mod("_w3_sim", sim_s)
+    m_bo = _load_mod("_w3_bo", bo_s)
+    m_pt = _load_mod("_w3_pt", pt_s)
 
-    for alt_m, temp_c, exp_local_c in (
-        (0.0, 15.0, 15.0),
-        (3000.0, 15.0, -4.5),
-        (3000.0, 35.0, 15.5),
+    for alt_m, temp_c, mode_t, exp_local_c, exp_dev_c in (
+        (3000.0, None, "local_oat_c", -4.5, 0.0),
+        (3000.0, -4.5, "local_oat_c", -4.5, 0.0),
+        (3000.0, 15.5, "local_oat_c", 15.5, 20.0),
+        (3000.0, 35.0, "sea_level_isa_ref", 15.5, 20.0),
     ):
-        fw_isa = m_fw._compute_isa(alt_m, temp_c)
+        fw_isa = m_fw._compute_isa(alt_m, temp_c, temp_c_mode=mode_t)
         r_fw = fw_isa["rho_kg_m3"]
-        r_sim = m_sim.isa_air_density(alt_m, temp_c)
-        r_bo = m_bo.isa_air_density(alt_m, temp_c)
-        r_pt, _ = m_pt.isa_atmosphere(alt_m, temp_c)
+        r_sim = m_sim.isa_air_density(alt_m, temp_c, temp_c_mode=mode_t)
+        r_bo = m_bo.isa_air_density(alt_m, temp_c, temp_c_mode=mode_t)
+        r_pt, _ = m_pt.isa_atmosphere(alt_m, temp_c, temp_c_mode=mode_t)
         for label_r, val_r in (("sim", r_sim), ("bo", r_bo), ("pt", r_pt)):
-            assert abs(r_fw - val_r) < 1e-12, (alt_m, temp_c, label_r, r_fw, val_r)
-        assert abs(fw_isa["temp_local_c"] - exp_local_c) < 1e-9, (alt_m, temp_c, fw_isa)
-        assert fw_isa["temp_c_convention"] == "sea_level_reference_isa_lapse", fw_isa
+            assert abs(r_fw - val_r) < 1e-12, (alt_m, temp_c, mode_t, label_r, r_fw, val_r)
+        assert abs(fw_isa["temp_local_c"] - exp_local_c) < 1e-9, (alt_m, temp_c, mode_t, fw_isa)
+        assert abs(fw_isa["isa_deviation_c"] - exp_dev_c) < 1e-9, (alt_m, temp_c, mode_t, fw_isa)
+        assert fw_isa["temp_c_convention"] == mode_t, fw_isa
 
         # CLI JSON cross-check across all 4 scripts
+        fw_in_cfg = json.loads(fw_ex_raw)
+        fw_in_cfg["environment"].update({"altitude_m": alt_m, "temp_c": temp_c, "temp_c_mode": mode_t})
         fw_cli = parse_strict(
-            run_cmd([*py, fw_script, "analyze", "--preset", "fixed_wing_mapping", "--altitude-m", str(alt_m), "--temp-c", str(temp_c), "--json"]).stdout,
-            f"W2_fw_{alt_m}_{temp_c}",
+            run_cmd([*py, fw_script, "analyze", "--config", "-", "--json"], stdin_text=json.dumps(fw_in_cfg)).stdout,
+            f"W3_fw_{alt_m}_{temp_c}_{mode_t}",
         )["environment"]
         assert abs(fw_cli["temp_local_c"] - exp_local_c) < 1e-9, fw_cli
-        assert fw_cli["temp_c_convention"] == "sea_level_reference_isa_lapse", fw_cli
+        assert abs(fw_cli["isa_deviation_c"] - exp_dev_c) < 1e-9, fw_cli
+        assert fw_cli["temp_c_convention"] == mode_t, fw_cli
 
         sim_cfg_isa = m_sim.get_preset("quad")
-        sim_cfg_isa["environment"].update({"altitude_m": alt_m, "temp_c": temp_c})
+        sim_cfg_isa["environment"].update({"altitude_m": alt_m, "temp_c": temp_c, "temp_c_mode": mode_t})
         sim_cli_rho = json.loads(run_cmd([*py, sim_s, "trim", "--config", "-", "--json"], stdin_text=json.dumps(sim_cfg_isa)).stdout)["environment"]["rho_kg_m3"]
 
         bo_cfg_isa = json.loads(run_cmd([*py, bo_s, "example"]).stdout)
-        bo_cfg_isa["environment"].update({"altitude_m": alt_m, "temp_c": temp_c})
+        bo_cfg_isa["environment"].update({"altitude_m": alt_m, "temp_c": temp_c, "temp_c_mode": mode_t})
         bo_cli_rho = json.loads(run_cmd([*py, bo_s, "evaluate", "--config", "-", "--json"], stdin_text=json.dumps(bo_cfg_isa)).stdout)["environment"]["rho_kg_m3"]
 
         pt_cfg_isa = json.loads(run_cmd([*py, pt_s, "--example"]).stdout)
-        pt_cfg_isa.setdefault("environment", {}).update({"altitude_m": alt_m, "temp_c": temp_c})
+        pt_cfg_isa.setdefault("environment", {}).update({"altitude_m": alt_m, "temp_c": temp_c, "temp_c_mode": mode_t})
         pt_cli_rho = json.loads(run_cmd([*py, pt_s, "--config", "-", "--json"], stdin_text=json.dumps(pt_cfg_isa)).stdout)["environment"]["rho_kg_m3"]
 
         for label_c, cli_rho in (("sim", sim_cli_rho), ("bo", bo_cli_rho), ("pt", pt_cli_rho)):
-            assert abs(fw_cli["rho_kg_m3"] - cli_rho) < 1e-4, (alt_m, temp_c, label_c, fw_cli["rho_kg_m3"], cli_rho)
+            assert abs(fw_cli["rho_kg_m3"] - cli_rho) < 1e-4, (alt_m, temp_c, mode_t, label_c, fw_cli["rho_kg_m3"], cli_rho)
+
+    # Confirm (3000, 15.5) local_oat_c == (3000, 35.0) sea_level_isa_ref to < 1e-12
+    rho_local = m_fw._compute_isa(3000.0, 15.5, temp_c_mode="local_oat_c")["rho_kg_m3"]
+    rho_legacy = m_fw._compute_isa(3000.0, 35.0, temp_c_mode="sea_level_isa_ref")["rho_kg_m3"]
+    assert abs(rho_local - rho_legacy) < 1e-12, (rho_local, rho_legacy)
 
     # Wave 2 regression (P1-04): reject hover/transition override < avionics_power_w
     for ov_key in ("hover_power_elec_override_w", "transition_power_elec_override_w"):

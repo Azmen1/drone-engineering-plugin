@@ -9,15 +9,16 @@ import math
 import sys
 from typing import Any
 
+# Right-handed FRD body frame (+X Forward, +Y Right, +Z Down)
 EXAMPLE_COMPONENTS = [
     {"name": "Frame + Arms", "mass_g": 320.0, "x_mm": 0.0, "y_mm": 0.0, "z_mm": 0.0, "dims_mm": [220.0, 220.0, 12.0]},
-    {"name": "Motor+Prop M1_FR", "mass_g": 60.0, "x_mm": 106.0, "y_mm": 106.0, "z_mm": 18.0, "radius_mm": 14.0, "height_mm": 28.0},
-    {"name": "Motor+Prop M2_RL", "mass_g": 60.0, "x_mm": -106.0, "y_mm": -106.0, "z_mm": 18.0, "radius_mm": 14.0, "height_mm": 28.0},
-    {"name": "Motor+Prop M3_FL", "mass_g": 60.0, "x_mm": 106.0, "y_mm": -106.0, "z_mm": 18.0, "radius_mm": 14.0, "height_mm": 28.0},
-    {"name": "Motor+Prop M4_RR", "mass_g": 60.0, "x_mm": -106.0, "y_mm": 106.0, "z_mm": 18.0, "radius_mm": 14.0, "height_mm": 28.0},
-    {"name": "FC + ESC Stack", "mass_g": 45.0, "x_mm": 0.0, "y_mm": 0.0, "z_mm": 12.0, "dims_mm": [36.0, 36.0, 18.0]},
-    {"name": "6S Battery", "mass_g": 520.0, "x_mm": -10.0, "y_mm": 0.0, "z_mm": 32.0, "dims_mm": [135.0, 44.0, 38.0]},
-    {"name": "Front Camera/Gimbal", "mass_g": 160.0, "x_mm": 75.0, "y_mm": 0.0, "z_mm": -18.0, "dims_mm": [55.0, 50.0, 45.0]},
+    {"name": "Motor+Prop M1_FR", "mass_g": 60.0, "x_mm": 106.0, "y_mm": 106.0, "z_mm": -18.0, "radius_mm": 14.0, "height_mm": 28.0},
+    {"name": "Motor+Prop M2_RL", "mass_g": 60.0, "x_mm": -106.0, "y_mm": -106.0, "z_mm": -18.0, "radius_mm": 14.0, "height_mm": 28.0},
+    {"name": "Motor+Prop M3_FL", "mass_g": 60.0, "x_mm": 106.0, "y_mm": -106.0, "z_mm": -18.0, "radius_mm": 14.0, "height_mm": 28.0},
+    {"name": "Motor+Prop M4_RR", "mass_g": 60.0, "x_mm": -106.0, "y_mm": 106.0, "z_mm": -18.0, "radius_mm": 14.0, "height_mm": 28.0},
+    {"name": "FC + ESC Stack", "mass_g": 45.0, "x_mm": 0.0, "y_mm": 0.0, "z_mm": -12.0, "dims_mm": [36.0, 36.0, 18.0]},
+    {"name": "6S Battery", "mass_g": 520.0, "x_mm": -10.0, "y_mm": 0.0, "z_mm": -32.0, "dims_mm": [135.0, 44.0, 38.0]},
+    {"name": "Front Camera/Gimbal", "mass_g": 160.0, "x_mm": 75.0, "y_mm": 0.0, "z_mm": 18.0, "dims_mm": [55.0, 50.0, 45.0]},
 ]
 
 
@@ -110,6 +111,7 @@ def compute_cg(components: list[dict[str, Any]], wheelbase_mm: float | None = No
         )
 
     return {
+        "coordinate_frame": "FRD",
         "component_count": len(components),
         "total_mass_g": round(total_mass_g, 2),
         "cg_mm": {"x": round(cg_x, 2), "y": round(cg_y, 2), "z": round(cg_z, 2)},
@@ -137,6 +139,8 @@ def compute_arm(
     blades: int,
     hover_rpm: float | None = None,
     motor_torque_nm: float | None = None,
+    arm_torsion_nm: float | None = None,
+    shear_strength_mpa: float | None = None,
 ) -> dict[str, Any]:
     if length_mm <= 0 or thrust_max_g <= 0 or load_factor <= 0 or e_gpa <= 0 or strength_mpa <= 0:
         raise ValueError("Dimensions, loads, modulus, and strength must be > 0")
@@ -152,12 +156,20 @@ def compute_arm(
         raise ValueError("max_rpm must be > 0")
     if hover_rpm is not None and max_rpm is not None and hover_rpm > max_rpm:
         raise ValueError("hover_rpm must be <= max_rpm")
+    if shear_strength_mpa is not None and (not math.isfinite(shear_strength_mpa) or shear_strength_mpa <= 0.0):
+        raise ValueError("shear_strength_mpa must be finite and > 0")
 
     l_m = length_mm / 1000.0
     e_pa = e_gpa * 1e9
-    torque_val = float(motor_torque_nm) if motor_torque_nm is not None else 0.0
-    if torque_val < 0.0:
-        raise ValueError("motor_torque_nm must be >= 0")
+    motor_torque_val = float(motor_torque_nm) if motor_torque_nm is not None else 0.0
+    torsion_val = float(arm_torsion_nm) if arm_torsion_nm is not None else 0.0
+    if not math.isfinite(motor_torque_val) or motor_torque_val < 0.0:
+        raise ValueError("motor_torque_nm must be finite and >= 0")
+    if not math.isfinite(torsion_val) or torsion_val < 0.0:
+        raise ValueError("arm_torsion_nm must be finite and >= 0")
+
+    t_design_nm = torsion_val * load_factor
+    m_horiz_nm = motor_torque_val * load_factor
 
     if section == "tube":
         if od_mm is None or od_mm <= 0:
@@ -168,11 +180,13 @@ def compute_arm(
         r_i = (id_mm / 1000.0) / 2.0
         area_m2 = math.pi * (r_o**2 - r_i**2)
         inertia_m4 = (math.pi / 4.0) * (r_o**4 - r_i**4)
+        inertia_horiz_m4 = inertia_m4
         j_polar_m4 = 2.0 * inertia_m4
         if not (math.isfinite(inertia_m4) and inertia_m4 > 0.0 and math.isfinite(j_polar_m4) and j_polar_m4 > 0.0):
             raise ValueError("Tube section geometry underflowed/overflowed second moment of area.")
         c_m = r_o
-        tau_mpa = ((torque_val * r_o / j_polar_m4) / 1e6) if torque_val > 0.0 else 0.0
+        c_horiz_m = r_o
+        tau_mpa = ((t_design_nm * r_o / j_polar_m4) / 1e6) if t_design_nm > 0.0 else 0.0
     elif section == "rect":
         if width_mm is None or height_mm is None or width_mm <= 0 or height_mm <= 0:
             raise ValueError("--width-mm and --height-mm must be > 0 for rect section")
@@ -180,18 +194,20 @@ def compute_arm(
         h_m = height_mm / 1000.0
         area_m2 = b_m * h_m
         inertia_m4 = (b_m * (h_m**3)) / 12.0
-        if not (math.isfinite(inertia_m4) and inertia_m4 > 0.0):
+        inertia_horiz_m4 = (h_m * (b_m**3)) / 12.0
+        if not (math.isfinite(inertia_m4) and inertia_m4 > 0.0 and math.isfinite(inertia_horiz_m4) and inertia_horiz_m4 > 0.0):
             raise ValueError("Rectangular section geometry underflowed/overflowed second moment of area.")
         c_m = h_m / 2.0
+        c_horiz_m = b_m / 2.0
         a_long, b_short = max(b_m, h_m), min(b_m, h_m)
         # Saint-Venant max torsional shear stress for solid rectangular section
-        if torque_val > 0.0:
+        if t_design_nm > 0.0:
             ratio = b_short / a_long
             c1 = 1.0 / (3.0 + 1.8 * ratio)
             denom_t = c1 * a_long * (b_short**2)
             if not (math.isfinite(denom_t) and denom_t > 0.0):
                 raise ValueError("Rectangular section geometry underflowed/overflowed torsional modulus.")
-            tau_mpa = (torque_val / denom_t) / 1e6
+            tau_mpa = (t_design_nm / denom_t) / 1e6
         else:
             tau_mpa = 0.0
     else:
@@ -200,7 +216,12 @@ def compute_arm(
     f_1x_n = (thrust_max_g / 1000.0) * 9.80665
     f_design_n = f_1x_n * load_factor
     moment_nm = f_design_n * l_m
-    stress_mpa = (moment_nm * c_m / inertia_m4) / 1e6
+    sigma_vert_mpa = (moment_nm * c_m / inertia_m4) / 1e6
+    sigma_horiz_mpa = ((m_horiz_nm * c_horiz_m / inertia_horiz_m4) / 1e6) if m_horiz_nm > 0.0 else 0.0
+    if section == "tube":
+        stress_mpa = math.hypot(sigma_vert_mpa, sigma_horiz_mpa)
+    else:
+        stress_mpa = sigma_vert_mpa + sigma_horiz_mpa
     if not (math.isfinite(stress_mpa) and stress_mpa > 0.0):
         raise ValueError("Computed bending stress is non-positive or non-finite.")
     safety_factor = strength_mpa / stress_mpa
@@ -211,6 +232,7 @@ def compute_arm(
     if not (math.isfinite(von_mises_mpa) and von_mises_mpa > 0.0):
         raise ValueError("Computed von Mises stress is non-positive or non-finite.")
     safety_factor_vm = strength_mpa / von_mises_mpa
+    safety_factor_shear = (shear_strength_mpa / tau_mpa) if (shear_strength_mpa is not None and tau_mpa > 0.0) else None
 
     # Rayleigh-Ritz 1st bending frequency of cantilever beam with tip mass
     m_beam_kg = area_m2 * l_m * (density_gcc * 1000.0)
@@ -232,8 +254,15 @@ def compute_arm(
             )
     if safety_factor < 2.0:
         warnings.append(f"Safety factor {safety_factor:.2f} < 2.0 recommended minimum.")
-    if torque_val > 0.0 and safety_factor_vm < 2.0:
-        warnings.append(f"Combined bending+torsion von Mises SF {safety_factor_vm:.2f} < 2.0 recommended minimum.")
+    if torsion_val > 0.0:
+        warnings.append(
+            "von Mises criterion assumes isotropic ductile material and is not conservative for anisotropic CFRP/composite arms; "
+            "verify torsional shear against composite shear allowable (--shear-strength-mpa) or Tsai-Wu criteria."
+        )
+        if safety_factor_vm < 2.0:
+            warnings.append(f"Combined bending+torsion von Mises SF {safety_factor_vm:.2f} < 2.0 recommended minimum.")
+        if safety_factor_shear is not None and safety_factor_shear < 2.0:
+            warnings.append(f"Torsional shear SF {safety_factor_shear:.2f} < 2.0 recommended minimum.")
     if tip_deflection_mm > 0.03 * length_mm:
         warnings.append(f"Peak tip deflection {tip_deflection_mm:.2f} mm exceeds 3% of arm length.")
 
@@ -284,10 +313,17 @@ def compute_arm(
         "excitation": excitation,
         "warnings": warnings,
     }
-    if torque_val > 0.0:
+    if motor_torque_val > 0.0:
+        result["horizontal_bending_moment_nm"] = round(m_horiz_nm, 2)
+        result["vertical_bending_stress_mpa"] = round(sigma_vert_mpa, 2)
+        result["horizontal_bending_stress_mpa"] = round(sigma_horiz_mpa, 2)
+    if torsion_val > 0.0:
+        result["design_torsion_nm"] = round(t_design_nm, 2)
         result["torsional_shear_mpa"] = round(tau_mpa, 2)
         result["von_mises_mpa"] = round(von_mises_mpa, 2)
         result["safety_factor_vm"] = round(safety_factor_vm, 2)
+        if safety_factor_shear is not None:
+            result["safety_factor_shear"] = round(safety_factor_shear, 2)
     result.update(tube_meta)
     return result
 
@@ -352,7 +388,9 @@ def main() -> int:
     p_arm.add_argument("--density-gcc", type=float, default=1.55, help="Arm density in g/cm^3 (default 1.55).")
     p_arm.add_argument("--hover-rpm", type=float, help="Optional hover motor RPM for operating-band resonance check.")
     p_arm.add_argument("--max-rpm", type=float, help="Optional max motor RPM for resonance margin check.")
-    p_arm.add_argument("--motor-torque-nm", type=float, help="Optional motor reaction torque (N·m) for torsional/von Mises check.")
+    p_arm.add_argument("--motor-torque-nm", type=float, help="Optional motor yaw reaction torque (N·m) for in-plane horizontal bending check (factored by load_factor).")
+    p_arm.add_argument("--arm-torsion-nm", type=float, help="Optional axial arm torsion (N·m) for torsional shear / von Mises check (factored by load_factor).")
+    p_arm.add_argument("--shear-strength-mpa", type=float, help="Optional material/composite shear allowable (MPa) for torsional shear SF.")
     p_arm.add_argument("--blades", type=int, default=2)
     p_arm.add_argument("--json", action="store_true", help="Output result as JSON.")
 
@@ -421,6 +459,8 @@ def main() -> int:
             blades=args.blades,
             hover_rpm=args.hover_rpm,
             motor_torque_nm=args.motor_torque_nm,
+            arm_torsion_nm=args.arm_torsion_nm,
+            shear_strength_mpa=args.shear_strength_mpa,
         ))
         _ensure_finite_json(res, "result")
         if args.json:
@@ -430,9 +470,15 @@ def main() -> int:
             if "wall_thickness_mm" in res:
                 print(f"Tube Wall   : t={res['wall_thickness_mm']} mm | D/t={res['d_over_t']}")
             print(f"Design Load : {res['design_load_n']} N | Moment: {res['bending_moment_nm']} N·m")
+            if "horizontal_bending_stress_mpa" in res:
+                print(
+                    f"In-Plane    : M_horiz={res['horizontal_bending_moment_nm']} N·m | "
+                    f"Sigma_v={res['vertical_bending_stress_mpa']} MPa | Sigma_h={res['horizontal_bending_stress_mpa']} MPa"
+                )
             print(f"Peak Stress : {res['peak_stress_mpa']} MPa | Safety Factor: {res['safety_factor']}")
             if "von_mises_mpa" in res:
-                print(f"Torsion/VM  : Tau={res['torsional_shear_mpa']} MPa | VM={res['von_mises_mpa']} MPa | SF_vm={res['safety_factor_vm']}")
+                sh_str = f" | SF_shear={res['safety_factor_shear']}" if "safety_factor_shear" in res else ""
+                print(f"Torsion/VM  : T_des={res['design_torsion_nm']} N·m | Tau={res['torsional_shear_mpa']} MPa | VM={res['von_mises_mpa']} MPa | SF_vm={res['safety_factor_vm']}{sh_str}")
             print(f"Deflection  : {res['tip_deflection_mm']} mm (1x={res['static_1x_deflection_mm']} mm) | 1st Natural Freq: {res['natural_freq_hz']} Hz")
             if res["excitation"]:
                 parts = [f"{k}={v} Hz" for k, v in res["excitation"].items()]

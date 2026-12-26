@@ -56,7 +56,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "architecture": "fixed_wing",
         "environment": {
             "altitude_m": 0.0,
-            "temp_c": 15.0,
+            "temp_c": None,
             "headwind_ms": 0.0,
         },
         "airframe": {
@@ -117,7 +117,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "architecture": "quadplane",
         "environment": {
             "altitude_m": 0.0,
-            "temp_c": 15.0,
+            "temp_c": None,
             "headwind_ms": 0.0,
         },
         "airframe": {
@@ -453,29 +453,49 @@ def _resolve_wing_geometry(af: dict[str, Any]) -> tuple[float, float, float, flo
     return b, s, ar, mac_m
 
 
-def _compute_isa(altitude_m: float, temp_c: float) -> dict[str, Any]:
-    """Compute ISA troposphere properties using sea-level reference temp_c.
+VALID_TEMP_MODES = ("local_oat_c", "sea_level_isa_ref")
 
-    Matches uav_physics_sim.py, battery_opt.py, and powertrain_calc.py:
-    T_local = max(180.0, (273.15 + temp_c) - 0.0065 * h),
-    P = 101325.0 * (1.0 - 0.0065 * h / 288.15) ** 5.25588.
+
+def _compute_isa(
+    altitude_m: float,
+    temp_c: float | None = None,
+    *,
+    temp_c_mode: str = "local_oat_c",
+) -> dict[str, Any]:
+    """Compute ISA troposphere properties.
+
+    - temp_c_mode="local_oat_c" (default): temp_c is local OAT (deg C); when None,
+      uses standard ISA local temperature 15.0 - 0.0065 * h.
+    - temp_c_mode="sea_level_isa_ref" (legacy opt-in): temp_c is sea-level reference
+      temperature (deg C) and applies -0.0065 K/m lapse rate.
     """
+    if temp_c_mode not in VALID_TEMP_MODES:
+        raise ValueError(f"environment.temp_c_mode must be one of {VALID_TEMP_MODES}, got {temp_c_mode!r}.")
     if not (-500.0 <= altitude_m <= 11000.0):
         raise ValueError(f"environment.altitude_m must be in [-500, 11000] m, got {altitude_m}.")
-    if not (-60.0 <= temp_c <= 60.0):
+    if temp_c is not None and not (-60.0 <= temp_c <= 60.0):
         raise ValueError(f"environment.temp_c must be in [-60, 60] C, got {temp_c}.")
-    temp_k = max(ISA_TEMP_MIN_K, (273.15 + temp_c) - LAPSE_K_PER_M * altitude_m)
+    t_isa_c = 15.0 - LAPSE_K_PER_M * altitude_m
+    if temp_c_mode == "local_oat_c":
+        t_local_raw = t_isa_c if temp_c is None else float(temp_c)
+        temp_k = max(ISA_TEMP_MIN_K, 273.15 + t_local_raw)
+    else:
+        t_sl_c = 15.0 if temp_c is None else float(temp_c)
+        temp_k = max(ISA_TEMP_MIN_K, (273.15 + t_sl_c) - LAPSE_K_PER_M * altitude_m)
     base = 1.0 - (LAPSE_K_PER_M * altitude_m) / T0_K
     if base <= 0.0:
         raise ValueError(f"Invalid ISA base for altitude_m={altitude_m}.")
     pressure_pa = P0_PA * (base ** ISA_PRESSURE_EXP)
     rho_kg_m3 = pressure_pa / (R_AIR * temp_k)
     mu_pa_s = MU_REF * ((temp_k / T_REF_SUTH) ** 1.5) * ((T_REF_SUTH + S_SUTH) / (temp_k + S_SUTH))
+    temp_local_c = temp_k - 273.15
+    isa_deviation_c = temp_local_c - t_isa_c
     return {
         "altitude_m": altitude_m,
         "temp_c": temp_c,
-        "temp_local_c": temp_k - 273.15,
-        "temp_c_convention": "sea_level_reference_isa_lapse",
+        "temp_local_c": temp_local_c,
+        "isa_deviation_c": isa_deviation_c,
+        "temp_c_convention": temp_c_mode,
         "pressure_pa": pressure_pa,
         "rho_kg_m3": rho_kg_m3,
         "mu_pa_s": mu_pa_s,
@@ -550,9 +570,11 @@ def _validate_and_analyze(cfg: dict[str, Any]) -> dict[str, Any]:
 
     env_cfg = _as_dict(cfg.get("environment", {}), "environment")
     altitude_m = _as_float(env_cfg.get("altitude_m", 0.0), "environment.altitude_m")
-    temp_c = _as_float(env_cfg.get("temp_c", 15.0), "environment.temp_c")
+    raw_temp = env_cfg.get("temp_c")
+    temp_c = _as_float(raw_temp, "environment.temp_c") if raw_temp is not None else None
+    temp_c_mode = str(env_cfg.get("temp_c_mode") or "local_oat_c")
     headwind_ms = _as_nonneg_float(env_cfg.get("headwind_ms", 0.0), "environment.headwind_ms")
-    isa = _compute_isa(altitude_m, temp_c)
+    isa = _compute_isa(altitude_m, temp_c, temp_c_mode=temp_c_mode)
     rho = isa["rho_kg_m3"]
     mu = isa["mu_pa_s"]
 
@@ -1592,8 +1614,8 @@ def _format_analyze_text(res: dict[str, Any]) -> str:
     lines = [
         f"=== Fixed-Wing / VTOL Analysis ({res['architecture']}) — Verdict: {res['verdict']} ===",
         f"Config: {res['name']}",
-        f"Env: alt={_fmt_f(res['environment']['altitude_m'], 0)} m | temp_sl={_fmt_f(res['environment']['temp_c'], 1)} C "
-        f"(OAT={_fmt_f(res['environment']['temp_local_c'], 1)} C) | "
+        f"Env: alt={_fmt_f(res['environment']['altitude_m'], 0)} m | OAT={_fmt_f(res['environment']['temp_local_c'], 1)} C "
+        f"(ISA{_fmt_f(res['environment']['isa_deviation_c'], 1, signed=True)} C) | "
         f"rho={res['environment']['rho_kg_m3']:.4f} kg/m3 | headwind={_fmt_f(res['environment']['headwind_ms'], 2)} m/s",
         f"Wing: m={g['mass_kg']:.2f} kg ({g['weight_n']:.2f} N) | b={g['wingspan_m']:.3f} m | "
         f"S={g['wing_area_m2']:.3f} m2 | AR={g['aspect_ratio']:.2f} | W/S={g['wing_loading_n_m2']:.2f} N/m2",
@@ -1694,7 +1716,7 @@ def _add_shared_input_args(p: argparse.ArgumentParser, include_arch: bool = True
         "--temp-c",
         type=float,
         default=None,
-        help="Sea-level reference temperature in C (ISA lapse -6.5 C/km applied with altitude).",
+        help="Local outside air temperature (OAT) in C; omit/null for standard ISA (15 - 6.5 C/km).",
     )
     p.add_argument("--delta-cd0-boom", type=float, default=None)
     p.add_argument("--delta-cd0-lift-rotors", type=float, default=None)

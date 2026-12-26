@@ -26,7 +26,7 @@ CELL_CRIT_V = {"lipo": 3.30, "lihv": 3.35, "liion": 2.80}
 def make_quad_preset() -> dict[str, Any]:
     return {
         "name": "7-inch 6S X-Quad (Mapping/Inspection)",
-        "environment": {"altitude_m": 100.0, "temp_c": 22.0},
+        "environment": {"altitude_m": 100.0, "temp_c": None},
         "airframe": {
             "wheelbase_mm": 310.0,
             "cd_area_front_m2": 0.022,
@@ -173,26 +173,80 @@ def get_preset(name: str) -> dict[str, Any]:
     raise ValueError(f"Unknown preset '{name}'")
 
 
-def isa_air_density(altitude_m: float, temp_c: float) -> float:
-    """Return ISA troposphere air density (kg/m^3).
+VALID_TEMP_MODES = ("local_oat_c", "sea_level_isa_ref")
 
-    Convention: temp_c is the sea-level reference temperature (deg C); local
-    static temperature applies the -0.0065 K/m lapse rate (clamped at >= 180.0 K)
-    with barometric base (1.0 - 0.0065 * h / 288.15) ** 5.25588.
+
+def _resolve_isa(
+    altitude_m: float,
+    temp_c: float | None = None,
+    *,
+    temp_c_mode: str = "local_oat_c",
+) -> tuple[float, float, float, float]:
+    """Return (rho_kg_m3, a_sound_ms, temp_local_c, isa_deviation_c) for ISA troposphere.
+
+    Convention:
+    - temp_c_mode="local_oat_c" (default): temp_c is local OAT (deg C); when None,
+      uses standard ISA local temperature 15.0 - 0.0065 * h.
+    - temp_c_mode="sea_level_isa_ref" (legacy opt-in): temp_c is sea-level reference
+      temperature (deg C) and applies -0.0065 K/m lapse rate.
     """
+    if temp_c_mode not in VALID_TEMP_MODES:
+        raise ValueError(f"environment.temp_c_mode must be one of {VALID_TEMP_MODES}, got {temp_c_mode!r}.")
     lapse = 0.0065
     h = max(-500.0, min(11000.0, altitude_m))
-    t_sl = 273.15 + temp_c
-    t_h = max(180.0, t_sl - lapse * h)
+    t_isa_c = 15.0 - lapse * h
+    if temp_c_mode == "local_oat_c":
+        t_local_raw = t_isa_c if temp_c is None else float(temp_c)
+        t_h = max(180.0, 273.15 + t_local_raw)
+    else:
+        t_sl_c = 15.0 if temp_c is None else float(temp_c)
+        t_h = max(180.0, (273.15 + t_sl_c) - lapse * h)
     p_h = 101325.0 * ((1.0 - lapse * h / 288.15) ** 5.25588)
-    return p_h / (287.058 * t_h)
+    rho = p_h / (287.058 * t_h)
+    a_sound = math.sqrt(1.4 * 287.058 * t_h)
+    temp_local_c = t_h - 273.15
+    isa_deviation_c = temp_local_c - t_isa_c
+    return rho, a_sound, temp_local_c, isa_deviation_c
 
 
-def speed_of_sound(altitude_m: float, temp_c: float) -> float:
-    lapse = 0.0065
-    h = max(-500.0, min(11000.0, altitude_m))
-    t_h = max(180.0, (273.15 + temp_c) - lapse * h)
-    return math.sqrt(1.4 * 287.058 * t_h)
+def isa_air_density(
+    altitude_m: float,
+    temp_c: float | None = None,
+    *,
+    temp_c_mode: str = "local_oat_c",
+) -> float:
+    """Return ISA troposphere air density (kg/m^3)."""
+    rho, _, _, _ = _resolve_isa(altitude_m, temp_c, temp_c_mode=temp_c_mode)
+    return rho
+
+
+def speed_of_sound(
+    altitude_m: float,
+    temp_c: float | None = None,
+    *,
+    temp_c_mode: str = "local_oat_c",
+) -> float:
+    """Return ISA troposphere speed of sound (m/s)."""
+    _, a_sound, _, _ = _resolve_isa(altitude_m, temp_c, temp_c_mode=temp_c_mode)
+    return a_sound
+
+
+def _solve_bus_voltage(v_oc: float, r_pack: float, p_load: float) -> tuple[float, float, bool]:
+    """Solve R_pack * I^2 - V_oc * I + P_load = 0 via Citardauq formula.
+
+    Returns (v_bus_v, i_bat_a, collapsed).
+    """
+    if p_load <= 0.0:
+        return (v_oc, 0.0, False)
+    if r_pack <= 0.0:
+        return (v_oc, p_load / v_oc, False)
+    disc = v_oc * v_oc - 4.0 * r_pack * p_load
+    if disc < 0.0:
+        return (0.0, 0.0, True)
+    sqrt_disc = math.sqrt(disc)
+    i_bat = (2.0 * p_load) / (v_oc + sqrt_disc)
+    v_bus = 0.5 * (v_oc + sqrt_disc)
+    return (v_bus, i_bat, False)
 
 
 def _self_inertia_kg_m2(comp: dict[str, Any], m_kg: float) -> tuple[float, float, float]:
@@ -278,8 +332,8 @@ def compute_mass_properties(
         items.append(pl_item)
 
     total_g = sum(float(c["mass_g"]) for c in items)
-    if total_g <= 0.0:
-        raise ValueError("Total mass must be > 0")
+    if total_g < 1e-9:
+        raise ValueError("Total mass must be >= 1e-9 g.")
 
     cg_x = sum(float(c["mass_g"]) * float(c["x_mm"]) for c in items) / total_g
     cg_y = sum(float(c["mass_g"]) * float(c["y_mm"]) for c in items) / total_g
@@ -303,9 +357,10 @@ def compute_mass_properties(
 
     xy_off_mm = math.hypot(cg_x, cg_y)
     wb_mm = _opt_num(cfg.get("airframe") or {}, "wheelbase_mm", 300.0)
+    raw_auw_kg = total_g / 1000.0
     return {
-        "auw_g": round(total_g, 2),
-        "auw_kg": round(total_g / 1000.0, 4),
+        "auw_g": round(total_g, 2) if total_g >= 1.0 else total_g,
+        "auw_kg": round(raw_auw_kg, 6) if total_g >= 1.0 else raw_auw_kg,
         "payload_g": round(pl_mass, 2),
         "cg_mm": {"x": round(cg_x, 2), "y": round(cg_y, 2), "z": round(cg_z, 2)},
         "xy_offset_mm": round(xy_off_mm, 2),
@@ -359,8 +414,9 @@ def compute_wake_interference(
             d_xy = math.hypot(xi - xj, yi - yj)
             dz = abs(zi - zj)
 
-            # 1. Coplanar lateral tip clearance (count once cleanly via tip gap ratio)
-            if dz < 0.25 * prop_diam_m:
+            # 1. Coplanar lateral tip clearance (exclude coaxial pairs stacked vertically)
+            is_coax_pair = (dz >= 0.05 * prop_diam_m) and (d_xy < prop_diam_m) and (circle_overlap_fraction(d_xy, r_prop) > 0.05)
+            if (not is_coax_pair) and dz < 0.25 * prop_diam_m:
                 tip_gap_ratio = (d_xy - prop_diam_m) / prop_diam_m
                 min_tip_gap_ratio = min(min_tip_gap_ratio, tip_gap_ratio)
                 if tip_gap_ratio < 0.0 and dz < 0.08 * prop_diam_m:
@@ -412,11 +468,17 @@ def compute_wake_interference(
 
 
 def solve_glauert_vi(v_h: float, v_air: float, alpha_rad: float) -> float:
+    if alpha_rad < -1e-9:
+        raise ValueError(
+            f"Negative disk angle of attack alpha_rad={alpha_rad:.4f} enters descent/VRS/autorotation regime "
+            "outside Glauert normal-working-state model."
+        )
+    alpha_eff = 0.0 if alpha_rad < 0.0 else alpha_rad
     if v_h <= 1e-6:
         return 0.0
     if v_air <= 1e-3:
         return v_h
-    sin_a = math.sin(alpha_rad)
+    sin_a = math.sin(alpha_eff)
     v_i = v_h
     vh4 = v_h**4
     v2 = v_air**2
@@ -472,13 +534,20 @@ def rotor_aero_and_motor(
     v_tip = omega * radius_m
     tip_mach = v_tip / max(1.0, a_sound)
 
+    if alpha_rad < -1e-9:
+        raise ValueError(
+            f"Negative disk angle of attack alpha_rad={alpha_rad:.4f} enters descent/VRS/autorotation regime "
+            "outside Glauert normal-working-state model."
+        )
+    alpha_eff = 0.0 if alpha_rad < 0.0 else alpha_rad
     v_h = math.sqrt(thrust_n / (2.0 * rho * area)) if thrust_n > 0.0 else 0.0
-    v_i = solve_glauert_vi(v_h, v_air, alpha_rad)
+    v_i = solve_glauert_vi(v_h, v_air, alpha_eff)
     mu = (v_par / v_tip) if v_tip > 1.0 else 0.0
 
     p_ind = kappa_ind * kappa_wake * thrust_n * v_i
+    p_axial = thrust_n * max(0.0, v_air * math.sin(alpha_eff))
     p_prof = rho * area * (v_tip**3) * (solidity * cd0 / 8.0) * (1.0 + 4.65 * (mu**2))
-    p_shaft = p_ind + p_prof
+    p_shaft = p_ind + p_axial + p_prof
     torque_nm = (p_shaft / omega) if omega > 1.0 else 0.0
 
     kv = float(mot["kv"])
@@ -503,6 +572,7 @@ def rotor_aero_and_motor(
         "rpm": round(rpm, 0),
         "tip_mach": round(tip_mach, 3),
         "v_i_ms": round(v_i, 2),
+        "p_axial_w": round(p_axial, 2),
         "p_shaft_w": round(p_shaft, 2),
         "torque_nm": round(torque_nm, 4),
         "current_a": round(current_a, 2),
@@ -663,6 +733,8 @@ def validate_cfg(cfg: dict[str, Any]) -> None:
             _as_num(env["altitude_m"], "environment.altitude_m")
         if env.get("temp_c") is not None:
             _as_num(env["temp_c"], "environment.temp_c")
+        if env.get("temp_c_mode") is not None and env.get("temp_c_mode") not in VALID_TEMP_MODES:
+            raise ValueError(f"environment.temp_c_mode must be one of {VALID_TEMP_MODES}, got {env['temp_c_mode']!r}.")
 
     if "payload" in cfg and cfg["payload"] is not None:
         pl = _require_dict(cfg["payload"], "payload")
@@ -740,7 +812,7 @@ def validate_cfg(cfg: dict[str, Any]) -> None:
 
 def solve_static_trim(
     cfg: dict[str, Any],
-    airspeed_ms: float = 0.0,
+    airspeed_ms: float | None = None,
     wind_ms: float = 0.0,
     wind_dir_deg: float = 0.0,
     altitude_m: float | None = None,
@@ -753,9 +825,19 @@ def solve_static_trim(
     validate_cfg(cfg)
     env = cfg.get("environment") or {}
     alt = float(altitude_m if altitude_m is not None else _opt_num(env, "altitude_m", 0.0))
-    temp_c = _opt_num(env, "temp_c", 20.0)
-    rho = isa_air_density(alt, temp_c)
-    a_sound = speed_of_sound(alt, temp_c)
+    temp_c = env.get("temp_c")
+    temp_c_f = None if temp_c is None else float(temp_c)
+    temp_c_mode = str(env.get("temp_c_mode") or "local_oat_c")
+    rho, a_sound, temp_local_c, isa_deviation_c = _resolve_isa(alt, temp_c_f, temp_c_mode=temp_c_mode)
+    env_out = {
+        "altitude_m": alt,
+        "temp_c": temp_c_f,
+        "temp_local_c": round(temp_local_c, 2),
+        "isa_deviation_c": round(isa_deviation_c, 2),
+        "temp_c_convention": temp_c_mode,
+        "rho_kg_m3": round(rho, 4),
+        "speed_of_sound_ms": round(a_sound, 2),
+    }
 
     mass_props = compute_mass_properties(cfg, payload_g, payload_x_mm, payload_y_mm)
     weight_n = mass_props["auw_kg"] * G_ACCEL
@@ -778,7 +860,7 @@ def solve_static_trim(
             "verdict": "INFEASIBLE",
             "reason": "No active rotors enabled.",
             "mass": mass_props,
-            "environment": {"altitude_m": alt, "temp_c": temp_c, "rho_kg_m3": round(rho, 4), "speed_of_sound_ms": round(a_sound, 2)},
+            "environment": env_out,
             "aero": {"groundspeed_ms": 0.0, "airspeed_ms": 0.0, "wind_ms": round(wind_ms, 2), "air_rel_ms": 0.0, "drag_n": 0.0, "tilt_deg": 0.0},
             "wake_interference": compute_wake_interference([], 0.1, (0.0, 0.0, 0.0), 1.0, 0.0),
             "rotors": [],
@@ -789,11 +871,21 @@ def solve_static_trim(
     # wind_dir_deg = 0 -> headwind blowing toward -X (from North), increasing relative airspeed along +X.
     if wind_ms < 0.0:
         raise ValueError("wind_ms must be >= 0.")
-    v_gnd = float(groundspeed_ms) if groundspeed_ms is not None else float(airspeed_ms)
+    if airspeed_ms is not None and groundspeed_ms is not None:
+        raise ValueError("Specify at most one of airspeed_ms or groundspeed_ms, not both.")
     w_rad = math.radians(wind_dir_deg)
-    vx_air = v_gnd + wind_ms * math.cos(w_rad)
-    vy_air = wind_ms * math.sin(w_rad)
-    v_air_xy = math.hypot(vx_air, vy_air)
+    if airspeed_ms is not None:
+        if airspeed_ms < 0.0:
+            raise ValueError("airspeed_ms must be >= 0.")
+        vx_air = float(airspeed_ms)
+        vy_air = 0.0
+        v_air_xy = abs(vx_air)
+        v_gnd = math.hypot(vx_air - wind_ms * math.cos(w_rad), -wind_ms * math.sin(w_rad))
+    else:
+        v_gnd = float(groundspeed_ms) if groundspeed_ms is not None else 0.0
+        vx_air = v_gnd + wind_ms * math.cos(w_rad)
+        vy_air = wind_ms * math.sin(w_rad)
+        v_air_xy = math.hypot(vx_air, vy_air)
 
     af = cfg["airframe"]
     pl = cfg.get("payload") or {}
@@ -819,22 +911,22 @@ def solve_static_trim(
         drag_n = 0.5 * rho * cda_eff * (v_air_xy**2)
         t_total_req = math.hypot(weight_n, drag_n)
         if v_air_xy > 1e-6:
-            pitch_rad = -math.atan2(drag_n * (vx_air / v_air_xy), weight_n)
-            roll_rad = math.atan2(drag_n * (vy_air / v_air_xy), weight_n)
+            d_x = drag_n * (vx_air / v_air_xy)
+            d_y = drag_n * (vy_air / v_air_xy)
+            pitch_rad = -math.atan2(d_x, weight_n)
+            roll_rad = math.atan2(d_y, math.hypot(weight_n, d_x))
         else:
             pitch_rad = 0.0
             roll_rad = 0.0
 
     tilt_deg = math.degrees(math.atan2(drag_n, weight_n))
-    # Air velocity in body FRD frame (rotating horizontal air vector by pitch/roll)
-    v_par = v_air_xy * math.cos(math.radians(tilt_deg))
-    v_perp = v_air_xy * math.sin(math.radians(tilt_deg))  # downward flow through tilted rotor disk
+    # Air velocity in body FRD frame via exact ZYX Euler rotation
+    rot_trim = euler_zyx_to_rot(roll_rad, pitch_rad, 0.0)
+    v_rel_b = mat_t_vec(rot_trim, (vx_air, vy_air, 0.0))
+    v_par = math.hypot(v_rel_b[0], v_rel_b[1])
+    v_perp = max(0.0, -v_rel_b[2])  # downward flow through tilted rotor disk
     alpha_rad = math.radians(tilt_deg)
-    v_air_body = (
-        vx_air * math.cos(pitch_rad),
-        vy_air * math.cos(roll_rad),
-        v_perp,
-    )
+    v_air_body = (v_rel_b[0], v_rel_b[1], v_perp)
 
     diam_m = float(cfg["propeller"]["diameter_in"]) * 0.0254
     area_disk = math.pi * (diam_m / 2.0) ** 2
@@ -867,9 +959,12 @@ def solve_static_trim(
     c_tau_ref = (ref_aero["torque_nm"] / t_nom_each) if t_nom_each > 1e-6 else 0.015
     c_tau_list = [c_tau_ref] * len(active_rotors)
 
-    # Coupled outer fixed-point loop: per-rotor c_tau_i (yaw balance under coaxial/asymmetric wake) + bus voltage sag
+    # Coupled outer fixed-point loop: per-rotor c_tau_i (yaw balance under coaxial/asymmetric wake) + closed-form Citardauq bus sag
     v_bus_nom = v_oc_nom
     v_bus_low = v_oc_low
+    nom_collapsed = False
+    low_collapsed = False
+    i_tot = 0.0
     rotor_rows: list[dict[str, Any]] = []
     thrusts_n: list[float] | None = None
     alloc_err: str | None = None
@@ -903,10 +998,8 @@ def solve_static_trim(
                 new_c_tau.append(c_tau_list[idx])
         c_tau_list = new_c_tau
         p_tot_w = sum(rr["p_elec_w"] for rr in rotor_rows) + p_av_w
-        i_bat_nom = p_tot_w / v_bus_nom
-        i_bat_low = p_tot_w / v_bus_low
-        v_bus_nom = max(1.0, v_oc_nom - i_bat_nom * pack_ir)
-        v_bus_low = max(1.0, v_oc_low - i_bat_low * pack_ir)
+        v_bus_nom, i_tot, nom_collapsed = _solve_bus_voltage(v_oc_nom, pack_ir, p_tot_w)
+        v_bus_low, _, low_collapsed = _solve_bus_voltage(v_oc_low, pack_ir, p_tot_w)
 
     if thrusts_n is None:
         return {
@@ -915,7 +1008,7 @@ def solve_static_trim(
             "verdict": "INFEASIBLE",
             "reason": alloc_err,
             "mass": mass_props,
-            "environment": {"altitude_m": alt, "temp_c": temp_c, "rho_kg_m3": round(rho, 4)},
+            "environment": env_out,
             "aero": {
                 "groundspeed_ms": round(v_gnd, 2),
                 "airspeed_ms": round(v_air_xy, 2),
@@ -929,16 +1022,41 @@ def solve_static_trim(
             "warnings": [alloc_err or "Trim infeasible"],
         }
 
+    # Final pass so every rotor's voltage margins and throttle match the converged bus voltages exactly
+    rotor_rows = []
+    for idx, r in enumerate(active_rotors):
+        res = rotor_aero_and_motor(
+            thrusts_n[idx],
+            rho,
+            cfg,
+            wake["per_rotor_kappa"][idx],
+            v_air_xy,
+            alpha_rad,
+            v_par,
+            v_bus_nom,
+            v_bus_low,
+            a_sound,
+        )
+        res["id"] = r["id"]
+        res["spin"] = r["spin"]
+        rotor_rows.append(res)
+
     p_elec_tot = sum(rr["p_elec_w"] for rr in rotor_rows) + p_av_w
-    i_tot = p_elec_tot / v_bus_nom
-    pack_ir_loss_w = (i_tot**2) * pack_ir
+    v_bus_nom, i_tot, nom_collapsed = _solve_bus_voltage(v_oc_nom, pack_ir, p_elec_tot)
+    v_bus_low, _, low_collapsed = _solve_bus_voltage(v_oc_low, pack_ir, p_elec_tot)
+    if nom_collapsed:
+        v_bus_nom = 0.0
+        i_tot = 0.0
+    if low_collapsed:
+        v_bus_low = 0.0
+    pack_ir_loss_w = 0.0 if nom_collapsed else (i_tot**2) * pack_ir
     cap_ah = float(bat["capacity_mah"]) / 1000.0
     bat_c_cont = _opt_num(bat, "c_rating_cont", 999.0)
     bat_c_burst = _opt_num(bat, "c_rating_burst", bat_c_cont * 1.5)
     bat_cont_a = cap_ah * bat_c_cont
     bat_burst_a = cap_ah * bat_c_burst
     usable_wh = v_bus_nom * cap_ah * float(bat.get("dod", 0.80))
-    flight_time_min = (usable_wh / p_elec_tot) * 60.0 if p_elec_tot > 0 else 0.0
+    flight_time_min = 0.0 if (nom_collapsed or p_elec_tot <= 0.0) else (usable_wh / p_elec_tot) * 60.0
 
     t_max_per_rotor_n = (float(cfg["propeller"]["max_thrust_g"]) / 1000.0) * G_ACCEL * (rho / RHO_SL)
     max_loaded_n = max(rr["thrust_n"] for rr in rotor_rows)
@@ -964,13 +1082,26 @@ def solve_static_trim(
     if peak_rpm > max_rpm_lim * 1.001:
         critical = True
         warnings.append(f"Peak rotor RPM ({peak_rpm:.0f}) exceeds propeller max RPM ({max_rpm_lim:.0f}).")
-    if v_bus_nom <= 0.5 * v_oc_nom:
+    if nom_collapsed:
+        critical = True
+        p_max_nom = (v_oc_nom * v_oc_nom) / (4.0 * pack_ir) if pack_ir > 0.0 else 0.0
+        warnings.append(
+            f"Battery voltage collapse at nominal SoC: P_elec={p_elec_tot:.1f} W exceeds max transfer "
+            f"P_max={p_max_nom:.1f} W at R_pack={pack_ir:.4f} ohm."
+        )
+    elif v_bus_nom <= 0.5 * v_oc_nom:
         critical = True
         warnings.append(f"Battery voltage collapse ({v_bus_nom:.2f} V <= 50% of {v_oc_nom:.2f} V open-circuit).")
     elif (v_bus_nom / cells_s) < CELL_CRIT_V[chem]:
         critical = True
         warnings.append(
             f"Sagged bus voltage {v_bus_nom:.2f} V ({v_bus_nom / cells_s:.2f} V/cell) is below critical cutoff ({CELL_CRIT_V[chem]:.2f} V/cell)."
+        )
+    if low_collapsed:
+        p_max_low = (v_oc_low * v_oc_low) / (4.0 * pack_ir) if pack_ir > 0.0 else 0.0
+        warnings.append(
+            f"Battery voltage collapse at low SoC: P_elec={p_elec_tot:.1f} W exceeds max transfer "
+            f"P_max={p_max_low:.1f} W at R_pack={pack_ir:.4f} ohm."
         )
     if min_v_margin_nom < 0:
         critical = True
@@ -1014,7 +1145,7 @@ def solve_static_trim(
         "feasible": True,
         "verdict": verdict,
         "mass": mass_props,
-        "environment": {"altitude_m": alt, "temp_c": temp_c, "rho_kg_m3": round(rho, 4), "speed_of_sound_ms": round(a_sound, 2)},
+        "environment": env_out,
         "aero": {
             "groundspeed_ms": round(v_gnd, 2),
             "airspeed_ms": round(v_air_xy, 2),
@@ -1294,9 +1425,10 @@ def run_6dof_sim(
 
     env = cfg.get("environment") or {}
     alt = float(altitude_m if altitude_m is not None else _opt_num(env, "altitude_m", 0.0))
-    temp_c = _opt_num(env, "temp_c", 20.0)
-    rho = isa_air_density(alt, temp_c)
-    a_sound = speed_of_sound(alt, temp_c)
+    temp_c = env.get("temp_c")
+    temp_c_f = None if temp_c is None else float(temp_c)
+    temp_c_mode = str(env.get("temp_c_mode") or "local_oat_c")
+    rho, a_sound, _, _ = _resolve_isa(alt, temp_c_f, temp_c_mode=temp_c_mode)
 
     active_rotors = [
         dict(r)
@@ -1358,16 +1490,29 @@ def run_6dof_sim(
             scale_rp = t_max_rotor_n / rp_span
             t_rp = [v * scale_rp for v in t_rp]
 
-        # 2. Shift collective thrust to keep roll+pitch unsaturated (airmode)
+        # 2. Shift collective thrust along b_pinv_cols[0] to keep roll+pitch unsaturated (airmode)
         t_base = [t_col[k] + t_rp[k] for k in range(m_rot)]
-        t_min = min(t_base)
-        if t_min < 0.0:
-            boost = min(-t_min, t_max_rotor_n - max(t_base))
-            t_base = [v + max(0.0, boost) for v in t_base]
-        t_max = max(t_base)
-        if t_max > t_max_rotor_n:
-            drop = t_max - t_max_rotor_n
-            t_base = [v - drop for v in t_base]
+        c_dir = b_pinv_cols[0]
+        if all(c > 1e-9 for c in c_dir):
+            if min(t_base) < 0.0:
+                du_need = max(-t_base[k] / c_dir[k] for k in range(m_rot) if t_base[k] < 0.0)
+                du_cap = min((t_max_rotor_n - t_base[k]) / c_dir[k] for k in range(m_rot))
+                du = max(0.0, min(du_need, du_cap))
+                t_base = [t_base[k] + du * c_dir[k] for k in range(m_rot)]
+            if max(t_base) > t_max_rotor_n:
+                du_drop = max((t_base[k] - t_max_rotor_n) / c_dir[k] for k in range(m_rot) if t_base[k] > t_max_rotor_n)
+                du_floor = min(t_base[k] / c_dir[k] for k in range(m_rot))
+                du = max(0.0, min(du_drop, du_floor))
+                t_base = [t_base[k] - du * c_dir[k] for k in range(m_rot)]
+        else:
+            t_min = min(t_base)
+            if t_min < 0.0:
+                boost = min(-t_min, t_max_rotor_n - max(t_base))
+                t_base = [v + max(0.0, boost) for v in t_base]
+            t_max = max(t_base)
+            if t_max > t_max_rotor_n:
+                drop = t_max - t_max_rotor_n
+                t_base = [v - drop for v in t_base]
 
         # 3. Apply largest feasible yaw fraction in [0, 1] without violating [0, t_max_rotor_n]
         alpha_yaw = 1.0
@@ -1478,8 +1623,9 @@ def run_6dof_sim(
             p_elec_step += ra["p_elec_w"]
             if ra["v_req_v"] > v_bus_inst * max_duty:
                 v_sat_now = True
-        i_bat_step = p_elec_step / max(1.0, v_bus_inst)
-        v_bus_inst = max(1.0, v_oc_nom - i_bat_step * pack_ir)
+        v_bus_inst, _, step_collapsed = _solve_bus_voltage(v_oc_nom, pack_ir, p_elec_step)
+        if step_collapsed:
+            v_sat_now = True
         min_v_bus_v = min(min_v_bus_v, v_bus_inst)
         if v_sat_now:
             voltage_sat_steps += 1
@@ -1529,6 +1675,9 @@ def run_6dof_sim(
                 )
             ])
 
+        if step == steps:
+            break
+
         def deriv(s_vec: list[float]) -> list[float]:
             _, _, _, vx_, vy_, vz_, ph, th, ps, pp, qq, rr = s_vec[:12]
             th_vec = s_vec[12:]
@@ -1568,7 +1717,7 @@ def run_6dof_sim(
 
             cp, sp = math.cos(ph), math.sin(ph)
             ct = max(0.2, math.cos(th))
-            tt = math.tan(th)
+            tt = math.sin(th) / ct
             dphi = pp + (qq * sp + rr * cp) * tt
             dtheta = qq * cp - rr * sp
             dpsi = (qq * sp + rr * cp) / ct
@@ -1658,8 +1807,9 @@ def main() -> int:
 
     p_tr = sub.add_parser("trim", help="Solve static trim, CG/wake interference, and motor torque/voltage margins.")
     add_common(p_tr)
-    p_tr.add_argument("--groundspeed-ms", type=float)
-    p_tr.add_argument("--airspeed-ms", type=float, default=0.0)
+    spd_grp = p_tr.add_mutually_exclusive_group()
+    spd_grp.add_argument("--groundspeed-ms", type=float, default=None)
+    spd_grp.add_argument("--airspeed-ms", type=float, default=None)
     p_tr.add_argument("--wind-ms", type=float, default=0.0)
     p_tr.add_argument("--wind-dir-deg", type=float, default=0.0)
     p_tr.add_argument("--altitude-m", type=float)

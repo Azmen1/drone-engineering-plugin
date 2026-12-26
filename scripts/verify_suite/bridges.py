@@ -71,6 +71,59 @@ def check_cross_skill_bridges() -> None:
         bo_cli_d = parse_strict_json(bo_cli.stdout, "CS_bo_cli_dcir")
         assert abs(bo_cli_d["candidate"]["r_cell_hover_25c_ohm"] - compat["cell_r_ohm"]) < 1e-4
 
+        # D-04 bridge: log_analyzer (0 C measured pack_ir=0.0675, cell=22.5 mOhm) -> battery_opt
+        log_0c_p = td / "flight_0c.json"
+        log_0c_p.write_text(json.dumps({
+            "subsystems": {"battery": {"battery_opt_compat": {
+                "model_mode": "dcir_fixed",
+                "cells_s": 6,
+                "parallel_p": 2,
+                "pack_ir_ohm": 0.0675,
+                "cell_r_ohm": 0.0225,
+                "cell_dcir_est_mohm": 22.5,
+                "dcir_mohm_25c": 22.5,
+            }}}
+        }), encoding="utf-8")
+        bo_0c_raw = run_cmd([
+            *py, bo_script, "evaluate", "--from-log-json", str(log_0c_p),
+            "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2",
+            "--temp-c", "0", "--json",
+        ])
+        assert bo_0c_raw.returncode == 0, bo_0c_raw.stderr
+        bo_0c = parse_strict_json(bo_0c_raw.stdout, "CS_bo_0c_eff")
+        assert abs(bo_0c["candidate"]["r_cell_hover_eff_ohm"] - 0.0225) < 1e-6, bo_0c["candidate"]
+        assert abs(bo_0c["candidate"]["r_pack_hover_ohm"] - 0.0675) < 1e-6, bo_0c["candidate"]
+        assert bo_0c["imported_flight_log"]["interconnect_mohm_zeroed"] is True
+
+        bo_0c_norm_raw = run_cmd([
+            *py, bo_script, "evaluate", "--from-log-json", str(log_0c_p),
+            "--log-temp-c", "0", "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2",
+            "--temp-c", "25", "--interconnect-mohm", "0", "--json",
+        ])
+        assert bo_0c_norm_raw.returncode == 0, bo_0c_norm_raw.stderr
+        bo_0c_norm = parse_strict_json(bo_0c_norm_raw.stdout, "CS_bo_0c_norm")
+        assert abs(bo_0c_norm["candidate"]["r_cell_hover_eff_ohm"] - 0.015) < 1e-6, bo_0c_norm["candidate"]
+        assert bo_0c_norm["imported_flight_log"]["dcir_normalized_to_25c"] is True
+
+        gb_cell_p = td / "gb_cell.json"
+        gb_cell_p.write_text(json.dumps({
+            "id": "custom_gb",
+            "name": "Custom GB",
+            "chemistry": "liion",
+            "capacity_mah": 4500.0,
+            "mass_g": 70.0,
+            "i_cont_max_a": 45.0,
+            "dcir_mohm_25c": 15.0,
+            "source": "QA test",
+            "gray_box_coeffs": {"b0_ohm": 0.015, "b1_ohm_per_w": 0.0001, "b2_ohm_per_ah": 0.05, "r_min_ohm": 0.005},
+        }), encoding="utf-8")
+        for bargs_d04 in (
+            ["sweep", "--from-log-json", str(log_0c_p), "--cell", "p45b,ampace_jp40", "--temp-c", "25"],
+            ["evaluate", "--from-log-json", str(log_0c_p), "--cell-json", str(gb_cell_p), "--cell", "custom_gb", "--cells-s", "6", "--parallel-p", "2", "--temp-c", "25"],
+        ):
+            bp_d04 = run_cmd([*py, bo_script, *bargs_d04])
+            assert bp_d04.returncode == 2 and "Error:" in bp_d04.stderr and "Traceback" not in bp_d04.stderr, (bargs_d04, bp_d04.returncode, bp_d04.stderr)
+
         # Fail-closed negative tests for --from-log-json & --cell-dcir-mohm
         la_nocells = run_cmd([*py, la_script, "battery", "--csv", "-", "--json"], stdin_text=csv_text)
         assert la_nocells.returncode == 0, la_nocells.stderr
@@ -119,8 +172,21 @@ def check_cross_skill_bridges() -> None:
         assert pt_out.returncode == 0, pt_out.stderr
         parse_strict_json(pt_out.stdout, "CS_pt_injected")
 
-        # E2E 3: arm_cg_calc.py <-> uav_physics_sim.py (mass, 3D CG, MoI parity)
-        quad_ex = parse_strict_json(run_cmd([*py, sim_script, "example", "--preset", "quad"]).stdout, "CS_q_ex")
+        # E2E 3: arm_cg_calc.py <-> uav_physics_sim.py (mass, 3D CG, MoI & FRD sign parity)
+        arm_ex_d = parse_strict_json(run_cmd([*py, arm_script, "cg", "--example", "--json"]).stdout, "CS_arm_ex")
+        arm_ex_p = run_cmd([*py, arm_script, "cg", "--config", "-", "--json"], stdin_text=json.dumps(arm_ex_d))
+        assert arm_ex_p.returncode == 0, arm_ex_p.stderr
+        arm_ex_res = parse_strict_json(arm_ex_p.stdout, "CS_arm_ex_res")
+        assert arm_ex_res["coordinate_frame"] == "FRD", arm_ex_res
+        quad_raw_ex = parse_strict_json(run_cmd([*py, sim_script, "example", "--preset", "quad"]).stdout, "CS_q_raw")
+        for label_z, comps_z in (("arm", arm_ex_d), ("sim", quad_raw_ex["components"])):
+            assert all(c["z_mm"] < 0.0 for c in comps_z if "Motor+Prop" in c["name"]), (label_z, comps_z)
+            assert [c["z_mm"] for c in comps_z if "Battery" in c["name"] or "LiPo" in c["name"]][0] < 0.0, (label_z, comps_z)
+            assert [c["z_mm"] for c in comps_z if "FC" in c["name"]][0] < 0.0, (label_z, comps_z)
+        assert [c["z_mm"] for c in arm_ex_d if "Camera" in c["name"]][0] > 0.0
+        assert quad_raw_ex["payload"]["z_mm"] > 0.0
+
+        quad_ex = json.loads(json.dumps(quad_raw_ex))
         quad_ex["payload"] = {"mass_g": 0.0}
         arm_p = run_cmd(
             [*py, arm_script, "cg", "--config", "-", "--wheelbase-mm", "310", "--json"],

@@ -15,23 +15,28 @@ Technical specification of the analytical and numerical models implemented in [.
 
 ## 2. ISA Atmosphere Model
 
-For altitude `h` (`m`, troposphere `h <= 11,000 m`) and sea-level ambient temperature offset `temp_c` (`deg C`):
-- `T_0 = 273.15 + temp_c` (`K`), lapse rate `L = 0.0065 K/m`.
-- `T(h) = T_0 - L * h`, `p(h) = 101325 * (1 - L * h / 288.15)^(5.25588)`.
+For altitude `h` (`m`, troposphere `h <= 11,000 m`):
+- Default convention **`temp_c_mode = "local_oat_c"`**: `temp_c` is local outside air temperature (OAT, `deg C`) at altitude `h`. When `temp_c` is omitted/`null` (default in presets), standard ISA is derived: `T_local(h) = 15.0 - 0.0065 * h`.
+- Legacy opt-in **`temp_c_mode = "sea_level_isa_ref"`**: `temp_c` is the sea-level reference temperature (`deg C`) and `T_local(h) = (273.15 + temp_c) - 0.0065 * h` (in `K`).
+- `T(h) = max(180.0, T_local_K)` (`K`), lapse rate `L = 0.0065 K/m`, `p(h) = 101325 * (1 - L * h / 288.15)^(5.25588)`.
+- `isa_deviation_c = (T(h) - 273.15) - (15.0 - 0.0065 * h)`.
 - Air density: `rho = p(h) / (287.058 * T(h))` (`kg/m^3`).
 - Speed of sound: `a(h) = sqrt(1.4 * 287.058 * T(h))` (`m/s`), used for temperature-aware blade tip Mach.
 
 ## 3. Glauert Forward-Flight Momentum & Parasitic Drag
 
-For total air-relative velocity magnitude `V` and rotor disk angle of attack `alpha` (positive when tilting into the relative wind so freestream flows downward through the disk):
+For total air-relative velocity magnitude `V` and rotor disk angle of attack `alpha >= 0` (positive when tilting into the relative wind so freestream flows downward through the disk):
 - Hover induced velocity: `v_h = sqrt(T / (2 * rho * A_disk))`, where `A_disk = pi * R^2`.
 - Forward-flight Glauert quartic:
   `v_i^4 + 2 * v_i^3 * V * sin(alpha) + v_i^2 * V^2 = v_h^4`, solved via damped Newton-Raphson iteration.
 - Induced shaft power (with wake multiplier `kappa_wake_i` and tip-loss factor `kappa_ind ~ 1.15`):
   `P_ind = kappa_ind * kappa_wake_i * T * v_i`.
+- Axial/parasitic climb-through-disk work power:
+  `P_axial = T * max(0, V * sin(alpha))`.
 - Blade profile drag power:
   `P_prof = rho * A_disk * (Omega * R)^3 * (sigma * C_d0 / 8) * (1 + 4.65 * mu^2)`, where advance ratio `mu = V_par / (Omega * R)`.
-- Total rotor shaft power `P_shaft = P_ind + P_prof` and shaft reaction torque `Q = P_shaft / Omega` (`N·m`).
+- Total rotor shaft power `P_shaft = P_ind + P_axial + P_prof` and shaft reaction torque `Q = P_shaft / Omega` (`N·m`).
+- **Domain guard (`alpha < 0`):** negative disk angle of attack (`alpha_rad < -1e-9`) enters descent / vortex-ring state (VRS) / autorotation outside the normal-working-state Glauert model and is explicitly rejected with `ValueError`.
 - Body parasitic drag in relative wind `V_body = (u, v, w)`:
   `F_drag_j = -0.5 * rho * CdA_j * |V_body| * V_body_j`, using directional equivalent drag areas (`cd_area_front_m2`, `cd_area_side_m2`, `cd_area_top_m2`) plus payload contribution.
 

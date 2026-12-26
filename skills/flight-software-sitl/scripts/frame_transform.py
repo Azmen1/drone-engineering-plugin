@@ -172,16 +172,52 @@ BOARD_ROTATION_ALIASES: dict[str, int] = {
 }
 
 WGS84_A = 6378137.0
-WGS84_E2 = 6.69437999014e-3
+WGS84_F = 1.0 / 298.257223563
+WGS84_B = WGS84_A * (1.0 - WGS84_F)
+WGS84_E2 = WGS84_F * (2.0 - WGS84_F)
+WGS84_EP2 = (WGS84_A * WGS84_A - WGS84_B * WGS84_B) / (WGS84_B * WGS84_B)
 
 
-def _wgs84_radii(lat0_deg: float) -> tuple[float, float]:
-    lat_r = math.radians(lat0_deg)
-    s = math.sin(lat_r)
-    denom = math.sqrt(1.0 - WGS84_E2 * s * s)
-    rn = WGS84_A / denom  # prime vertical
-    rm = WGS84_A * (1.0 - WGS84_E2) / (denom**3)  # meridional
-    return rm, rn
+def _lla_to_ecef(lat_deg: float, lon_deg: float, alt_m: float) -> tuple[float, float, float]:
+    lat = math.radians(lat_deg)
+    lon = math.radians(lon_deg)
+    s_lat = math.sin(lat)
+    c_lat = math.cos(lat)
+    s_lon = math.sin(lon)
+    c_lon = math.cos(lon)
+    n = WGS84_A / math.sqrt(1.0 - WGS84_E2 * s_lat * s_lat)
+    x = (n + alt_m) * c_lat * c_lon
+    y = (n + alt_m) * c_lat * s_lon
+    z = (n * (1.0 - WGS84_E2) + alt_m) * s_lat
+    return (x, y, z)
+
+
+def _ecef_to_lla(x: float, y: float, z: float) -> tuple[float, float, float]:
+    """Convert ECEF (m) to WGS84 (lat_deg, lon_deg, alt_ellipsoidal_m) via Bowring refinement."""
+    lon = math.atan2(y, x)
+    p = math.hypot(x, y)
+    if p < 1e-12:
+        lat = math.copysign(math.pi / 2.0, z)
+        alt = abs(z) - WGS84_B
+        return (math.degrees(lat), math.degrees(lon), alt)
+    theta = math.atan2(z * WGS84_A, p * WGS84_B)
+    st, ct = math.sin(theta), math.cos(theta)
+    lat = math.atan2(
+        z + WGS84_EP2 * WGS84_B * (st**3),
+        p - WGS84_E2 * WGS84_A * (ct**3),
+    )
+    for _ in range(3):
+        s_lat = math.sin(lat)
+        c_lat = math.cos(lat)
+        n = WGS84_A / math.sqrt(1.0 - WGS84_E2 * s_lat * s_lat)
+        alt = (p / c_lat - n) if abs(c_lat) > 1e-6 else (z / s_lat - n * (1.0 - WGS84_E2))
+        lat = math.atan2(z + WGS84_E2 * n * s_lat, p)
+    s_lat = math.sin(lat)
+    c_lat = math.cos(lat)
+    n = WGS84_A / math.sqrt(1.0 - WGS84_E2 * s_lat * s_lat)
+    alt = (p / c_lat - n) if abs(c_lat) > 1e-6 else (z / s_lat - n * (1.0 - WGS84_E2))
+    lon_deg = ((math.degrees(lon) + 180.0) % 360.0) - 180.0
+    return (math.degrees(lat), lon_deg, alt)
 
 
 def convert_euler(
@@ -271,24 +307,30 @@ def convert_lla(
 ) -> dict[str, Any]:
     if not (-90.0 <= lat0 <= 90.0) or not (-180.0 <= lon0 <= 180.0):
         raise ValueError("Origin lat0 must be in [-90, 90] and lon0 in [-180, 180].")
-    rm, rn = _wgs84_radii(lat0)
-    cos_lat0 = math.cos(math.radians(lat0))
-    if abs(cos_lat0) < 1e-6:
-        raise ValueError("lat0 too close to poles for local tangent plane conversion.")
+    if frame not in ("ned", "enu"):
+        raise ValueError(f"Unsupported local frame '{frame}'. Use 'ned' or 'enu'.")
+    lat0_r = math.radians(lat0)
+    lon0_r = math.radians(lon0)
+    sl, cl = math.sin(lat0_r), math.cos(lat0_r)
+    so, co = math.sin(lon0_r), math.cos(lon0_r)
+    x0, y0, z0 = _lla_to_ecef(lat0, lon0, alt0)
 
     if mode == "to_local":
         if lat is None or lon is None or alt is None:
             raise ValueError("Provide --lat, --lon, --alt for --to-local.")
         if not (-90.0 <= lat <= 90.0) or not (-180.0 <= lon <= 180.0):
             raise ValueError("Target lat must be in [-90, 90] and lon in [-180, 180].")
-        dlon = ((lon - lon0 + 180.0) % 360.0) - 180.0
-        north = math.radians(lat - lat0) * rm
-        east = math.radians(dlon) * rn * cos_lat0
-        up = alt - alt0
+        xt, yt, zt = _lla_to_ecef(lat, lon, alt)
+        dx, dy, dz = xt - x0, yt - y0, zt - z0
+        east = -so * dx + co * dy
+        north = -sl * co * dx - sl * so * dy + cl * dz
+        up = cl * co * dx + cl * so * dy + sl * dz
         out = [north, east, -up] if frame == "ned" else [east, north, up]
         return {
             "mode": "lla_to_local",
             "frame": frame,
+            "method": "wgs84_ecef_bowring",
+            "altitude_datum": "alt_ellipsoidal_m",
             "origin_lla": [lat0, lon0, alt0],
             "input_lla": [lat, lon, alt],
             "local_m": [round(v, 4) for v in out],
@@ -296,17 +338,18 @@ def convert_lla(
     if x is None or y is None or z is None:
         raise ValueError("Provide --x, --y, --z for --to-lla.")
     north, east, up = (x, y, -z) if frame == "ned" else (y, x, z)
-    out_lat = lat0 + math.degrees(north / rm)
-    if not (-90.0 <= out_lat <= 90.0):
-        raise ValueError("Converted latitude exceeds valid range [-90, 90].")
-    out_lon = ((lon0 + math.degrees(east / (rn * cos_lat0)) + 180.0) % 360.0) - 180.0
-    out_alt = alt0 + up
+    dx = -so * east - sl * co * north + cl * co * up
+    dy = co * east - sl * so * north + cl * so * up
+    dz = cl * north + sl * up
+    out_lat, out_lon, out_alt = _ecef_to_lla(x0 + dx, y0 + dy, z0 + dz)
     return {
         "mode": "local_to_lla",
         "frame": frame,
+        "method": "wgs84_ecef_bowring",
+        "altitude_datum": "alt_ellipsoidal_m",
         "origin_lla": [lat0, lon0, alt0],
         "input_local_m": [x, y, z],
-        "lla": [round(out_lat, 8), round(out_lon, 8), round(out_alt, 4)],
+        "lla": [round(out_lat, 9), round(out_lon, 9), round(out_alt, 4)],
     }
 
 
@@ -474,17 +517,17 @@ def main() -> int:
     p_br.add_argument("--name")
     p_br.add_argument("--json", action="store_true")
 
-    p_lla = sub.add_parser("lla", help="Convert GPS WGS84 (lat, lon, alt) <-> local NED/ENU (m).")
+    p_lla = sub.add_parser("lla", help="Convert GPS WGS84 (lat, lon, alt_ellipsoidal_m) <-> local NED/ENU (m).")
     p_lla.add_argument("--lat0", type=float, required=True)
     p_lla.add_argument("--lon0", type=float, required=True)
-    p_lla.add_argument("--alt0", type=float, default=0.0)
+    p_lla.add_argument("--alt0", type=float, default=0.0, help="Origin WGS84 ellipsoidal altitude (alt_ellipsoidal_m).")
     p_lla.add_argument("--frame", choices=["ned", "enu"], default="ned")
     dir_grp = p_lla.add_mutually_exclusive_group(required=True)
     dir_grp.add_argument("--to-local", action="store_true")
     dir_grp.add_argument("--to-lla", action="store_true")
     p_lla.add_argument("--lat", type=float)
     p_lla.add_argument("--lon", type=float)
-    p_lla.add_argument("--alt", type=float)
+    p_lla.add_argument("--alt", type=float, help="Target WGS84 ellipsoidal altitude (alt_ellipsoidal_m).")
     p_lla.add_argument("--x", type=float)
     p_lla.add_argument("--y", type=float)
     p_lla.add_argument("--z", type=float)

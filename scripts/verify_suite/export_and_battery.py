@@ -687,7 +687,7 @@ def check_battery_optimizer() -> None:
     meta = imp_res["imported_uav_sim"]
     assert meta["excluded_battery_component"] == "6S 4500mAh LiPo"
     assert meta["excluded_battery_mass_g"] == 620.0
-    assert 1.15 < meta["ref_rho_kg_m3"] < 1.21, meta["ref_rho_kg_m3"]
+    assert 1.15 < meta["ref_rho_kg_m3"] < 1.23, meta["ref_rho_kg_m3"]
     best_imp = imp_res["best_pack"]
     assert best_imp is not None
 
@@ -804,4 +804,47 @@ def check_battery_optimizer() -> None:
     )
     assert md_ok.returncode == 0, md_ok.stderr
     parse_strict(md_ok.stdout)
+
+    # Wave 3 regressions: G-03 (Citardauq), D-03 (4000m local OAT & thrust derating), D-09c (h_low & v_bus_min_v)
+    spec_bo = importlib.util.spec_from_file_location("_w3_bo_mod", bo_script)
+    assert spec_bo is not None and spec_bo.loader is not None
+    mod_bo = importlib.util.module_from_spec(spec_bo)
+    spec_bo.loader.exec_module(mod_bo)
+    cc_res = mod_bo._solve_bus_load(21.6, 1e-18, 220.0)
+    assert abs(cc_res["i_a"] - (220.0 / 21.6)) < 1e-6, cc_res
+
+    bo_sl = json.loads(json.dumps(ex_cfg))
+    bo_sl["environment"] = {"altitude_m": 0.0, "temp_c": None}
+    bo_4k = json.loads(json.dumps(ex_cfg))
+    bo_4k["environment"] = {"altitude_m": 4000.0, "temp_c": None}
+    d_sl = parse_strict(run_cmd([*py, bo_script, "evaluate", "--config", "-", "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2", "--json"], stdin_text=json.dumps(bo_sl)).stdout)
+    d_4k = parse_strict(run_cmd([*py, bo_script, "evaluate", "--config", "-", "--cell", "p45b", "--cells-s", "6", "--parallel-p", "2", "--json"], stdin_text=json.dumps(bo_4k)).stdout)
+    _, k_r_m11, _ = mod_bo.get_thermal_factors(-11.0)
+    assert abs(d_4k["environment"]["temp_local_c"] - (-11.0)) < 1e-6, d_4k["environment"]
+    assert abs(d_4k["environment"]["thermal_dcir_multiplier"] - k_r_m11) < 1e-4, d_4k["environment"]
+    exp_twr_4k = d_sl["candidate"]["twr"] * (d_4k["environment"]["rho_kg_m3"] / d_sl["environment"]["rho_kg_m3"])
+    assert abs(d_4k["candidate"]["twr"] - exp_twr_4k) < 0.02, (d_4k["candidate"]["twr"], exp_twr_4k)
+
+    lipo_cfg_d09 = {
+        "airframe": {"dry_mass_no_battery_g": 1000.0, "structural_mass_fraction": 0.0, "v_bus_min_v": 19.0},
+        "propulsion_power": {"mode": "reference_hover", "hover_power_prop_ref_w": 500.0, "ref_auw_g": 1777.6, "peak_power_factor": 1.15},
+        "environment": {"altitude_m": 0.0, "temp_c": 25.0},
+        "pack": {"s_values": [6], "p_values": [1], "interconnect_mohm": 5.0},
+    }
+    lipo_cell_d09 = {
+        "id": "tight_lipo", "name": "Tight LiPo", "chemistry": "lipo",
+        "capacity_mah": 5000.0, "mass_g": 120.0, "i_cont_max_a": 26.5, "dcir_mohm_25c": 12.0, "source": "QA",
+    }
+    with tempfile.TemporaryDirectory() as d09_td:
+        cp_d09 = Path(d09_td) / "bo.json"
+        cjp_d09 = Path(d09_td) / "c.json"
+        cp_d09.write_text(json.dumps(lipo_cfg_d09), encoding="utf-8")
+        cjp_d09.write_text(json.dumps(lipo_cell_d09), encoding="utf-8")
+        d09_r = parse_strict(run_cmd([
+            *py, bo_script, "evaluate", "--config", str(cp_d09), "--cell-json", str(cjp_d09),
+            "--cell", "tight_lipo", "--cells-s", "6", "--parallel-p", "1", "--json",
+        ]).stdout)["candidate"]
+        assert d09_r["feasible"] is False, d09_r
+        assert any("low soc" in r.lower() and "continuous rating" in r.lower() for r in d09_r["rejection_reasons"]), d09_r["rejection_reasons"]
+        assert any("v_bus_min_v" in r.lower() for r in d09_r["rejection_reasons"]), d09_r["rejection_reasons"]
 

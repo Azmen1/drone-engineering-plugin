@@ -6,8 +6,11 @@
 
 ### 1.1 Atmosphere (ISA 1976) & Reynolds Number
 - Constants: $g = 9.80665\text{ m/s}^2$, $P_0 = 101325\text{ Pa}$, $T_0 = 288.15\text{ K}$, $L = 0.0065\text{ K/m}$, $R_{\text{air}} = 287.058\text{ J/(kg·K)}$, $\rho_0 = 1.225\text{ kg/m}^3$.
-- Local pressure and density ($h \in [-500, 11000]\text{ m}$, $T = T_{\text{amb,C}} + 273.15\text{ K}$):
-  $$P(h) = P_0 \left(1 - \frac{L h}{T_0}\right)^{\frac{g}{R_{\text{air}} L}}, \qquad \rho = \frac{P(h)}{R_{\text{air}} T}$$
+- Temperature convention:
+  - Default **`temp_c_mode = "local_oat_c"`**: `temp_c` is local outside air temperature (OAT, `deg C`) at altitude $h$. When `temp_c` is `null`/omitted (preset default), standard ISA applies: $T_{\text{local}}(h) = 15.0 - 0.0065\,h$.
+  - Legacy opt-in **`temp_c_mode = "sea_level_isa_ref"`**: `temp_c` is the sea-level reference temperature (`deg C`) and $T_{\text{local}}(h) = (273.15 + T_{\text{sl}}) - 0.0065\,h$.
+- Local pressure and density ($h \in [-500, 11000]\text{ m}$, $T = \max(180.0,\ T_{\text{local,K}})$):
+  $$P(h) = P_0 \left(1 - \frac{L h}{T_0}\right)^{5.25588}, \qquad \rho = \frac{P(h)}{R_{\text{air}} T}$$
 - Sutherland dynamic viscosity and mean-chord Reynolds number ($\bar{c} = S/b$ unless overridden):
   $$\mu(T) = 1.716\times 10^{-5}\left(\frac{T}{273.15}\right)^{3/2}\frac{383.55}{T + 110.4}\ [\text{Pa·s}], \qquad Re(V) = \frac{\rho V \bar{c}}{\mu(T)}$$
 - Flag `low_reynolds_warning` when $Re < 10^5$ (typical $C_{L,\max}$ and $C_{D0}$ estimates lose accuracy; Westcott et al. `arXiv:2609.07665` tested $Re \in [52\text{k}, 377\text{k}]$).
